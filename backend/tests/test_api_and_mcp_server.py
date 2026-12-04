@@ -1,0 +1,1107 @@
+"""Integration tests for Stealth Filter, CampaignManager, coc7-keeper-mcp tools, and FastAPI endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+from app.campaign_manager import CampaignManager
+from app.stealth_filter import focus_label_for_tool, is_stealth_tool
+from mcp_server import server as mcp_srv
+from mcp_server.db import CampaignDB
+
+
+def test_stealth_filter_hides_all_secret_tools():
+    for secret in (
+        "hidden_roll",
+        "schedule_delayed_intel",
+        "cancel_intel",
+        "update_kp_memo",
+        "read_kp_memo",
+        "save_npc_memory",
+        "invoke_subagent",
+        "send_message",
+    ):
+        assert is_stealth_tool(secret) is True
+        assert focus_label_for_tool(secret) == "KP 正在推演局势…"
+
+    assert is_stealth_tool("deliver_handout") is False
+    assert focus_label_for_tool("deliver_handout") == "KP 正在整理纸质资料…"
+    assert focus_label_for_tool("search_web") == "KP 正在检索历史档案…"
+
+
+def test_campaign_manager_bright_and_dark_vault_isolation(tmp_path: Path):
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp" / "SKILL.md").write_text(
+        "# test skill", encoding="utf-8"
+    )
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="1930年代铁路", use_real_event_search=True)
+    cid = meta["id"]
+    cdir = mgr.campaign_dir(cid)
+
+    assert (cdir / "investigator.xlsx").exists()
+    assert (cdir / "handouts").is_dir()
+    assert (cdir / ".internal" / "state.db").exists()
+    assert (cdir / ".agents" / "skills" / "coc7-kp" / "SKILL.md").exists()
+
+    # Opening internal vault must be blocked
+    try:
+        mgr.open_bright_file(cid, ".internal/state.db")
+        assert False, "Should have raised PermissionError"
+    except PermissionError:
+        pass
+
+    # Player highlight notes persist to SQLite and compile to bright-vault investigator_notes.md
+    saved_notes = mgr.save_player_notes(
+        cid,
+        [
+            {
+                "id": "n1",
+                "quote": "11月13日夜大风刮断了两根电话木杆",
+                "comment": "确认村里电话断线时间",
+                "source": "KP · 简报",
+                "createdAt": "11月15日 09:00",
+            }
+        ],
+    )
+    assert len(saved_notes) == 1
+    notes_md = (cdir / "investigator_notes.md").read_text(encoding="utf-8")
+    assert "电话木杆" in notes_md
+    assert "确认村里电话断线时间" in notes_md
+    assert len(mgr.get_campaign_snapshot(cid)["notes"]) == 1
+
+
+def test_mcp_server_tools_end_to_end(tmp_path: Path, monkeypatch):
+    cdir = tmp_path / "camp-mcp"
+    cdir.mkdir()
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_HISTORY_FILE", tmp_path / "history.txt")
+    monkeypatch.setattr(mcp_srv, "_BRIDGE_URL", "")
+    monkeypatch.setattr(mcp_srv, "DB", CampaignDB(cdir))
+
+    # History log roundtrip
+    mcp_srv.append_play_history("1928年营口 / 潮汐回声 / 航运公署与信号台冲突")
+    hist = mcp_srv.read_play_history()
+    assert hist["count"] == 1
+    assert "营口" in hist["history"]
+
+    # Chargen & Excel sync
+    rolled = mcp_srv.roll_characteristics(sets=2)
+    assert len(rolled["sets"]) == 2
+    upd = mcp_srv.update_investigator_sheet(
+        name="陈知远",
+        occupation="医生",
+        age=31,
+        characteristics={"STR": 50, "CON": 60, "SIZ": 55, "DEX": 55, "APP": 50, "INT": 75, "POW": 65, "EDU": 80},
+        skill_updates={"医学": 70, "侦查": 55},
+        backstory_updates={"思想信念": "先救人，再问是非。"},
+        gear_add=["听诊器", "急救包"],
+        stashed_add=[{"item": "手提行李箱", "location": "旅店二楼房间", "note": "上锁"}],
+    )
+    assert upd["saved"] is True
+    assert upd["investigator"]["stashedGear"][0]["location"] == "旅店二楼房间"
+    assert (cdir / "investigator.xlsx").exists()
+
+    # Player roll card & hidden roll
+    roll_req = mcp_srv.request_player_roll("侦查", "辨认门外木箱上的货号", difficulty="hard")
+    assert roll_req["status"] == "pending_player_action"
+    assert roll_req["threshold"] == 27
+
+    secret = mcp_srv.hidden_roll("心理学", context_note="判断对方是否隐瞒")
+    assert secret["secret"] is True
+
+    # Handout delivery (newspaper + real .xlsx ledger)
+    ho1 = mcp_srv.deliver_handout(
+        file_name="01_旧报.md",
+        title="商埠短讯",
+        category="newspaper",
+        summary="十一月货运延期公告",
+        masthead="本埠商报",
+        dateline="十一月十日",
+        paragraphs=["本埠航道例行清淤，三号泊位暂停靠泊两日。"],
+    )
+    assert (cdir / ho1["path"]).exists()
+
+    ho2 = mcp_srv.deliver_handout(
+        file_name="02_货单.xlsx",
+        title="月度出入库表",
+        category="ledger",
+        summary="十一月常规物料流水",
+        ledger_sheet_name="明细",
+        ledger_columns=["日期", "品名", "数量"],
+        ledger_rows=[["11-08", "煤油", "10桶"], ["11-09", "重油", "7桶"]],
+    )
+    assert (cdir / ho2["path"]).exists()
+
+    # Delayed distorted intel + time advance
+    mcp_srv.register_core_npc("npc-1", "老周", "库房主管", avatar_tone="slate")
+    mcp_srv.emit_npc_speech("npc-1", "账本都在柜台后头，要查先拿科里的条子。", kp_cue="他没抬头，继续低头拨算盘。")
+    intel = mcp_srv.schedule_delayed_intel("npc-1", "门卫", "刚才有个生面孔在后门绕了一圈", delay_minutes=30)
+    adv = mcp_srv.advance_time(45)
+    assert len(adv["due_intels"]) == 1
+    assert adv["due_intels"][0]["intel_id"] == intel["intel_id"]
+
+
+def test_fastapi_health_and_auth_status():
+    from app.main import app
+
+    with TestClient(app) as client:
+        r = client.get("/api/health")
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+
+        auth = client.get("/api/auth/status")
+        assert auth.status_code == 200
+        data = auth.json()
+        assert data["installed"] is True
+
+
+def test_dice_roll_idempotency_and_commit_no_keyerror(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="测试防重刷", use_real_event_search=False)
+    cid = meta["id"]
+    db = mgr.get_db(cid)
+
+    roll_id = "roll-antirefresh"
+    req_obj = {
+        "id": roll_id,
+        "kind": "skill",
+        "title": "医学检定",
+        "skillName": "医学",
+        "skillValue": 75,
+        "difficulty": "regular",
+        "bonusPenalty": 0,
+        "reason": "临床诊断",
+        "allowLuck": True,
+        "allowPush": True,
+    }
+    db.create_pending_roll(roll_id, req_obj)
+    db.append_stream_entry(
+        {
+            "id": f"card-{roll_id}",
+            "type": "dice_card",
+            "timestamp": "09:17",
+            "status": "pending",
+            "request": req_obj,
+        }
+    )
+
+    monkeypatch.setattr(app_main, "campaign_mgr", mgr)
+
+    async def _noop_turn(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_turn)
+
+    with TestClient(app_main.app) as client:
+        r1 = client.post(f"/api/campaigns/{cid}/dice/{roll_id}/roll", json={})
+        assert r1.status_code == 200
+        p1 = r1.json()
+
+        # Second call MUST return the exact same roll (anti-reroll!)
+        r2 = client.post(f"/api/campaigns/{cid}/dice/{roll_id}/roll", json={})
+        assert r2.status_code == 200
+        p2 = r2.json()
+        assert p1["rolled"] == p2["rolled"]
+
+        # Snapshot stream card MUST persist preview across reloads
+        snap = client.get(f"/api/campaigns/{cid}").json()
+        card = next(e for e in snap["entries"] if e["id"] == f"card-{roll_id}")
+        assert card["preview"]["rolled"] == p1["rolled"]
+
+        # Commit MUST succeed with zero KeyError
+        c = client.post(f"/api/campaigns/{cid}/dice/{roll_id}/commit", json={"spendLuck": False})
+        assert c.status_code == 200
+        assert c.json()["record"]["rolled"] == p1["rolled"]
+
+
+def test_sidebar_map_chat_isolated_from_main_stream(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="测试侧栏地图隔离", use_real_event_search=False)
+    cid = meta["id"]
+    db = mgr.get_db(cid)
+    db.append_stream_entry(
+        {
+            "id": "kp-1",
+            "type": "kp_narration",
+            "timestamp": "09:00",
+            "content": "你站在石桥北岸，东侧是邮局，西侧是诊所。",
+        }
+    )
+
+    monkeypatch.setattr(app_main, "campaign_mgr", mgr)
+
+    async def _fake_map_turn(campaign_id: str, user_text: str):
+        d = mgr.get_db(campaign_id)
+        hist = d.get_kv("map_chat", [])
+        hist.append(
+            {
+                "id": "map-kp-test",
+                "role": "kp",
+                "timestamp": "09:00",
+                "content": "西[诊所] --- [石桥北岸] --- 东[邮局]",
+            }
+        )
+        d.set_kv("map_chat", hist)
+        d.set_kv("map_synced_count", 1)
+
+    monkeypatch.setattr(app_main, "_run_map_chat_turn", _fake_map_turn)
+
+    with TestClient(app_main.app) as client:
+        res = client.post(f"/api/campaigns/{cid}/map-chat", json={"text": "总结一下目前探索过的区域"})
+        assert res.status_code == 200
+        assert res.json()["accepted"] is True
+
+        snap = client.get(f"/api/campaigns/{cid}").json()
+        # Main stream MUST stay completely untouched
+        assert len(snap["entries"]) == 1
+        assert snap["entries"][0]["id"] == "kp-1"
+        # Map chat MUST persist user + kp messages separately
+        assert len(snap["mapChat"]) == 2
+        assert snap["mapChat"][0]["role"] == "user"
+        assert snap["mapChat"][1]["role"] == "kp"
+        assert "石桥北岸" in snap["mapChat"][1]["content"]
+
+        # Clearing map chat resets mapChat and synced count without affecting main stream
+        clr = client.delete(f"/api/campaigns/{cid}/map-chat")
+        assert clr.status_code == 200
+        assert clr.json()["cleared"] is True
+        snap2 = client.get(f"/api/campaigns/{cid}").json()
+        assert snap2["mapChat"] == []
+        assert len(snap2["entries"]) == 1
+        assert db.get_kv("map_synced_count") == 0
+
+
+def test_advance_time_cumulative_90min_offstage_pulse(tmp_path: Path, monkeypatch):
+    cdir = tmp_path / "camp-clock"
+    cdir.mkdir()
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_HISTORY_FILE", tmp_path / "history.txt")
+    monkeypatch.setattr(mcp_srv, "_BRIDGE_URL", "")
+    monkeypatch.setattr(mcp_srv, "DB", CampaignDB(cdir))
+
+    r1 = mcp_srv.advance_time(30)
+    assert r1["offstage_pulse_triggered"] is False
+    r2 = mcp_srv.advance_time(30)
+    assert r2["offstage_pulse_triggered"] is False
+    # Cumulative 90 minutes -> fires neutral schedule-sync pulse
+    r3 = mcp_srv.advance_time(30)
+    assert r3["offstage_pulse_triggered"] is True
+    assert r3["elapsed_since_last_offstage_minutes"] == 90
+    assert "consult_core_npc" in (r3["next_suggested_action"] or "")
+    assert "交由角色自己" in (r3["next_suggested_action"] or "")
+    # Immediately after reset, +20 min should NOT fire again
+    r4 = mcp_srv.advance_time(20)
+    assert r4["offstage_pulse_triggered"] is False
+
+
+def test_lookup_skill_handles_parentheses_and_aliases():
+    sample_sheet = {
+        "characteristics": {"INT": 75, "POW": 65},
+        "vitals": {"san": 65, "luck": 60},
+        "creditRating": 50,
+        "skills": [
+            {"name": "科学", "value": 65},
+            {"name": "侦查", "value": 60},
+            {"name": "斗殴", "value": 35},
+            {"name": "图书馆使用", "value": 55},
+        ],
+    }
+    assert mcp_srv._lookup_skill_value(sample_sheet, "科学（化学）") == 65
+    assert mcp_srv._lookup_skill_value(sample_sheet, "科学(生物学)") == 65
+    assert mcp_srv._lookup_skill_value(sample_sheet, "侦察") == 60
+    assert mcp_srv._lookup_skill_value(sample_sheet, "格斗（斗殴）") == 35
+    assert mcp_srv._lookup_skill_value(sample_sheet, "图书馆") == 55
+    assert mcp_srv._lookup_skill_value(sample_sheet, "信用") == 50
+
+
+def test_madness_bout_lock_slip_and_recovery(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+    from mcp_server.rules.coc7_sanity import resolve_madness_choice_slip, roll_madness_bout_rounds
+
+    for _ in range(30):
+        r = roll_madness_bout_rounds()
+        assert 1 <= r <= 4
+
+    # 100% slip must NEVER return chosen_index; 0% slip must ALWAYS return chosen_index
+    for idx in (0, 1, 2):
+        slipped = resolve_madness_choice_slip(idx, 3, slip_prob=1.0)
+        assert slipped["slipped"] is True
+        assert slipped["executed_index"] != idx
+        kept = resolve_madness_choice_slip(idx, 3, slip_prob=0.0)
+        assert kept["slipped"] is False
+        assert kept["executed_index"] == idx
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="测试疯狂发作锁", use_real_event_search=False)
+    cid = meta["id"]
+    db = mgr.get_db(cid)
+    sheet = db.get_kv("investigator_sheet")
+    sheet["madnessState"] = "临时疯狂"
+    db.set_kv("investigator_sheet", sheet)
+    db.set_kv(
+        "madness_bout",
+        {
+            "active": True,
+            "madnessType": "临时疯狂",
+            "symptomName": "急性逃避与恐慌",
+            "totalRounds": 2,
+            "remainingRounds": 2,
+            "roundIndex": 1,
+            "includeNearNormal": True,
+            "choiceSetId": "mad-set-1",
+            "choices": [
+                {"id": "opt-0", "text": "选项A"},
+                {"id": "opt-1", "text": "选项B"},
+                {"id": "opt-2", "text": "选项C"},
+            ],
+        },
+    )
+
+    monkeypatch.setattr(app_main, "campaign_mgr", mgr)
+
+    async def _noop_turn(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_turn)
+
+    with TestClient(app_main.app) as client:
+        # Freeform typing MUST be rejected with 409 while madness bout is active
+        blocked = client.post(f"/api/campaigns/{cid}/message", json={"text": "我想冷静分析"})
+        assert blocked.status_code == 409
+
+        # Round 1 submission succeeds and decrements remainingRounds to 1
+        r1 = client.post(
+            f"/api/campaigns/{cid}/madness-choice",
+            json={"choiceSetId": "mad-set-1", "choiceIndex": 0},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["accepted"] is True
+        assert d1["madnessBout"]["remainingRounds"] == 1
+        assert d1["madnessBout"]["roundIndex"] == 2
+
+        # Replaying same choiceSetId MUST be rejected (anti-reroll!)
+        dup = client.post(
+            f"/api/campaigns/{cid}/madness-choice",
+            json={"choiceSetId": "mad-set-1", "choiceIndex": 0},
+        )
+        assert dup.status_code == 409
+
+        # Simulate KP presenting round 2 choices, then resolve final round -> unlocks typing & restores 清醒
+        b2 = db.get_kv("madness_bout")
+        b2["choiceSetId"] = "mad-set-2"
+        b2["choices"] = [
+            {"id": "opt-0", "text": "选项D"},
+            {"id": "opt-1", "text": "选项E"},
+            {"id": "opt-2", "text": "选项F"},
+        ]
+        db.set_kv("madness_bout", b2)
+
+        r2 = client.post(
+            f"/api/campaigns/{cid}/madness-choice",
+            json={"choiceSetId": "mad-set-2", "choiceIndex": 1},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["madnessBout"] is None
+        snap = client.get(f"/api/campaigns/{cid}").json()
+        assert snap["madnessBout"] is None
+        assert snap["investigator"]["madnessState"] == "清醒"
+
+
+def test_isolated_npc_dual_track_memory_and_slim_kp_roster(tmp_path: Path, monkeypatch):
+    from app.main import _format_npc_dual_turns_block
+    from mcp_server import npc_memory_server as npc_mcp
+
+    cdir = tmp_path / "camp-npc-iso"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_BRIDGE_URL", "")
+    monkeypatch.setattr(mcp_srv, "DB", db)
+
+    mcp_srv.update_kp_memo("KP机密备忘", truth_archive_markdown="绝密真相底座")
+    mcp_srv.register_core_npc(
+        "npc-vance",
+        "埃莉诺·万斯",
+        "审计员",
+        initial_memory_md="我长篇的私人第一人称记忆档案……",
+        current_plan="在偏厅核对单据",
+    )
+    mcp_srv.register_core_npc(
+        "npc-arthur",
+        "亚瑟",
+        "工程师",
+        initial_memory_md="亚瑟私密记忆……",
+        current_plan="守住泵房",
+    )
+
+    # 1. KP memo & roster MUST NOT include memory_md (saves KP tokens!)
+    memo = mcp_srv.read_kp_memo()
+    for item in memo["core_npcs"]:
+        assert "memory_md" not in item
+    for item in mcp_srv.list_core_npcs()["core_npcs"]:
+        assert "memory_md" not in item
+
+    # 2. Dual-track recording: consult_core_npc records raw thought -> emit_npc_speech pairs polished line
+    c_res = mcp_srv.consult_core_npc("npc-vance", "调查员递过来一份医务手记")
+    assert c_res["npc_id"] == "npc-vance"
+    assert c_res["raw_response"]
+
+    mcp_srv.emit_npc_speech("npc-vance", "这份记录跟我昨天看到的症状一致。", kp_cue="她推了推桌上的便笺。")
+    turns = db.list_npc_turns("npc-vance")
+    assert len(turns) == 1
+    assert turns[0]["raw_response"] == c_res["raw_response"]
+    assert turns[0]["polished_dialogue"] == "这份记录跟我昨天看到的症状一致。"
+
+    # Unsynced polished echo pops once so NPC learns its exact spoken line on next turn
+    unsynced = db.pop_unsynced_polished_lines("npc-vance")
+    assert len(unsynced) == 1
+    assert unsynced[0]["polished_dialogue"] == "这份记录跟我昨天看到的症状一致。"
+    assert db.pop_unsynced_polished_lines("npc-vance") == []
+
+    # Dual-track compaction block preserves BOTH raw thought and KP-polished spoken words
+    dual_text = _format_npc_dual_turns_block(db.list_npc_turns("npc-vance", limit=6))
+    assert c_res["raw_response"] in dual_text
+    assert "这份记录跟我昨天看到的症状一致。" in dual_text
+
+    # 3. Self-scoped npc_memory_server ONLY sees & updates its own bound NPC
+    monkeypatch.setattr(npc_mcp, "DB", db)
+    monkeypatch.setattr(npc_mcp, "_NPC_ID", "npc-vance")
+    own = npc_mcp.read_my_memory()
+    assert own["npc_id"] == "npc-vance"
+    assert "亚瑟" not in str(own)
+    assert "绝密真相底座" not in str(own)
+    assert len(own["recent_turns"]) == 1
+    assert own["recent_turns"][0]["my_actual_spoken_words"] == "这份记录跟我昨天看到的症状一致。"
+
+    npc_mcp.save_my_memory("我刚刚看过了冯教授的手记，确认他对病症判断很准。", current_plan="下午一点同去泵站")
+    assert "冯教授" in db.get_core_npc("npc-vance")["memory_md"]
+    assert db.get_core_npc("npc-arthur")["memory_md"] == "亚瑟私密记忆……"
+
+    # 4. Per-NPC document whitelist: NPC sees ONLY its own / shared documents, never private player letters!
+    mcp_srv.deliver_handout(
+        file_name="private_letter.md",
+        title="私人密信",
+        category="letter",
+        summary="只给调查员看的信",
+        paragraphs=["绝密私信正文"],
+    )
+    mcp_srv.deliver_handout(
+        file_name="vance_ledger.xlsx",
+        title="万斯的核账抄件",
+        category="ledger",
+        summary="万斯包里的账页",
+        ledger_columns=["日期", "数量"],
+        ledger_rows=[["11-10", "2吨水泥"]],
+        known_to_npc_ids=["npc-vance"],
+    )
+
+    vance_docs = npc_mcp.read_my_documents()
+    assert vance_docs["count"] == 1
+    assert vance_docs["documents"][0]["title"] == "万斯的核账抄件"
+    assert vance_docs["documents"][0]["rows"] == [["11-10", "2吨水泥"]]
+
+    # Once player shows the private letter to Vance, grant_npc_document_access unlocks it ONLY for Vance
+    mcp_srv.grant_npc_document_access("私人密信", ["npc-vance"])
+    assert npc_mcp.read_my_documents()["count"] == 2
+
+    monkeypatch.setattr(npc_mcp, "_NPC_ID", "npc-arthur")
+    assert npc_mcp.read_my_documents()["count"] == 0
+
+
+def test_player_message_with_multiple_attached_notes(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="测试多条手记引用", use_real_event_search=False)
+    cid = meta["id"]
+
+    captured: list[str] = []
+    monkeypatch.setattr(app_main, "campaign_mgr", mgr)
+
+    async def _capture_turn(campaign_id: str, prompt: str, scene_tag=None):
+        captured.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _capture_turn)
+
+    notes_payload = [
+        {"id": "n1", "quote": "11月10日领了2吨水泥", "comment": "和账本不符", "source": "泵站副本", "createdAt": "10:55"},
+        {"id": "n2", "quote": "", "comment": "生石灰能溶解丝状物", "source": "随记", "createdAt": "12:10"},
+    ]
+
+    with TestClient(app_main.app) as client:
+        res = client.post(
+            f"/api/campaigns/{cid}/message",
+            json={"text": "我把这两条笔记翻给万斯看", "attachedNotes": notes_payload},
+        )
+        assert res.status_code == 200
+        entry = res.json()["playerEntry"]
+        assert len(entry["attachedNotes"]) == 2
+        assert captured
+        assert "11月10日领了2吨水泥" in captured[0]
+        assert "生石灰能溶解丝状物" in captured[0]
+        assert "consult_core_npc" in captured[0]
+
+
+def test_character_board_upsert_preserves_player_notes(tmp_path: Path, monkeypatch):
+    cdir = tmp_path / "camp-chars"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_BRIDGE_URL", "")
+    monkeypatch.setattr(mcp_srv, "DB", db)
+
+    res1 = mcp_srv.update_character_board(
+        characters_upsert=[
+            {
+                "id": "eleanor_vance",
+                "name": "埃莉诺·万斯",
+                "role": "审计员",
+                "avatarTone": "teal",
+                "metAt": "第 1 日 · 10:37",
+                "stance": "合作谨慎",
+                "summary": "持总委员会停机复勘令前来核查泵站。",
+            }
+        ],
+        relations_upsert=[
+            {
+                "id": "rel-inv-vance",
+                "fromId": "investigator",
+                "toId": "eleanor_vance",
+                "label": "共同查访泵站",
+                "tone": "ally",
+            }
+        ],
+    )
+    assert res1["charactersCount"] == 1
+    assert res1["relationsCount"] == 1
+
+    # Simulate player saving a personal note on Vance
+    board = db.get_kv("character_board")
+    board["characters"][0]["playerNote"] = "目前表现专业可信"
+    db.set_kv("character_board", board)
+
+    # Subsequent KP upsert MUST preserve the player's personal note
+    mcp_srv.update_character_board(
+        characters_upsert=[
+            {
+                "id": "eleanor_vance",
+                "name": "埃莉诺·万斯",
+                "stance": "信任合作",
+                "summary": "已共同进入泵站封存原版账簿。",
+            }
+        ]
+    )
+    after = db.get_kv("character_board")
+    assert after["characters"][0]["stance"] == "信任合作"
+    assert after["characters"][0]["playerNote"] == "目前表现专业可信"
+
+
+def test_on_demand_npc_history_with_offstage_darkline_and_first_touch_briefing(tmp_path: Path, monkeypatch):
+    cdir = tmp_path / "camp-anti-amnesia"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_BRIDGE_URL", "")
+    monkeypatch.setattr(mcp_srv, "DB", db)
+    mcp_srv._BRIEFED_NPCS_THIS_SESSION.clear()
+
+    mcp_srv.register_core_npc("silas_finch", "塞拉斯·芬奇牧师", "教区牧师", initial_memory_md="私密记忆")
+    mcp_srv.register_core_npc("eleanor_vance", "埃莉诺·万斯", "审计员", initial_memory_md="万斯记忆")
+    mcp_srv.update_character_board(
+        characters_upsert=[
+            {
+                "id": "silas_finch",
+                "name": "塞拉斯·芬奇牧师",
+                "role": "教区牧师",
+                "metAt": "第 1 日 · 13:05 哈德威克纹章旅店",
+                "stance": "礼貌试探",
+                "summary": "在旅店吧台初见，自报医学专家冯医生。",
+            }
+        ]
+    )
+    # Add private playerNote (must NOT leak to KP!) and try overwriting metAt (must stay immutable!)
+    board = db.get_kv("character_board")
+    board["characters"][0]["playerNote"] = "玩家私密怀疑：这牧师绝对有问题"
+    db.set_kv("character_board", board)
+
+    mcp_srv.update_character_board(
+        characters_upsert=[
+            {
+                "id": "silas_finch",
+                "name": "塞拉斯·芬奇牧师",
+                "metAt": "第 1 日 · 14:33 牧师住宅门廊",
+                "stance": "温和克制",
+            }
+        ]
+    )
+    saved_finch = db.get_kv("character_board")["characters"][0]
+    assert saved_finch["metAt"] == "第 1 日 · 13:05 哈德威克纹章旅店"
+    assert saved_finch["playerNote"] == "玩家私密怀疑：这牧师绝对有问题"
+
+    # Record spoken dialogue turns + offstage darkline + delayed intel
+    db.append_npc_turn("silas_finch", "第 1 日 · 13:05", "dialogue", "旅店", "内心", "原来是冯医生，失敬。")
+    db.append_npc_turn("silas_finch", "第 1 日 · 13:10", "dialogue", "告别", "内心", "往后去牧师住宅找我便是。")
+    db.append_npc_turn("silas_finch", "第 1 日 · 13:30", "offstage", "幕后", "暗线：把短铁撬锁回杂物橱。", "")
+    db.append_npc_turn("eleanor_vance", "第 1 日 · 13:00", "dialogue", "旅店", "内心", "先核对原簿再动身。")
+    mcp_srv.schedule_delayed_intel("silas_finch", "泵站帮工", "外地医生和万斯刚去过泵站", 20)
+
+    # 1. read_kp_memo returns ultra-thin met_characters only (zero bulk dump, zero private playerNote!)
+    memo = mcp_srv.read_kp_memo()
+    assert len(memo["met_characters"]) == 1
+    assert memo["met_characters"][0]["metAt"] == "第 1 日 · 13:05 哈德威克纹章旅店"
+    assert "玩家私密怀疑" not in str(memo["met_characters"])
+
+    # 2. On-demand get_npc_history supports multiple NPCs & includes both dialogue + offstage darkline + delayed_intels
+    hist = mcp_srv.get_npc_history(["silas_finch", "eleanor_vance"], include_offstage=True)
+    assert hist["count"] == 2
+    finch_bundle = hist["characters"][0]
+    assert any("原来是冯医生" in line for line in finch_bundle["dialogue_history"])
+    assert any("短铁撬" in line for line in finch_bundle["offstage_darkline"])
+    assert len(finch_bundle["delayed_intels"]) == 1
+    assert "玩家私密怀疑" not in str(finch_bundle)
+
+    # 3. First-touch auto-briefing in consult_core_npc (attaches on 1st call, omits on 2nd!)
+    mcp_srv._BRIEFED_NPCS_THIS_SESSION.clear()
+    c1 = mcp_srv.consult_core_npc("silas_finch", "冯医生再次登门拜访", mode="dialogue")
+    assert "kp_briefing_history" in c1
+    assert any("原来是冯医生" in line for line in c1["kp_briefing_history"]["dialogue_history"])
+    assert any("短铁撬" in line for line in c1["kp_briefing_history"]["offstage_darkline"])
+
+    c2 = mcp_srv.consult_core_npc("silas_finch", "第二句寒暄", mode="dialogue")
+    assert "kp_briefing_history" not in c2
+
+    # 4. Dark-line trigger in advance_time auto-attaches affected_npc_histories when delayed intel arrives!
+    adv = mcp_srv.advance_time(25)
+    assert len(adv["due_intels"]) == 1
+    assert len(adv["affected_npc_histories"]) == 1
+    assert adv["affected_npc_histories"][0]["npc_id"] == "silas_finch"
+
+
+def test_npc_default_8_turns_and_self_scoped_keyword_search(tmp_path: Path, monkeypatch):
+    from mcp_server import npc_memory_server as npc_mcp
+
+    cdir = tmp_path / "camp-npc-search"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+    monkeypatch.setattr(npc_mcp, "DB", db)
+
+    db.upsert_core_npc("silas_finch", "塞拉斯·芬奇牧师", "教区牧师", memory_md="核心记忆")
+    db.upsert_core_npc("eleanor_vance", "埃莉诺·万斯", "审计员", memory_md="万斯记忆")
+
+    # Add 12 turns for Finch: earliest turn mentions "旧钟楼钥匙", turns 2..12 are ordinary chatter
+    db.append_npc_turn("silas_finch", "第 1 日 · 09:00", "dialogue", "早间偶遇", "想起旧钟楼钥匙", "旧钟楼钥匙在我书房抽屉里。")
+    for i in range(2, 13):
+        db.append_npc_turn("silas_finch", f"第 1 日 · {10 + i // 2:02d}:{i % 2 * 30:02d}", "dialogue", f"日常场景{i}", f"想法{i} 钥匙", f"普通对话第{i}轮")
+
+    # Add another NPC's turn containing a secret keyword that Finch must NEVER see
+    db.append_npc_turn("eleanor_vance", "第 1 日 · 11:00", "dialogue", "秘密会面", "暗藏的蓝皮账本", "蓝皮账本在公文包里。")
+
+    monkeypatch.setattr(npc_mcp, "_NPC_ID", "silas_finch")
+
+    # 1. Default read_my_memory returns exactly the latest 8 turns (so turn 1 is outside default window)
+    mem = npc_mcp.read_my_memory()
+    assert len(mem["recent_turns"]) == 8
+    assert all("旧钟楼钥匙" not in t["my_actual_spoken_words"] for t in mem["recent_turns"])
+
+    # 2. Keyword search finds the old turn (>8 turns ago) cleanly
+    found = npc_mcp.search_my_past_turns("旧钟楼 钥匙", limit=3)
+    assert found["count"] >= 1
+    assert any("旧钟楼钥匙" in m["my_actual_spoken_words"] for m in found["matches"])
+
+    # 3. Hard cap: even if NPC asks for limit=10 on a common keyword, strictly clamped to <= 3 turns!
+    capped = npc_mcp.search_my_past_turns("钥匙", limit=10)
+    assert capped["count"] <= 3
+
+    # 4. Strict isolation: Finch CANNOT search Vance's turns!
+    leaked = npc_mcp.search_my_past_turns("蓝皮账本", limit=3)
+    assert leaked["count"] == 0
+
+
+def test_silent_character_board_refresh_adds_zero_stream_entries(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="静默人物刷新测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.append_stream_entry({"id": "e-1", "type": "kp_narration", "timestamp": "14:00", "content": "你认识了新人物老汤姆。"})
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    class _FakeHandle:
+        session_id = "fake-sid"
+
+    async def _fake_ensure(campaign_id: str):
+        return _FakeHandle()
+
+    async def _fake_send_prompt(handle, prompt: str, suppress_stream: bool = False, timeout: int = 150):
+        assert suppress_stream is True
+        assert "严禁输出任何剧情正文" in prompt
+        # Simulate KP calling update_character_board silently
+        db.set_kv(
+            "character_board",
+            {
+                "characters": [
+                    {
+                        "id": "tom_claxton",
+                        "name": "老汤姆·克拉克斯顿",
+                        "role": "泵站司炉",
+                        "avatarInitials": "汤",
+                        "avatarTone": "slate",
+                        "metAt": "第 1 日 · 14:00 泵站",
+                        "stance": "警惕寡言",
+                        "summary": "在泵站见过的老司炉。",
+                        "playerNote": "",
+                    }
+                ],
+                "relations": [],
+            },
+        )
+        return "已整理"
+
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_prompt)
+
+    client = TestClient(app_main.app)
+    before_count = len(db.list_stream_entries())
+    resp = client.post(f"/api/campaigns/{cid}/characters/refresh")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["refreshed"] is True
+    assert len(data["characterBoard"]["characters"]) == 1
+    assert data["characterBoard"]["characters"][0]["id"] == "tom_claxton"
+    # Critical guarantee: ZERO extra entries added to main chat stream!
+    assert len(db.list_stream_entries()) == before_count
+
+
+def test_mandatory_sanity_and_combat_dice_cannot_be_skipped(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="强制检定锁测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    async def _noop_kp(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_kp)
+    client = TestClient(app_main.app)
+
+    # 1. Pending sanity check MUST block freeform send with 409
+    db.create_pending_roll("roll-sc", {"id": "roll-sc", "kind": "sanity", "title": "理智检定"})
+    db.append_stream_entry(
+        {
+            "id": "card-roll-sc",
+            "type": "dice_card",
+            "timestamp": "15:00",
+            "status": "pending",
+            "request": {"id": "roll-sc", "kind": "sanity", "title": "理智检定"},
+        }
+    )
+    r_sc = client.post(f"/api/campaigns/{cid}/message", json={"text": "我假装没看见转身走"})
+    assert r_sc.status_code == 409
+    assert "理智检定" in r_sc.json()["detail"]
+
+    # Resolve SC, then insert combat_defense -> MUST also block with 409
+    db.update_stream_entry("card-roll-sc", lambda e: {**e, "status": "resolved"})
+    db.create_pending_roll("roll-cb", {"id": "roll-cb", "kind": "combat_defense", "title": "近战防御"})
+    db.append_stream_entry(
+        {
+            "id": "card-roll-cb",
+            "type": "dice_card",
+            "timestamp": "15:01",
+            "status": "pending",
+            "request": {"id": "roll-cb", "kind": "combat_defense", "title": "近战防御"},
+        }
+    )
+    r_cb = client.post(f"/api/campaigns/{cid}/message", json={"text": "我先聊两句"})
+    assert r_cb.status_code == 409
+    assert "近战受击应对" in r_cb.json()["detail"]
+
+    # Resolve combat_defense, then insert voluntary skill check -> MUST stay skippable (200)
+    db.update_stream_entry("card-roll-cb", lambda e: {**e, "status": "resolved"})
+    db.create_pending_roll("roll-sk", {"id": "roll-sk", "kind": "skill", "title": "侦查"})
+    db.append_stream_entry(
+        {
+            "id": "card-roll-sk",
+            "type": "dice_card",
+            "timestamp": "15:02",
+            "status": "pending",
+            "request": {"id": "roll-sk", "kind": "skill", "title": "侦查"},
+        }
+    )
+    r_sk = client.post(f"/api/campaigns/{cid}/message", json={"text": "算了不查了，直接离开"})
+    assert r_sk.status_code == 200
+    entries = db.list_stream_entries()
+    sk_card = next(e for e in entries if e["id"] == "card-roll-sk")
+    assert sk_card["status"] == "skipped"
+
+
+def test_handout_possession_and_present_to_npc(tmp_path: Path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="档案出示与收回测试")
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+    db = cm.get_db(cid)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(mcp_srv, "DB", db)
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_push_ui_event", lambda *a, **kw: None)
+
+    captured_prompts: list[str] = []
+
+    async def _capture_kp(campaign_id: str, prompt: str, *args, **kwargs):
+        captured_prompts.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _capture_kp)
+    client = TestClient(app_main.app)
+
+    # 1. Deliver a held handout via MCP
+    deliv = mcp_srv.deliver_handout(
+        title="十一月泵站原簿",
+        category="letter",
+        file_name="sealed_ledger.md",
+        summary="记录着 11 月 12 日夜间反常排水读数的原簿",
+        sender="泵站值班房",
+        dateline="1924-11-12",
+        paragraphs=["23:15 主泵停机十五分钟，水压读数回落。"],
+    )
+    assert deliv["delivered"] is True
+    ho_id = deliv["handout_id"]
+    ho_created = db.get_handout(ho_id)
+    assert ho_created is not None
+    assert ho_created["possession"] == "held"
+
+    # 2. Presenting a held handout succeeds (200) and forwards content + grant_npc_document_access reminder
+    r_ok = client.post(
+        f"/api/campaigns/{cid}/message",
+        json={"text": "你看这一页的停机时间。", "attachedHandoutIds": [ho_id]},
+    )
+    assert r_ok.status_code == 200
+    pe = r_ok.json()["playerEntry"]
+    assert len(pe["attachedHandouts"]) == 1
+    assert pe["attachedHandouts"][0]["id"] == ho_id
+    assert len(captured_prompts) == 1
+    assert "十一月泵站原簿" in captured_prompts[0]
+    assert "23:15 主泵停机十五分钟" in captured_prompts[0]
+    assert "grant_npc_document_access" in captured_prompts[0]
+
+    # 3. KP marks handout as returned (single copy taken back; readable as memory only)
+    upd = mcp_srv.update_handout_possession(
+        ho_id, "returned", "原簿已被站长收走锁回铁柜，无副本"
+    )
+    assert upd["updated"] is True
+    assert upd["possession"] == "returned"
+    ho_after = db.get_handout(ho_id)
+    assert ho_after is not None
+    assert ho_after["possession"] == "returned"
+    assert "铁柜" in ho_after["possessionNote"]
+
+    # 4. Attempting to present a returned handout is strictly rejected with 400
+    r_blocked = client.post(
+        f"/api/campaigns/{cid}/message",
+        json={"text": "我把原簿递给他看。", "attachedHandoutIds": [ho_id]},
+    )
+    assert r_blocked.status_code == 400
+    assert "原件已收回" in r_blocked.json()["detail"]
+
+    # 5. Player manually toggles possession back to held via REST API -> presenting works again
+    r_toggle = client.put(
+        f"/api/campaigns/{cid}/handouts/{ho_id}/possession",
+        json={"possession": "held", "possessionNote": ""},
+    )
+    assert r_toggle.status_code == 200
+    assert r_toggle.json()["handout"]["possession"] == "held"
+
+    r_ok2 = client.post(
+        f"/api/campaigns/{cid}/message",
+        json={"text": "", "attachedHandoutIds": [ho_id]},
+    )
+    assert r_ok2.status_code == 200
+    assert "随身档案" in r_ok2.json()["playerEntry"]["content"]
+
+
+def test_http_mcp_keeper_and_npc_endpoints(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="HTTP MCP 毫秒连接测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.upsert_core_npc("silas_finch", "芬奇牧师", "教区牧师", memory_md="初始记忆")
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    client = TestClient(app_main.app)
+
+    # 1. Keeper HTTP MCP: initialize -> notifications/initialized -> tools/list -> tools/call
+    r_init = client.post(
+        f"/mcp/keeper/{cid}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+    )
+    assert r_init.status_code == 200
+    assert r_init.json()["result"]["serverInfo"]["name"] == "coc7-keeper-mcp"
+
+    r_notif = client.post(
+        f"/mcp/keeper/{cid}",
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    assert r_notif.status_code == 202
+
+    r_list = client.post(
+        f"/mcp/keeper/{cid}",
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    assert r_list.status_code == 200
+    tool_names = [t["name"] for t in r_list.json()["result"]["tools"]]
+    assert "request_player_roll" in tool_names
+    assert "update_handout_possession" in tool_names
+    assert len(tool_names) >= 35
+
+    r_call = client.post(
+        f"/mcp/keeper/{cid}",
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "update_kp_memo", "arguments": {"memo_markdown": "HTTP MCP 写入验证"}},
+        },
+    )
+    assert r_call.status_code == 200
+    assert r_call.json()["result"].get("isError") is False
+    assert db.get_kv("kp_memo") == "HTTP MCP 写入验证"
+
+    # 2. NPC HTTP MCP: strictly isolated to silas_finch
+    r_npc_list = client.post(
+        f"/mcp/npc/{cid}/silas_finch",
+        json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+    )
+    assert r_npc_list.status_code == 200
+    npc_tools = [t["name"] for t in r_npc_list.json()["result"]["tools"]]
+    assert set(npc_tools) == {"read_my_memory", "save_my_memory", "read_my_documents", "search_my_past_turns"}
+
+    r_npc_read = client.post(
+        f"/mcp/npc/{cid}/silas_finch",
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "read_my_memory", "arguments": {}},
+        },
+    )
+    assert r_npc_read.status_code == 200
+    assert "初始记忆" in str(r_npc_read.json()["result"])
+
+
+def test_anti_cheat_undo_guards_and_safe_rollback(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="防作弊撤回测试")
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+    db = cm.get_db(cid)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(mcp_srv, "DB", db)
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_push_ui_event", lambda *a, **kw: None)
+
+    async def _noop_kp(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_kp)
+    client = TestClient(app_main.app)
+
+    # 1. Pure narration / error turn -> ALLOWED, removes turn + clears acpSessionId + restores text
+    db.set_acp_session_id("sid-before-undo")
+    r_send = client.post(f"/api/campaigns/{cid}/message", json={"text": "我准备再去问问牧师"})
+    assert r_send.status_code == 200
+    db.append_stream_entry({"id": "kp-err-1", "type": "kp_narration", "timestamp": "15:02", "content": "【系统提示：MCP 工具连接中断】"})
+
+    r_undo = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+    assert r_undo.status_code == 200
+    udata = r_undo.json()
+    assert udata["undone"] is True
+    assert udata["restoredText"] == "我准备再去问问牧师"
+    assert db.list_stream_entries() == []
+    assert db.get_meta().get("acpSessionId") is None
+
+    # 2. Turn with previewed (even unconfirmed!) dice -> BLOCKED (409)
+    client.post(f"/api/campaigns/{cid}/message", json={"text": "我仔细检查桌脚"})
+    db.create_pending_roll("r-prev", {"id": "r-prev", "kind": "skill", "title": "侦查", "skillName": "侦查", "skillValue": 60, "difficulty": "regular", "bonusPenalty": 0})
+    db.append_stream_entry({
+        "id": "card-r-prev",
+        "type": "dice_card",
+        "timestamp": "15:03",
+        "status": "pending",
+        "request": {"id": "r-prev", "kind": "skill", "title": "侦查"},
+        "preview": {"rolled": 88, "outcome": "fail"},
+    })
+    assert client.post(f"/api/campaigns/{cid}/undo-last-turn").status_code == 409
+
+    # 3. Turn with mandatory SC card -> BLOCKED (409)
+    db.delete_stream_entries(["card-r-prev"])
+    client.post(f"/api/campaigns/{cid}/message", json={"text": "我推开地下室铁门"})
+    db.append_stream_entry({
+        "id": "card-r-sc",
+        "type": "dice_card",
+        "timestamp": "15:04",
+        "status": "pending",
+        "request": {"id": "r-sc", "kind": "sanity", "title": "理智检定"},
+    })
+    assert client.post(f"/api/campaigns/{cid}/undo-last-turn").status_code == 409
+
+    # 4. Turn with hidden roll -> BLOCKED (409) and NEVER leaks "暗骰" in error message!
+    db.delete_stream_entries(["card-r-sc"])
+    client.post(f"/api/campaigns/{cid}/message", json={"text": "我盯着他的眼睛观察神色"})
+    mcp_srv.hidden_roll("心理学", difficulty="regular")
+    r_hid = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+    assert r_hid.status_code == 409
+    assert "暗骰" not in r_hid.json()["detail"]
+
+    # 5. Turn with NPC speech -> BLOCKED (409)
+    client.post(f"/api/campaigns/{cid}/message", json={"text": "你昨晚在哪儿？"})
+    db.append_stream_entry({"id": "npc-1", "type": "npc_speech", "timestamp": "15:05", "npcId": "silas_finch", "npcName": "芬奇牧师", "dialogue": "一直在书房。"})
+    assert client.post(f"/api/campaigns/{cid}/undo-last-turn").status_code == 409
+
+    # 6. Turn with unrolled voluntary skill card -> ALLOWED and cleans pending_rolls
+    client.post(f"/api/campaigns/{cid}/message", json={"text": "我打错字了想重说"})
+    db.create_pending_roll("r-vol", {"id": "r-vol", "kind": "skill", "title": "侦查"})
+    db.append_stream_entry({
+        "id": "card-r-vol",
+        "type": "dice_card",
+        "timestamp": "15:06",
+        "status": "pending",
+        "request": {"id": "r-vol", "kind": "skill", "title": "侦查"},
+    })
+    r_vol_undo = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+    assert r_vol_undo.status_code == 200
+    assert db.get_pending_roll("r-vol") is None

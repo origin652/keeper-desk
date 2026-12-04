@@ -1,0 +1,1594 @@
+"""coc7-keeper-mcp: Official CoC 7th Edition Keeper Rulebook MCP Server.
+
+Runs over stdio, mounted per-campaign into official `agy acp` sessions.
+Persists all secret KP state in `.internal/state.db`, syncs investigator sheet
+to `investigator.xlsx` without touching formulas, writes player-acquired paper
+materials to `handouts/`, and notifies the local FastAPI UI bridge ONLY for
+player-visible events (never for hidden_roll, delayed intel, or KP memos).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextvars
+import json
+import os
+import sys
+import urllib.request
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Literal
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
+
+# Ensure `backend/` is importable when invoked as a script by `agy acp`
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
+from mcp_server.db import CampaignDB
+from mcp_server.excel_sheet import (
+    create_handout_excel,
+    inspect_any_excel,
+    read_standard_excel_to_state,
+    sync_state_to_excel,
+)
+from mcp_server.rules.coc7_chargen import (
+    age_modifier_guidance,
+    compute_derived_stats,
+    default_skills_for_chars,
+    roll_characteristics_set,
+    roll_edu_improvement,
+    skill_development_check,
+)
+from mcp_server.rules.coc7_combat import (
+    apply_damage_calculation,
+    resolve_melee_exchange,
+    resolve_ranged_attack,
+    sort_initiative,
+)
+from mcp_server.rules.coc7_dice import (
+    combined_skill_roll,
+    evaluate_roll,
+    get_threshold,
+    load_tables,
+    opposed_roll,
+    roll_d100,
+)
+from mcp_server.rules.coc7_sanity import (
+    resolve_madness_check,
+    resolve_sanity_check,
+    roll_include_near_normal,
+    roll_madness_bout_rounds,
+)
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="CoC 7e Keeper MCP Server")
+    parser.add_argument(
+        "--campaign-dir",
+        default=os.environ.get("COC_CAMPAIGN_DIR", ""),
+        help="Path to active campaign workspace directory",
+    )
+    parser.add_argument(
+        "--history-file",
+        default=os.environ.get("COC_HISTORY_FILE", ""),
+        help="Path to global history.txt for anti-repeat campaign logs",
+    )
+    parser.add_argument(
+        "--bridge-url",
+        default=os.environ.get("COC_BRIDGE_URL", ""),
+        help="Optional local FastAPI internal webhook URL for pushing UI updates",
+    )
+    args, _ = parser.parse_known_args()
+    return args
+
+
+_ARGS = _parse_args()
+_CAMPAIGN_DIR = Path(_ARGS.campaign_dir or Path.cwd()).resolve()
+_HISTORY_FILE = (
+    Path(_ARGS.history_file).resolve()
+    if _ARGS.history_file
+    else (_CAMPAIGN_DIR.parent / "history.txt")
+)
+_TEMPLATE_XLSX = _BACKEND_ROOT / "templates" / "coc7_investigator_template.xlsx"
+_BRIDGE_URL = _ARGS.bridge_url.strip()
+
+DB: CampaignDB | None = CampaignDB(_CAMPAIGN_DIR) if _ARGS.campaign_dir else None
+mcp = MCPServer("coc7-keeper-mcp")
+_CTX_DB: contextvars.ContextVar[CampaignDB | None] = contextvars.ContextVar("keeper_db", default=None)
+_CTX_CDIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("keeper_cdir", default=None)
+_CTX_HFILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("keeper_hfile", default=None)
+_CTX_BURL: contextvars.ContextVar[str | None] = contextvars.ContextVar("keeper_burl", default=None)
+
+
+def _cdir() -> Path:
+    return _CTX_CDIR.get() or _CAMPAIGN_DIR
+
+
+def _hfile() -> Path:
+    return _CTX_HFILE.get() or _HISTORY_FILE
+
+
+def _burl() -> str:
+    override = _CTX_BURL.get()
+    return str(override if override is not None else _BRIDGE_URL).strip()
+
+
+def _db() -> CampaignDB:
+    ctx_db = _CTX_DB.get()
+    if ctx_db is not None:
+        return ctx_db
+    global DB
+    if DB is None:
+        DB = CampaignDB(_cdir())
+    return DB
+
+
+@contextmanager
+def use_campaign_context(
+    db: CampaignDB,
+    campaign_dir: Path,
+    history_file: Path,
+    bridge_url: str = "",
+) -> Iterator[None]:
+    t1 = _CTX_DB.set(db)
+    t2 = _CTX_CDIR.set(Path(campaign_dir).resolve())
+    t3 = _CTX_HFILE.set(Path(history_file).resolve())
+    t4 = _CTX_BURL.set(bridge_url)
+    try:
+        yield
+    finally:
+        _CTX_DB.reset(t1)
+        _CTX_CDIR.reset(t2)
+        _CTX_HFILE.reset(t3)
+        _CTX_BURL.reset(t4)
+
+
+def _push_ui_event(event_type: str, payload: dict[str, Any]) -> None:
+    """Push player-visible state updates to the local FastAPI WebSocket bridge."""
+    burl = _burl()
+    if not burl:
+        return
+    body = json.dumps(
+        {
+            "campaign_id": _cdir().name,
+            "type": event_type,
+            "payload": payload,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        burl,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0):
+            pass
+    except Exception:
+        # Never crash MCP tool execution if frontend bridge isn't listening
+        pass
+
+
+def _default_investigator() -> dict[str, Any]:
+    chars = {"STR": 50, "CON": 50, "SIZ": 55, "DEX": 50, "APP": 50, "INT": 60, "POW": 50, "EDU": 60}
+    derived = compute_derived_stats(chars, age=25)
+    return {
+        "name": "待车卡",
+        "occupation": "待定",
+        "age": 25,
+        "era": _db().get_meta().get("era", "1920s"),
+        "residence": "",
+        "excelFileName": "investigator.xlsx",
+        "characteristics": chars,
+        "vitals": {
+            "hp": derived["hp_max"],
+            "hpMax": derived["hp_max"],
+            "mp": derived["mp_max"],
+            "mpMax": derived["mp_max"],
+            "san": derived["starting_san"],
+            "sanMax": derived["san_max"],
+            "sanStartOfDay": derived["starting_san"],
+            "luck": 50,
+            "db": derived["db"],
+            "build": derived["build"],
+            "mov": derived["mov"],
+            "majorWound": False,
+        },
+        "madnessState": "清醒",
+        "creditRating": 0,
+        "cash": "",
+        "skills": default_skills_for_chars(chars),
+        "backstory": [
+            {"label": "个人形象", "value": ""},
+            {"label": "思想信念", "value": ""},
+            {"label": "重要之人", "value": ""},
+            {"label": "意义非凡之地", "value": ""},
+            {"label": "宝贵之物", "value": ""},
+            {"label": "特质", "value": ""},
+            {"label": "伤口与疤痕", "value": ""},
+        ],
+        "gear": [],
+    }
+
+
+def _get_sheet() -> dict[str, Any]:
+    sheet = _db().get_kv("investigator_sheet")
+    if sheet is None:
+        sheet = _default_investigator()
+        _db().set_kv("investigator_sheet", sheet)
+    return sheet
+
+
+def _save_sheet(sheet: dict[str, Any], sync_excel: bool = True) -> dict[str, Any]:
+    # Recompute derived maximums cleanly whenever saved
+    chars = sheet.get("characteristics", {})
+    age = int(sheet.get("age", 25))
+    cm_skill = 0
+    for sk in sheet.get("skills", []):
+        if sk.get("name") == "克苏鲁神话":
+            cm_skill = int(sk.get("value", 0))
+            break
+    derived = compute_derived_stats(chars, age=age, mythos_skill=cm_skill)
+    v = sheet.setdefault("vitals", {})
+    v["hpMax"] = derived["hp_max"]
+    v["mpMax"] = derived["mp_max"]
+    v["sanMax"] = derived["san_max"]
+    v["db"] = derived["db"]
+    v["build"] = derived["build"]
+    v["mov"] = derived["mov"]
+    v["hp"] = min(int(v.get("hp", derived["hp_max"])), derived["hp_max"])
+    v["mp"] = min(int(v.get("mp", derived["mp_max"])), derived["mp_max"])
+    v["san"] = min(int(v.get("san", derived["starting_san"])), derived["san_max"])
+    if "sanStartOfDay" not in v or _db().get_meta().get("status") in ("prequel", "chargen"):
+        v["sanStartOfDay"] = v["san"]
+
+    _db().set_kv("investigator_sheet", sheet)
+    _db().update_meta({"investigatorName": sheet.get("name", "待车卡")})
+
+    if sync_excel:
+        xlsx_path = _cdir() / sheet.get("excelFileName", "investigator.xlsx")
+        sync_state_to_excel(sheet, xlsx_path, template_path=_TEMPLATE_XLSX)
+
+    _push_ui_event("sheet_updated", {"investigator": sheet})
+    return sheet
+
+
+def _lookup_skill_value(sheet: dict[str, Any], skill_name: str) -> int:
+    # Allow characteristic rolls (STR/CON/SIZ/DEX/APP/INT/POW/EDU/LUCK/SAN) too
+    alias_map = {
+        "力量": "STR", "str": "STR",
+        "体质": "CON", "con": "CON",
+        "体型": "SIZ", "siz": "SIZ",
+        "敏捷": "DEX", "dex": "DEX",
+        "外貌": "APP", "app": "APP",
+        "智力": "INT", "灵感": "INT", "int": "INT",
+        "意志": "POW", "pow": "POW",
+        "教育": "EDU", "edu": "EDU",
+    }
+    raw = skill_name.strip()
+    key = raw.lower()
+    if key in ("幸运", "luck"):
+        return int(sheet["vitals"].get("luck", 50))
+    if key in ("理智", "san", "sanity"):
+        return int(sheet["vitals"].get("san", 50))
+    if key in alias_map:
+        return int(sheet["characteristics"].get(alias_map[key], 50))
+
+    # Strip optional parenthesized specialization (e.g. "科学（化学）" -> "科学")
+    import re
+    base_name = re.sub(r"[\(（].*?[\)）]", "", raw).strip()
+    base_key = base_name.lower()
+
+    skill_alias = {
+        "信用": "信用评级",
+        "credit rating": "信用评级",
+        "图书馆": "图书馆使用",
+        "克苏鲁": "克苏鲁神话",
+        "格斗": "斗殴",
+        "近战": "斗殴",
+        "射击": "手枪",
+        "侦察": "侦查",
+    }
+    canonical = skill_alias.get(key) or skill_alias.get(base_key)
+
+    skills = sheet.get("skills", [])
+    # 1. Exact match first (handles custom specialized skills if explicitly on sheet)
+    for sk in skills:
+        if sk["name"] == raw or sk["name"].lower() == key or sk.get("en", "").lower() == key:
+            return int(sk["value"])
+    # 2. Base name (without parentheses) or common alias match
+    for target in (base_name, canonical):
+        if not target:
+            continue
+        t_low = target.lower()
+        for sk in skills:
+            if sk["name"] == target or sk["name"].lower() == t_low:
+                return int(sk["value"])
+    if canonical == "信用评级" or key in ("信用评级", "信用"):
+        return int(sheet.get("creditRating", 10))
+    return 10
+
+
+def _current_time_label() -> str:
+    meta = _db().get_meta()
+    t = str(meta.get("inGameTime", "09:00"))
+    return t.split("·")[-1].strip() if "·" in t else t
+
+
+# =========================================================================
+# 1. 检定与经典掷骰工具 (CoC 7e Chapter 5)
+# =========================================================================
+
+@mcp.tool()
+def request_player_roll(
+    skill_name: str,
+    reason: str,
+    difficulty: Literal["regular", "hard", "extreme"] = "regular",
+    bonus_penalty: int = 0,
+    kind: Literal["skill", "sanity", "combat_defense", "push_confirm"] = "skill",
+    san_loss_success: str = "0",
+    san_loss_fail: str = "1d6",
+    attacker_name: str = "",
+    attacker_success_level: Literal["regular", "hard", "extreme", "fail"] = "regular",
+    attacker_roll: int = 0,
+    push_risk_warning: str = "",
+    allow_luck: bool = True,
+    allow_push: bool = True,
+) -> dict[str, Any]:
+    """向玩家对话流发送一张非阻塞矩形掷骰卡片（明骰）。
+
+    触发准则（积极交骰）：
+    - 只要玩家主动尝试观察细查（侦查/聆听/追踪等）、社交破防（说服/话术/魅惑/恐吓/信用——对方有防备、收了钱、怕惹祸或立场对立时必检，好扮演给奖励骰 `+1` 而非免检定）、体能潜行（攀爬/跳跃/潜行/妙手/锁匠等）、专业分析实操（医学/科学/会计/维修/急救等）或格斗冲突（斗殴/闪避/射击/combat_defense），先停在结果之前调用本工具交由玩家掷骰，失败按“代价/残缺信息/对方起疑”推演而非免检定。
+    - 仅纯零风险日常行为（正常走路、拿明摆着的物件）免检定。
+    - `reason` 必须简短客观，只说明当前检定对应哪一具体动作或状况，严禁在其中建议或暗示玩家下一步可以做什么。
+    - 调用后请结束本轮发言等待玩家掷骰（或玩家选择跳过直接输入新行动）。
+    """
+    sheet = _get_sheet()
+    skill_val = (
+        int(sheet["vitals"]["san"])
+        if kind == "sanity"
+        else _lookup_skill_value(sheet, skill_name)
+    )
+    roll_id = f"roll-{uuid.uuid4().hex[:8]}"
+    title_map = {
+        "skill": f"{skill_name}检定",
+        "sanity": "理智检定",
+        "combat_defense": f"近战应对 · {attacker_name}" if attacker_name else "近战应对",
+        "push_confirm": f"{skill_name} · 孤注一掷",
+    }
+    request = {
+        "id": roll_id,
+        "kind": kind,
+        "title": title_map[kind],
+        "skillName": "理智" if kind == "sanity" else skill_name,
+        "skillValue": skill_val,
+        "difficulty": difficulty,
+        "bonusPenalty": max(-2, min(2, int(bonus_penalty))),
+        "reason": reason.strip(),
+        "allowLuck": bool(allow_luck) and kind == "skill",
+        "allowPush": bool(allow_push) and kind == "skill",
+        "sanLossSuccess": san_loss_success,
+        "sanLossFail": san_loss_fail,
+        "attackerName": attacker_name or None,
+        "attackerSuccessLevel": attacker_success_level if kind == "combat_defense" else None,
+        "attackerRoll": attacker_roll if kind == "combat_defense" else None,
+        "pushRiskWarning": push_risk_warning or None,
+    }
+    _db().create_pending_roll(roll_id, request)
+
+    entry = {
+        "id": f"card-{roll_id}",
+        "type": "dice_card",
+        "timestamp": _current_time_label(),
+        "status": "pending",
+        "request": request,
+    }
+    if _burl():
+        # Defer insertion until KP finishes streaming narration for this turn so the
+        # dice card always appears cleanly BELOW KP's scene text.
+        _push_ui_event("deferred_dice_card", {"entry": entry})
+    else:
+        _db().append_stream_entry(entry)
+
+    return {
+        "status": "pending_player_action",
+        "roll_id": roll_id,
+        "skill_name": request["skillName"],
+        "skill_value": skill_val,
+        "threshold": get_threshold(skill_val, difficulty) if kind != "sanity" else skill_val,
+        "instruction": "掷骰卡片已推送到玩家对话流。请简短收尾并等待玩家投掷（或玩家直接打字采取其他行动）。",
+    }
+
+
+@mcp.tool()
+def hidden_roll(
+    skill_name: str,
+    difficulty: Literal["regular", "hard", "extreme"] = "regular",
+    bonus_penalty: int = 0,
+    context_note: str = "",
+) -> dict[str, Any]:
+    """【暗骰 - 玩家完全不可见】KP 私下替调查员投掷 d100。
+
+    适用场景：心理学判谎、被动察觉伏击/跟踪/窃听/陷阱（侦查/聆听）、潜行是否已被暗中盯上、辨认伪造品或毒物等一旦暴露失败就会让玩家用上帝视角猜真相的检定。
+    绝不会向前端推送任何可见卡片或提示。
+    """
+    sheet = _get_sheet()
+    skill_val = _lookup_skill_value(sheet, skill_name)
+    r = roll_d100(bonus_penalty)
+    _db().bump_secret_roll_seq()
+    outcome = evaluate_roll(r["rolled"], skill_val, difficulty)
+    passed = outcome not in ("fail", "fumble")
+
+    # Auto-tick skill on successful hidden roll (standard CoC 7e)
+    if passed:
+        for sk in sheet.get("skills", []):
+            if sk["name"] == skill_name and sk["name"] != "克苏鲁神话":
+                sk["ticked"] = True
+                _save_sheet(sheet, sync_excel=True)
+                break
+
+    return {
+        "secret": True,
+        "skill_name": skill_name,
+        "skill_value": skill_val,
+        "difficulty": difficulty,
+        "threshold": get_threshold(skill_val, difficulty),
+        **r,
+        "outcome": outcome,
+        "passed": passed,
+        "context_note": context_note,
+        "reminder": "这是暗骰，切勿在回复中向玩家透露点数或提及你刚投了暗骰，直接将对应感知结果自然融入叙述。",
+    }
+
+
+@mcp.tool()
+def opposed_skill_roll(
+    actor_a_name: str,
+    actor_a_skill_value: int,
+    actor_b_name: str,
+    actor_b_skill_value: int,
+    a_bonus_penalty: int = 0,
+    b_bonus_penalty: int = 0,
+) -> dict[str, Any]:
+    """CoC 7e 标准对抗检定（先比成功等级，同级比技能值高者胜）。"""
+    _db().bump_secret_roll_seq()
+    return opposed_roll(
+        actor_a_name,
+        actor_a_skill_value,
+        actor_b_name,
+        actor_b_skill_value,
+        a_bonus_penalty,
+        b_bonus_penalty,
+    )
+
+
+@mcp.tool()
+def combined_skill_check(
+    skill_a_name: str,
+    skill_b_name: str,
+    difficulty_a: Literal["regular", "hard", "extreme"] = "regular",
+    difficulty_b: Literal["regular", "hard", "extreme"] = "regular",
+    bonus_penalty: int = 0,
+) -> dict[str, Any]:
+    """CoC 7e 联合检定：掷一次 d100 同时判定两项技能。"""
+    sheet = _get_sheet()
+    val_a = _lookup_skill_value(sheet, skill_a_name)
+    val_b = _lookup_skill_value(sheet, skill_b_name)
+    return combined_skill_roll(
+        skill_a_name, val_a, skill_b_name, val_b, difficulty_a, difficulty_b, bonus_penalty
+    )
+
+
+# =========================================================================
+# 2. 理智与疯狂工具 (CoC 7e Chapter 8)
+# =========================================================================
+
+@mcp.tool()
+def sanity_check(
+    loss_on_success: str,
+    loss_on_fail: str,
+    source_key: str = "",
+    is_mythos_source: bool = False,
+    forced_roll: int | None = None,
+) -> dict[str, Any]:
+    """直接结算一次理智检定 (SC)，自动扣减 SAN、处理同种恐怖上限与克苏鲁神话技能增幅，并回写角色卡与 Excel。
+
+    注：若想让玩家亲手点击投掷 SC，请先用 `request_player_roll(kind="sanity", ...)`；
+    若需由引擎直接结算（例如玩家已投完或触发直接理智损失），则调用本工具。
+    """
+    sheet = _get_sheet()
+    vitals = sheet["vitals"]
+    cm_skill = _lookup_skill_value(sheet, "克苏鲁神话")
+    prior_loss = _db().get_entity_san_loss(source_key) if source_key else 0
+    first_mythos = is_mythos_source and cm_skill == 0
+
+    res = resolve_sanity_check(
+        current_san=int(vitals["san"]),
+        san_start_of_day=int(vitals.get("sanStartOfDay", vitals["san"])),
+        loss_on_success=loss_on_success,
+        loss_on_fail=loss_on_fail,
+        source_key=source_key,
+        prior_loss_from_source=prior_loss,
+        mythos_skill=cm_skill,
+        is_mythos_source=is_mythos_source,
+        first_mythos_exposure=first_mythos,
+        forced_roll=forced_roll,
+    )
+
+    if source_key and res["san_lost"] > 0:
+        _db().add_entity_san_loss(source_key, res["san_lost"])
+
+    vitals["san"] = res["new_san"]
+    vitals["sanMax"] = res["new_san_max"]
+    if res["mythos_gain"] > 0:
+        for sk in sheet["skills"]:
+            if sk["name"] == "克苏鲁神话":
+                sk["value"] = res["new_mythos"]
+                break
+    if res["madness_trigger"] == "permanent_madness":
+        sheet["madnessState"] = "永久疯狂"
+    elif res["madness_trigger"] == "indefinite_madness":
+        sheet["madnessState"] = "不定性疯狂"
+
+    _save_sheet(sheet, sync_excel=True)
+    return res
+
+
+@mcp.tool()
+def madness_check(
+    trigger_type: Literal["temporary", "indefinite", "permanent"] = "temporary",
+    mode: Literal["realtime", "summary"] = "realtime",
+) -> dict[str, Any]:
+    """执行 CoC 7e 疯狂判定（临时疯狂先做 INT 智力检定，成功即理解恐怖陷入疯狂）并抽取官方症状表。
+
+    若判定进入临时疯狂或不定性疯狂发作期，系统会自动掷出 1d4 轮发作锁定并决定本轮 60% 是否混入 1 个接近正常选项；
+    KP 随后必须调用 `present_madness_choices` 向玩家推送 3 个冲动行动选项。
+    """
+    sheet = _get_sheet()
+    int_val = int(sheet["characteristics"].get("INT", 60))
+    res = resolve_madness_check(int_value=int_val, trigger_type=trigger_type, mode=mode)
+    if res.get("insane"):
+        sheet["madnessState"] = res["madness_state"]
+        if trigger_type in ("temporary", "indefinite"):
+            rounds = roll_madness_bout_rounds()
+            include_near_normal = roll_include_near_normal(0.60)
+            bout_state = {
+                "active": True,
+                "madnessType": res["madness_state"],
+                "symptomName": res.get("bout_name", "急性歇斯底里"),
+                "symptomEffect": res.get("bout_effect", ""),
+                "totalRounds": rounds,
+                "remainingRounds": rounds,
+                "roundIndex": 1,
+                "includeNearNormal": include_near_normal,
+                "choiceSetId": None,
+                "choices": [],
+            }
+            _db().set_kv("madness_bout", bout_state)
+            sheet["madnessNote"] = f"{bout_state['symptomName']}（发作期 {rounds} 轮）"
+            _save_sheet(sheet, sync_excel=True)
+            _push_ui_event("madness_bout_updated", {"madnessBout": bout_state})
+
+            mix_rule = (
+                "本轮服务端 60% 判定命中【允许混入 1 个接近正常选项】：请生成 1 个接近正常但略带仓皇/勉强克制的举动 + 2 个顺着当前症状失控或偏激的举动，顺序随机打乱、不要标注哪条接近正常。"
+                if include_near_normal
+                else "本轮服务端 60% 判定未命中【无理性正常选项】：全部 3 个都必须是不同程度的疯狂冲动/扭曲举动（贴合当前症状与现场，不要设计无脑必死自杀项）。"
+            )
+            res["bout_rounds"] = rounds
+            res["include_near_normal"] = include_near_normal
+            res["next_suggested"] = (
+                f"调查员已进入【{res['madness_state']} · 即时发作期】（共 {rounds} 轮，症状：{bout_state['symptomName']}）。"
+                f"玩家自由打字栏已锁定。请在简短描写恐怖冲击与症状发作后，立刻调用 `present_madness_choices(choices=[...])` 提供本轮（第 1/{rounds} 轮）的 3 个冲动选项。{mix_rule}"
+            )
+        else:
+            sheet["madnessNote"] = f"{res.get('bout_name', '永久疯狂')}"
+            _save_sheet(sheet, sync_excel=True)
+    return res
+
+
+@mcp.tool()
+def present_madness_choices(
+    choices: list[str],
+    symptom_cue: str = "",
+) -> dict[str, Any]:
+    """在调查员处于临时疯狂/不定性疯狂发作期时，向锁定后的输入区推送 3 个冲动行动选项。
+
+    规则：
+    - 必须提供恰好 3 个简洁、具体、第一人称可执行动作（如“抓起桌上的煤油灯砸向门口”“缩到壁炉后面死死捂住耳朵”）；
+    - 严格遵守本轮系统指示的 `include_near_normal` 配比（60% 混入 1 条接近正常但略带仓皇的选项，40% 全员疯狂冲动），顺序自然打乱，切勿标注哪个正常；
+    - 玩家点击后由服务端以 20% 概率判定意志失控滑向另两项之一。
+    """
+    cleaned = [str(c).strip() for c in (choices or []) if str(c).strip()][:3]
+    if len(cleaned) < 3:
+        return {"error": "必须提供 3 个非空的疯狂冲动行动选项。"}
+
+    bout = _db().get_kv("madness_bout", None)
+    if not bout or not bout.get("active"):
+        sheet = _get_sheet()
+        rounds = roll_madness_bout_rounds()
+        bout = {
+            "active": True,
+            "madnessType": sheet.get("madnessState") if sheet.get("madnessState") != "清醒" else "临时疯狂",
+            "symptomName": sheet.get("madnessNote") or "急性精神错乱",
+            "symptomEffect": "",
+            "totalRounds": rounds,
+            "remainingRounds": rounds,
+            "roundIndex": 1,
+            "includeNearNormal": roll_include_near_normal(0.60),
+            "choiceSetId": None,
+            "choices": [],
+        }
+
+    choice_set_id = f"mad-{uuid.uuid4().hex[:8]}"
+    bout["choiceSetId"] = choice_set_id
+    bout["choices"] = [{"id": f"opt-{i}", "text": txt} for i, txt in enumerate(cleaned)]
+    if symptom_cue.strip():
+        bout["symptomCue"] = symptom_cue.strip()
+
+    _db().set_kv("madness_bout", bout)
+    if _burl():
+        _push_ui_event("deferred_madness_bout", {"madnessBout": bout})
+    return {
+        "presented": True,
+        "choice_set_id": choice_set_id,
+        "round_index": bout["roundIndex"],
+        "total_rounds": bout["totalRounds"],
+        "instruction": "3 个疯狂冲动选项已锁定推送至玩家输入栏，请简短收尾等待玩家选择。",
+    }
+
+
+@mcp.tool()
+def resolve_madness_bout(reason: str = "精神分析安抚或发作平息") -> dict[str, Any]:
+    """提前结束当前的即时疯狂发作期并解锁玩家自由输入（例如同伴精神分析检定成功或脱离刺激源）。"""
+    bout = _db().get_kv("madness_bout", None)
+    _db().set_kv("madness_bout", None)
+    sheet = _get_sheet()
+    if bout and bout.get("madnessType") == "临时疯狂":
+        sheet["madnessState"] = "清醒"
+        sheet["madnessNote"] = ""
+    elif sheet.get("madnessState") == "临时疯狂":
+        sheet["madnessState"] = "清醒"
+        sheet["madnessNote"] = ""
+    _save_sheet(sheet, sync_excel=True)
+    _push_ui_event("madness_bout_updated", {"madnessBout": None})
+    return {"resolved": True, "reason": reason, "madness_state": sheet.get("madnessState")}
+
+
+@mcp.tool()
+def alter_backstory(entry_label: str, new_text: str) -> dict[str, Any]:
+    """疯狂发作或重大事件后，按 CoC 7e 规则改写调查员某一条背景故事并同步至 Excel。"""
+    sheet = _get_sheet()
+    updated = False
+    for item in sheet.get("backstory", []):
+        if item["label"] == entry_label:
+            item["value"] = new_text
+            updated = True
+            break
+    if not updated:
+        sheet.setdefault("backstory", []).append({"label": entry_label, "value": new_text})
+    _save_sheet(sheet, sync_excel=True)
+    return {"updated": True, "label": entry_label, "value": new_text}
+
+
+# =========================================================================
+# 3. 战斗与伤势工具 (CoC 7e Chapter 6)
+# =========================================================================
+
+@mcp.tool()
+def combat_initiative(combatants: list[dict[str, Any]]) -> dict[str, Any]:
+    """按 CoC 7e 规则排定战斗先攻（敏捷降序，持已备枪械 +50 敏捷）。
+
+    combatants 每项格式：{"name": str, "dex": int, "readied_firearm": bool, "is_player": bool}
+    """
+    order = sort_initiative(combatants)
+    _db().set_kv("active_combat", {"round": 1, "order": order})
+    return {"round": 1, "order": order}
+
+
+@mcp.tool()
+def melee_exchange(
+    attacker_name: str,
+    attacker_skill: int,
+    defender_name: str,
+    defender_skill: int,
+    defense_choice: Literal["dodge", "fight_back"],
+    attacker_bonus_penalty: int = 0,
+    defender_bonus_penalty: int = 0,
+) -> dict[str, Any]:
+    """CoC 7e 近战对抗结算（严格执行闪避平级即胜、反击须高于对方成功等级的不对称规则）。"""
+    return resolve_melee_exchange(
+        attacker_name,
+        attacker_skill,
+        defender_name,
+        defender_skill,
+        defense_choice,
+        attacker_bonus_penalty,
+        defender_bonus_penalty,
+    )
+
+
+@mcp.tool()
+def ranged_attack(
+    shooter_name: str,
+    shooter_skill: int,
+    range_band: Literal["point_blank", "base", "long", "extreme"] = "base",
+    cover_penalty: bool = False,
+    into_melee: bool = False,
+    malfunction_threshold: int = 100,
+    extra_bonus_penalty: int = 0,
+) -> dict[str, Any]:
+    """CoC 7e 远程火器/射击检定（射程难度、贴身奖励、掩体/混战惩罚、故障值判定）。"""
+    return resolve_ranged_attack(
+        shooter_name,
+        shooter_skill,
+        range_band,
+        cover_penalty,
+        into_melee,
+        malfunction_threshold,
+        extra_bonus_penalty,
+    )
+
+
+@mcp.tool()
+def apply_damage_and_heal(
+    target: Literal["investigator", "npc"] = "investigator",
+    damage_formula: str = "1d4",
+    heal_amount: int = 0,
+    armor: int = 0,
+    include_db: bool = False,
+    damage_bonus: str = "0",
+    impale_max_plus_roll: bool = False,
+    npc_hp: int = 10,
+    npc_max_hp: int = 10,
+) -> dict[str, Any]:
+    """结算伤害（含护甲、重伤、濒死、即死判定）或急救/医学治疗，并自动回写调查员角色卡和 Excel。"""
+    if target == "investigator":
+        sheet = _get_sheet()
+        vitals = sheet["vitals"]
+        if heal_amount > 0:
+            vitals["hp"] = min(int(vitals["hpMax"]), int(vitals["hp"]) + int(heal_amount))
+            _save_sheet(sheet, sync_excel=True)
+            return {"target": "investigator", "healed": heal_amount, "new_hp": vitals["hp"], "max_hp": vitals["hpMax"]}
+
+        res = apply_damage_calculation(
+            damage_formula=damage_formula,
+            damage_bonus=damage_bonus,
+            armor=armor,
+            current_hp=int(vitals["hp"]),
+            max_hp=int(vitals["hpMax"]),
+            already_major_wound=bool(vitals.get("majorWound", False)),
+            include_db=include_db,
+            impale_max_plus_roll=impale_max_plus_roll,
+        )
+        vitals["hp"] = res["new_hp"]
+        vitals["majorWound"] = res["major_wound"]
+        _save_sheet(sheet, sync_excel=True)
+        return {"target": "investigator", **res}
+
+    if heal_amount > 0:
+        return {"target": "npc", "new_hp": min(npc_max_hp, npc_hp + heal_amount), "max_hp": npc_max_hp}
+
+    return {
+        "target": "npc",
+        **apply_damage_calculation(
+            damage_formula=damage_formula,
+            damage_bonus=damage_bonus,
+            armor=armor,
+            current_hp=npc_hp,
+            max_hp=npc_max_hp,
+            include_db=include_db,
+            impale_max_plus_roll=impale_max_plus_roll,
+        ),
+    }
+
+
+# =========================================================================
+# 4. 车卡、标准 Excel 模板与成长工具 (CoC 7e Chapter 3 & 5)
+# =========================================================================
+
+@mcp.tool()
+def roll_characteristics(sets: int = 1) -> dict[str, Any]:
+    """按 CoC 7e 官方规则随机掷出 1~3 组基础属性与幸运值，供玩家车卡挑选。"""
+    count = max(1, min(5, int(sets)))
+    return {"sets": [roll_characteristics_set() for _ in range(count)]}
+
+
+@mcp.tool()
+def get_chargen_rules(age: int = 25) -> dict[str, Any]:
+    """查询 CoC 7e 车卡参考：指定年龄的修正规则、经典职业列表与所有基础技能初始值。"""
+    tables = load_tables()
+    return {
+        "age_guidance": age_modifier_guidance(age),
+        "occupations": tables["occupations"],
+        "base_skills": tables["skills"],
+    }
+
+
+@mcp.tool()
+def roll_age_edu_improvement(current_edu: int, checks: int = 1) -> dict[str, Any]:
+    """执行车卡年龄修正中的教育 (EDU) 增强检定。"""
+    return roll_edu_improvement(current_edu, max(1, min(4, int(checks))))
+
+
+@mcp.tool()
+def get_investigator_sheet() -> dict[str, Any]:
+    """读取当前调查员完整角色卡状态（属性、衍生值、技能、背景与装备）。"""
+    return _get_sheet()
+
+
+@mcp.tool()
+def update_investigator_sheet(
+    name: str | None = None,
+    occupation: str | None = None,
+    age: int | None = None,
+    era: str | None = None,
+    residence: str | None = None,
+    credit_rating: int | None = None,
+    cash: str | None = None,
+    characteristics: dict[str, int] | None = None,
+    hp: int | None = None,
+    mp: int | None = None,
+    san: int | None = None,
+    luck: int | None = None,
+    skill_updates: dict[str, int] | None = None,
+    backstory_updates: dict[str, str] | None = None,
+    gear_add: list[str] | None = None,
+    gear_remove: list[str] | None = None,
+    stashed_add: list[dict[str, str]] | None = None,
+    stashed_remove: list[str] | None = None,
+) -> dict[str, Any]:
+    """更新调查员角色卡，并自动公式安全地写入明仓 `investigator.xlsx` 与推送前端实时刷新。
+
+    车卡阶段与跑团过程中（数值变动、拾取/消耗随身物品、或将大件/物资存放在旅店/马车/诊所等他处）均调用此工具：
+    - 随身携带物品用 `gear_add` / `gear_remove`；
+    - 存放在别处的物品用 `stashed_add=[{"item": "物品名", "location": "存放地点", "note": "可选备注"}]` 与 `stashed_remove=["物品名"]`（当玩家把随身物品放去别处或从别处取回时，同步增删两边）。
+    """
+    sheet = _get_sheet()
+    if name is not None:
+        sheet["name"] = name
+    if occupation is not None:
+        sheet["occupation"] = occupation
+    if age is not None:
+        sheet["age"] = int(age)
+    if era is not None:
+        sheet["era"] = era
+    if residence is not None:
+        sheet["residence"] = residence
+    if credit_rating is not None:
+        sheet["creditRating"] = int(credit_rating)
+    if cash is not None:
+        sheet["cash"] = cash
+
+    if characteristics:
+        for k, v in characteristics.items():
+            if k.upper() in sheet["characteristics"]:
+                sheet["characteristics"][k.upper()] = int(v)
+        # Re-anchor Dodge & Own Language bases if characteristics changed during chargen
+        derived = compute_derived_stats(sheet["characteristics"], age=int(sheet["age"]))
+        for sk in sheet["skills"]:
+            if sk["name"] == "闪避":
+                sk["base"] = derived["dodge_base"]
+                sk["value"] = max(sk["value"], derived["dodge_base"])
+            elif sk["name"] == "母语":
+                sk["base"] = derived["own_language_base"]
+                sk["value"] = max(sk["value"], derived["own_language_base"])
+        # If vitals still uninitialized during chargen, initialize them
+        if hp is None and sheet["vitals"]["hp"] == 10 and derived["hp_max"] != 10:
+            sheet["vitals"]["hp"] = derived["hp_max"]
+        if mp is None and sheet["vitals"]["mp"] == 10 and derived["mp_max"] != 10:
+            sheet["vitals"]["mp"] = derived["mp_max"]
+        if san is None and sheet["vitals"]["san"] == 50 and derived["starting_san"] != 50:
+            sheet["vitals"]["san"] = derived["starting_san"]
+            sheet["vitals"]["sanStartOfDay"] = derived["starting_san"]
+
+    if hp is not None:
+        sheet["vitals"]["hp"] = max(0, int(hp))
+    if mp is not None:
+        sheet["vitals"]["mp"] = max(0, int(mp))
+    if san is not None:
+        sheet["vitals"]["san"] = max(0, int(san))
+    if luck is not None:
+        sheet["vitals"]["luck"] = max(0, int(luck))
+
+    if skill_updates:
+        existing_map = {sk["name"]: sk for sk in sheet["skills"]}
+        for sk_name, sk_val in skill_updates.items():
+            if sk_name in existing_map:
+                existing_map[sk_name]["value"] = max(0, min(99, int(sk_val)))
+            else:
+                sheet["skills"].append(
+                    {
+                        "name": sk_name,
+                        "category": "学术",
+                        "base": 1,
+                        "value": max(0, min(99, int(sk_val))),
+                        "ticked": False,
+                    }
+                )
+
+    if backstory_updates:
+        bs_map = {item["label"]: item for item in sheet.get("backstory", [])}
+        for lbl, txt in backstory_updates.items():
+            if lbl in bs_map:
+                bs_map[lbl]["value"] = txt
+            else:
+                sheet.setdefault("backstory", []).append({"label": lbl, "value": txt})
+
+    if gear_add:
+        for item in gear_add:
+            if item and item not in sheet["gear"]:
+                sheet["gear"].append(item)
+    if gear_remove:
+        sheet["gear"] = [g for g in sheet["gear"] if g not in set(gear_remove)]
+
+    stashed = list(sheet.get("stashedGear") or [])
+    if stashed_add:
+        for entry in stashed_add:
+            if not isinstance(entry, dict):
+                continue
+            item_name = str(entry.get("item") or "").strip()
+            loc = str(entry.get("location") or "").strip() or "他处"
+            note = str(entry.get("note") or "").strip()
+            if not item_name:
+                continue
+            existing = next((s for s in stashed if s.get("item") == item_name), None)
+            if existing:
+                existing["location"] = loc
+                if note:
+                    existing["note"] = note
+            else:
+                obj = {"item": item_name, "location": loc}
+                if note:
+                    obj["note"] = note
+                stashed.append(obj)
+    if stashed_remove:
+        rm_set = {str(x).strip() for x in stashed_remove if str(x).strip()}
+        stashed = [s for s in stashed if s.get("item") not in rm_set]
+    sheet["stashedGear"] = stashed
+
+    saved = _save_sheet(sheet, sync_excel=True)
+    return {"saved": True, "excel_file": saved["excelFileName"], "investigator": saved}
+
+
+@mcp.tool()
+def inspect_excel_file(relative_path: str) -> dict[str, Any]:
+    """扫描当前跑团明仓目录内的任意 `.xlsx` 文件（用于审阅玩家自带车卡表或检查 Excel 账本）。"""
+    safe_path = (_cdir() / relative_path).resolve()
+    if not str(safe_path).startswith(str(_cdir())):
+        return {"error": "路径越界：仅允许读取当前跑团目录内的文件。"}
+    if not safe_path.exists():
+        return {"error": f"文件不存在：{relative_path}"}
+    # Try standard sheet import helper if matching our standard structure
+    info = inspect_any_excel(safe_path)
+    if any(s["name"] == "调查员档案" for s in info["sheets"]) and any(
+        s["name"] == "技能表" for s in info["sheets"]
+    ):
+        info["standard_coc7_parsed"] = read_standard_excel_to_state(safe_path)
+    return info
+
+
+@mcp.tool()
+def development_phase() -> dict[str, Any]:
+    """结团或幕间成长：对所有已打勾的技能一键投掷 CoC 7e 成长检定并回写 Excel。"""
+    sheet = _get_sheet()
+    results = []
+    for sk in sheet.get("skills", []):
+        if sk.get("ticked") and sk["name"] != "克苏鲁神话":
+            r = skill_development_check(sk["name"], int(sk["value"]))
+            sk["value"] = r["after"]
+            sk["ticked"] = False
+            results.append(r)
+    _save_sheet(sheet, sync_excel=True)
+    return {"growth_results": results, "excel_synced": True}
+
+
+# =========================================================================
+# 5. 活世界、独立核心角色、延迟失真情报与明仓证物
+# =========================================================================
+
+@mcp.tool()
+def update_campaign_meta(
+    title: str | None = None,
+    era: str | None = None,
+    location: str | None = None,
+    in_game_time: str | None = None,
+    weather: str | None = None,
+    real_event_seed: str | None = None,
+    dialogue_style: str | None = None,
+    status: Literal["prequel", "chargen", "active", "archived"] | None = None,
+) -> dict[str, Any]:
+    """更新本局跑团的基础元信息（标题、时代、地点、当前时间、天气与可选的本局人物对话语感基调 `dialogue_style`），同步推送至前端顶栏。"""
+    meta = _db().update_meta(
+        {
+            "title": title,
+            "era": era,
+            "location": location,
+            "inGameTime": in_game_time,
+            "weather": weather,
+            "realEventSeed": real_event_seed,
+            "dialogueStyle": dialogue_style,
+            "status": status,
+        }
+    )
+    _push_ui_event("campaign_meta_updated", {"meta": meta})
+    return meta
+
+
+@mcp.tool()
+def register_core_npc(
+    npc_id: str,
+    name: str,
+    role: str,
+    avatar_initials: str = "",
+    avatar_tone: Literal["amber", "slate", "teal", "rose"] = "slate",
+    subagent_id: str = "",
+    initial_memory_md: str = "",
+    current_plan: str = "",
+    voice_profile: str = "",
+) -> dict[str, Any]:
+    """【暗仓】登记或更新一名独立核心角色 (Tier 1) 及其声线语态档案、开局第一人称初始记忆。
+
+    参数 `voice_profile`（极重要）：用 1~2 句话写清该角色在本局时代与阶级背景下的**专属说话特征**（受教育程度、语气节奏、习惯措辞、性格防备方式以及绝不会使用的跨地域/跨时代口癖），以确保千人千面、不滑向通用 AI 腔。
+    登记后，该角色拥有由后端独立托管的隔离会话与专属自存记忆库，后续直接调用 `consult_core_npc` 即可交互，KP 无需再代管其记忆。
+    """
+    npc = _db().upsert_core_npc(
+        npc_id=npc_id,
+        name=name,
+        role=role,
+        avatar_initials=avatar_initials or None,
+        avatar_tone=avatar_tone,
+        subagent_id=subagent_id or None,
+        memory_md=initial_memory_md if initial_memory_md else None,
+        current_plan=current_plan if current_plan else None,
+        voice_profile=voice_profile.strip() if voice_profile else None,
+    )
+    return {
+        "registered": True,
+        "npc": {
+            "npc_id": npc["npc_id"],
+            "name": npc["name"],
+            "role": npc["role"],
+            "voice_profile": npc.get("voice_profile", ""),
+            "current_plan": npc["current_plan"],
+        },
+    }
+
+
+_BRIEFED_NPCS_THIS_SESSION: set[tuple[str, str]] = set()
+
+
+def _brief_key(npc_id: str) -> tuple[str, str]:
+    return (_cdir().name, npc_id)
+
+
+@mcp.tool()
+def get_npc_history(
+    npc_ids: list[str],
+    include_offstage: bool = True,
+    max_chars_per_npc: int = 2400,
+) -> dict[str, Any]:
+    """【暗仓 · 按人按需调阅】在场与某位（或多位）关键人物交谈前、或某角色幕后暗线触发时，按 `npc_ids` 精准调阅其初见信息、历次当面交谈脉络、幕后暗线动向及关联延迟情报（每人独立字数上限，不浪费无关角色上下文）。"""
+    clean_ids = [str(n).strip() for n in (npc_ids or []) if str(n).strip()]
+    cap = max(600, min(int(max_chars_per_npc), 5000))
+    bundles: list[dict[str, Any]] = []
+    for nid in clean_ids:
+        bundles.append(
+            _db().get_npc_history_bundle(
+                nid,
+                include_offstage=include_offstage,
+                max_chars=cap,
+            )
+        )
+        _BRIEFED_NPCS_THIS_SESSION.add(_brief_key(nid))
+    return {"count": len(bundles), "characters": bundles}
+
+
+@mcp.tool()
+def consult_core_npc(
+    npc_id: str,
+    scene_observation: str,
+    mode: Literal["dialogue", "offstage", "prequel"] = "dialogue",
+) -> dict[str, Any]:
+    """【暗仓 · 独立角色通道】向指定核心角色的独立隔离会话传达它此刻客观看到/听到的情况（或幕后时间流逝），获取其本轮真实态度与意图要点。
+
+    说明：
+    - 该角色在物理隔离的独立会话中自己维护终身记忆与双轨对话历史（原本想法 + 实际出口台词），KP 无需读取或代存其记忆，极大节省上下文；
+    - `scene_observation` 仅能包含该角色客观在场能感知到的言行或送达它的失真情报，严禁混入上帝视角真相；
+    - **防吃书铁律**：写 `scene_observation` 涉及调查员时，务必先核对 `read_kp_memo` 中的 `met_characters`（必要时先调 `get_npc_history(npc_ids=[...])` 过一遍在场人物的过往交谈与暗线）；若该角色先前已与调查员见过面，必须明确写明“来者正是先前在 XX 见过的调查员（及其当时自报的姓名/身份）”，**严禁把已见过面的调查员误写成“陌生绅士 / 尚不知姓名”**；
+    - 本次会话首次对某个 `npc_id` 调用本工具时（无论是当面交谈还是暗线触发），返回值会自动附带 `kp_briefing_history`（含该角色的历次交谈脉络与幕后暗线摘要），后续轮次不再重复附带；
+    - 拿到返回的要点后，若该角色当面开口，请由 KP 写成自然口语调用 `emit_npc_speech`（系统会自动把润色后的实际台词回写进该角色的双轨对话档案）。
+    """
+    bkey = _brief_key(npc_id)
+    first_touch = bkey not in _BRIEFED_NPCS_THIS_SESSION
+    briefing_before = (
+        _db().get_npc_history_bundle(npc_id, include_offstage=True, max_chars=2400)
+        if first_touch
+        else None
+    )
+    _BRIEFED_NPCS_THIS_SESSION.add(bkey)
+
+    burl = _burl()
+    if burl:
+        consult_url = burl.replace("/internal/mcp-event", "/internal/npc-consult")
+        body = json.dumps(
+            {
+                "campaign_id": _cdir().name,
+                "npc_id": npc_id,
+                "scene_observation": scene_observation,
+                "mode": mode,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            consult_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=190) as resp:
+                out = json.loads(resp.read().decode("utf-8"))
+                if briefing_before is not None:
+                    out["kp_briefing_history"] = briefing_before
+                return out
+        except Exception as exc:
+            return {"error": f"独立角色会话通信异常：{exc}"}
+
+    # Offline / unit-test fallback without live FastAPI bridge
+    npc = _db().get_core_npc(npc_id)
+    if not npc:
+        return {"error": f"未找到核心角色：{npc_id}"}
+    fallback_raw = f"（{npc['name']} 保持自身立场：{npc.get('current_plan') or '谨慎应对'}）"
+    _db().append_npc_turn(
+        npc_id=npc_id,
+        in_game_time=_current_time_label(),
+        mode=mode,
+        scene_input=scene_observation,
+        raw_response=fallback_raw,
+    )
+    res: dict[str, Any] = {
+        "npc_id": npc_id,
+        "name": npc["name"],
+        "role": npc["role"],
+        "voice_profile": npc.get("voice_profile", ""),
+        "raw_response": fallback_raw,
+    }
+    if briefing_before is not None:
+        res["kp_briefing_history"] = briefing_before
+    return res
+
+
+@mcp.tool()
+def list_core_npcs() -> dict[str, Any]:
+    """【暗仓 · 瘦名册】列出当前团已登记的核心角色索引与当前简短打算（不含长篇个人记忆，节省 KP 上下文）。"""
+    return {"core_npcs": _db().list_core_npcs_slim()}
+
+
+@mcp.tool()
+def update_character_board(
+    characters_upsert: list[dict[str, Any]] | None = None,
+    relations_upsert: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """【玩家可见 · 严格防剧透】更新右侧栏「人物关系」档案与关系网。
+
+    铁律：
+    1. **只收录玩家已经亲眼认识且知道姓名的重要人物**（例如关键同行、核心嫌疑人/证人、重要雇主或患者）；绝不收录玩家尚未见面的幕后人物、只照过一面不知姓名的路人、以及车夫/酒保等龙套；
+    2. **绝对防剧透铁律**：`role`、`stance`（玩家表面能看出的态度，如“合作谨慎 / 戒备冷淡 / 礼貌疏离”）、`summary` 与 `relations` 必须 100% 只写调查员亲眼见过、当面听闻或从明仓证据中知晓的公开事实；**若两个角色在幕后暗线（`offstage` / 延迟情报）中发生了互动、交易、报信或关系变化，但玩家/调查员尚不知情，绝对禁止写入本关系板！**；
+    3. `characters_upsert` 每项格式：`{"id": "npc_id", "name": "姓名", "role": "已知身份", "avatarTone": "amber|slate|teal|rose", "metAt": "初见时间地点", "stance": "外显态度", "summary": "玩家已知的客观信息"}`；
+    4. `relations_upsert` 每项格式：`{"id": "rel_id", "fromId": "investigator或人物id", "toId": "人物id", "label": "公开已知关系简述", "tone": "neutral|ally|tension"}`。
+    """
+    board = _db().get_kv("character_board", {"characters": [], "relations": []})
+    chars: list[dict[str, Any]] = list(board.get("characters") or [])
+    rels: list[dict[str, Any]] = list(board.get("relations") or [])
+
+    if characters_upsert:
+        char_map = {c["id"]: c for c in chars if isinstance(c, dict) and c.get("id")}
+        for item in characters_upsert:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not cid or not name:
+                continue
+            prev = char_map.get(cid, {})
+            merged = {
+                "id": cid,
+                "name": name,
+                "role": str(item.get("role") or prev.get("role") or "相关人物").strip(),
+                "avatarInitials": str(item.get("avatarInitials") or prev.get("avatarInitials") or name[0]).strip(),
+                "avatarTone": str(item.get("avatarTone") or prev.get("avatarTone") or "slate").strip(),
+                "metAt": str(prev.get("metAt") or item.get("metAt") or _current_time_label()).strip(),
+                "stance": str(item.get("stance") or prev.get("stance") or "初识").strip(),
+                "summary": str(item.get("summary") or prev.get("summary") or "").strip(),
+                "playerNote": prev.get("playerNote", ""),
+            }
+            if cid in char_map:
+                chars = [merged if c.get("id") == cid else c for c in chars]
+            else:
+                chars.append(merged)
+            char_map[cid] = merged
+
+    if relations_upsert:
+        rel_map = {r["id"]: r for r in rels if isinstance(r, dict) and r.get("id")}
+        for item in relations_upsert:
+            if not isinstance(item, dict):
+                continue
+            from_id = str(item.get("fromId") or "").strip()
+            to_id = str(item.get("toId") or "").strip()
+            label = str(item.get("label") or "").strip()
+            if not from_id or not to_id or not label:
+                continue
+            rid = str(item.get("id") or f"rel-{from_id}-{to_id}").strip()
+            tone = str(item.get("tone") or "neutral").strip()
+            if tone not in ("neutral", "ally", "tension"):
+                tone = "neutral"
+            merged_rel = {
+                "id": rid,
+                "fromId": from_id,
+                "toId": to_id,
+                "label": label,
+                "tone": tone,
+            }
+            if rid in rel_map:
+                rels = [merged_rel if r.get("id") == rid else r for r in rels]
+            else:
+                rels.append(merged_rel)
+            rel_map[rid] = merged_rel
+
+    updated_board = {"characters": chars, "relations": rels}
+    _db().set_kv("character_board", updated_board)
+    _push_ui_event("character_board_updated", {"characterBoard": updated_board})
+    return {"updated": True, "charactersCount": len(chars), "relationsCount": len(rels)}
+
+
+@mcp.tool()
+def emit_npc_speech(
+    npc_id: str,
+    dialogue: str,
+    kp_cue: str = "",
+    npc_name: str = "",
+    npc_role: str = "",
+    avatar_tone: Literal["amber", "slate", "teal", "rose"] = "slate",
+) -> dict[str, Any]:
+    """在玩家对话流中以核心角色的独立头像气泡呈现其发言（脑口分离模式），并自动将润色定稿同步至该角色的独立双轨对话记忆。
+
+    规则（脑口分离 · 去 AI 味与千人千面）：
+    1. **独立角色当大脑**：先调用 `consult_core_npc(npc_id, scene_observation, mode="dialogue")` 获取该角色本轮的真实意图、边界与 `voice_profile`；
+    2. **严格贴合本局语感与个人声线**：紧扣本局 `dialogueStyle` 与该角色的 `voice_profile`（教养、职业、性格、节奏）来写台词，严禁冒出脱离本局时代与地域的评书/戏腔/市井套话（如“您耳朵倒尖”“既如此我不绕弯子”“古怪玩意儿”“实话实说吧”）；
+    3. **拒绝迎合式四要素打包汇报**：哪怕检定成功让对方松口，也按角色体面与防备感**自然零碎地只放出一截信息**，别一口气工整背诵时间、地点、物证、心理动机四要素；
+    4. **拒绝复读静态动作与多余环境尾段**：`kp_cue` 只写本轮新出现的细微变化，**已提过的静态姿态（如手插口袋、桌上物件）未变化就绝不连续几轮复读**；若本轮是纯面对面交谈且 `emit_npc_speech` 已完整呈现回应，KP 正文可以留空（不输出多余旁白）或只补 1 句必要承接，严禁每轮结尾都硬续“灯光/窗外雨声/某某静静等你下句话”的凑字尾段。
+    """
+    npc = _db().get_core_npc(npc_id)
+    name = npc["name"] if npc else (npc_name or npc_id)
+    role = npc["role"] if npc else (npc_role or "在场人物")
+    initials = npc["avatar_initials"] if npc else (name[0] if name else "人")
+    tone = npc["avatar_tone"] if npc else avatar_tone
+
+    clean_diag = dialogue.strip()
+    clean_cue = kp_cue.strip()
+    ts_label = _current_time_label()
+
+    entry = {
+        "id": f"npc-{uuid.uuid4().hex[:8]}",
+        "type": "npc_speech",
+        "timestamp": ts_label,
+        "npcId": npc_id,
+        "npcName": name,
+        "npcRole": role,
+        "avatarInitials": initials,
+        "avatarTone": tone,
+        "dialogue": clean_diag,
+        "kpCue": clean_cue or None,
+    }
+    _db().append_stream_entry(entry)
+    if npc:
+        _db().attach_polished_to_latest_npc_turn(npc_id, ts_label, clean_diag, clean_cue)
+    _push_ui_event("stream_entry", {"entry": entry})
+    return {"emitted": True, "entry_id": entry["id"], "speaker": name}
+
+
+@mcp.tool()
+def schedule_delayed_intel(
+    target_npc_id: str,
+    messenger: str,
+    distorted_content: str,
+    delay_minutes: int,
+) -> dict[str, Any]:
+    """【暗仓 - 玩家不可见】向幕后核心角色挂入一条带真实时代时间差与传话失真的延迟情报。
+
+    当调查员留下破绽、惊动目击者或公开打听某人底细时调用。
+    `distorted_content` 必须从 `messenger` 的局限视角与私心改写（可遗漏、误判或夸大），绝非高清无损实况。
+    """
+    intel_id = f"intel-{uuid.uuid4().hex[:8]}"
+    record = _db().schedule_intel(
+        intel_id=intel_id,
+        target_npc_id=target_npc_id,
+        messenger=messenger,
+        distorted_content=distorted_content,
+        delay_minutes=delay_minutes,
+    )
+    return {"scheduled": True, **record}
+
+
+@mcp.tool()
+def cancel_intel(intel_id: str, reason: str = "被调查员截断") -> dict[str, Any]:
+    """【暗仓】若调查员在消息送达前拦截了报信人或切断了通讯，作废对应的延迟情报。"""
+    ok = _db().cancel_intel(intel_id, reason=reason)
+    return {"cancelled": ok, "intel_id": intel_id, "reason": reason}
+
+
+OFFSTAGE_PULSE_MINUTES = 90
+
+
+@mcp.tool()
+def advance_time(minutes: int, weather: str | None = None) -> dict[str, Any]:
+    """推进游戏内时钟，自动检查并弹出所有到期的延迟失真情报，并按累计游戏时间（每 90 分钟）触发暗部日程同步脉冲。
+
+    跨地点移动、深入搜查、长谈或休整时调用。若有到期情报或触发暗部脉冲，请同步幕后核心角色 Subagent 的真实去向与决定并落盘。
+    """
+    prev_day = int(_db().get_meta().get("day", 1))
+    meta, due_intels = _db().advance_clock(minutes)
+    if weather:
+        meta = _db().update_meta({"weather": weather})
+
+    # If crossed into a new game day, reset sanStartOfDay for Indefinite Madness tracking
+    if int(meta.get("day", 1)) > prev_day:
+        sheet = _get_sheet()
+        sheet["vitals"]["sanStartOfDay"] = sheet["vitals"]["san"]
+        _save_sheet(sheet, sync_excel=True)
+
+    _push_ui_event("campaign_meta_updated", {"meta": meta})
+    pending_count = len(_db().list_pending_intel())
+
+    now_min = int(meta.get("clockMinutes", 540))
+    last_offstage_min = int(_db().get_kv("last_offstage_tick_min", 540))
+    elapsed_offstage = max(0, now_min - last_offstage_min)
+    offstage_pulse = elapsed_offstage >= OFFSTAGE_PULSE_MINUTES
+    if offstage_pulse:
+        _db().set_kv("last_offstage_tick_min", now_min)
+
+    action_parts: list[str] = []
+    if due_intels:
+        action_parts.append(
+            f"已有 {len(due_intels)} 条幕后延迟情报到期送达！请调用 `consult_core_npc(npc_id, distorted_content, mode='offstage')` "
+            "将失真情报送达对应幕后核心角色（角色会自行保存个人记忆），你只需将客观世界层面的变动记入 `update_kp_memo`（切勿向玩家剧透或写入人物关系板）。"
+        )
+    if offstage_pulse:
+        action_parts.append(
+            f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
+            "请对相关幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
+        )
+
+    next_action = "\n".join(action_parts) if action_parts else None
+
+    # When dark-line delayed intels fire, attach per-NPC dark-line history bundles for affected targets!
+    affected_histories: list[dict[str, Any]] = []
+    if due_intels:
+        seen_targets: set[str] = set()
+        for intel in due_intels:
+            tid = str(intel.get("target_npc_id") or "").strip()
+            if tid and tid not in seen_targets:
+                seen_targets.add(tid)
+                affected_histories.append(
+                    _db().get_npc_history_bundle(tid, include_offstage=True, max_chars=2400)
+                )
+                _BRIEFED_NPCS_THIS_SESSION.add(_brief_key(tid))
+
+    return {
+        "in_game_time": meta["inGameTime"],
+        "clock_minutes": now_min,
+        "due_intels": due_intels,
+        "affected_npc_histories": affected_histories,
+        "remaining_pending_intels": pending_count,
+        "offstage_pulse_triggered": offstage_pulse,
+        "elapsed_since_last_offstage_minutes": elapsed_offstage,
+        "next_suggested_action": next_action,
+    }
+
+
+@mcp.tool()
+def deliver_handout(
+    file_name: str,
+    title: str,
+    category: Literal["newspaper", "letter", "ledger", "sketch"],
+    summary: str,
+    paragraphs: list[str] | None = None,
+    masthead: str = "",
+    dateline: str = "",
+    byline: str = "",
+    sender: str = "",
+    marginalia: str = "",
+    ledger_sheet_name: str = "明细",
+    ledger_columns: list[str] | None = None,
+    ledger_rows: list[list[str]] | None = None,
+    svg_markup: str = "",
+    known_to_npc_ids: list[str] | None = None,
+    possession: Literal["held", "returned"] = "held",
+    possession_note: str = "",
+) -> dict[str, Any]:
+    """将调查员实际获得的纸质/表格/简图资料写入明仓 `handouts/` 并向对话流推送可点击阅览卡片。
+
+    参数 `known_to_npc_ids`：可选填入原本就持有、撰写或知晓该文件全文的核心角色 `npc_id` 列表（例如由万斯从自己包里拿出的单据填 `["eleanor_vance"]`），以便该角色在独立会话中也能通过 `read_my_documents` 查阅原件全文；未列入的角色看不见该文件。
+    参数 `possession`：默认 `"held"`（调查员随身持有原件或副本，可随时当面出示给 NPC）；若调查员只是当场过目、没有带走原件也无副本，填 `"returned"`（保留在档案栏供玩家记忆对照阅读，但锁定不可出示），并可用 `possession_note` 简注去向。
+
+    风格要求（极重要）：
+    - 内容必须像现实世界的平实原件：报纸克制简练、账本以平淡日常流水为主（绝不自带红字解说指出破绽）、信件/日志符合写作者真实身份与年代语境，切忌过度戏剧化或把真相直接塞进旁注里。
+    """
+    safe_name = Path(file_name).name
+    handout_id = f"ho-{uuid.uuid4().hex[:8]}"
+    acquired_at = _db().get_meta().get("inGameTime", "当前")
+    out_path = _cdir() / "handouts" / safe_name
+
+    clean_npcs = [str(n).strip() for n in (known_to_npc_ids or []) if str(n).strip()]
+    poss = "returned" if possession == "returned" else "held"
+    payload: dict[str, Any] = {
+        "id": handout_id,
+        "fileName": safe_name,
+        "title": title,
+        "category": category,
+        "acquiredAt": acquired_at,
+        "summary": summary,
+        "unread": True,
+        "possession": poss,
+        "knownToNpcs": clean_npcs,
+    }
+    if possession_note.strip():
+        payload["possessionNote"] = possession_note.strip()
+
+    if category == "ledger" and ledger_columns and ledger_rows is not None:
+        if not safe_name.lower().endswith(".xlsx"):
+            safe_name = f"{safe_name}.xlsx"
+            out_path = _cdir() / "handouts" / safe_name
+            payload["fileName"] = safe_name
+        create_handout_excel(out_path, ledger_sheet_name, ledger_columns, ledger_rows)
+        payload["ledger"] = {
+            "sheetName": ledger_sheet_name,
+            "columns": ledger_columns,
+            "rows": [{"cells": [str(c) for c in row]} for row in ledger_rows],
+        }
+    elif category == "sketch" and svg_markup:
+        if not safe_name.lower().endswith(".svg"):
+            safe_name = f"{safe_name}.svg"
+            out_path = _cdir() / "handouts" / safe_name
+            payload["fileName"] = safe_name
+        out_path.write_text(svg_markup, encoding="utf-8")
+        payload["svgMarkup"] = svg_markup
+    else:
+        # Newspaper or letter/diary saved as crisp Markdown
+        lines = [f"# {title}", ""]
+        if masthead:
+            lines.append(f"**{masthead}**")
+        if dateline:
+            lines.append(f"*{dateline}*" + (f" · {byline}" if byline else ""))
+        if sender:
+            lines.append(f"署名/笔迹：{sender}")
+        lines.append("")
+        for p in paragraphs or []:
+            lines.append(p)
+            lines.append("")
+        if marginalia:
+            lines.append(f"> {marginalia}")
+        out_path.write_text("\n".join(lines), encoding="utf-8")
+        payload["masthead"] = masthead or None
+        payload["dateline"] = dateline or None
+        payload["byline"] = byline or None
+        payload["sender"] = sender or None
+        payload["paragraphs"] = paragraphs or []
+        payload["marginalia"] = marginalia or None
+
+    _db().save_handout(payload)
+
+    entry = {
+        "id": f"ho-slip-{handout_id}",
+        "type": "handout_delivered",
+        "timestamp": _current_time_label(),
+        "handoutId": handout_id,
+        "title": title,
+        "fileName": payload["fileName"],
+        "category": category,
+        "summary": summary,
+    }
+    _db().append_stream_entry(entry)
+    _push_ui_event("handout_delivered", {"handout": payload, "entry": entry})
+    return {"delivered": True, "handout_id": handout_id, "path": f"handouts/{payload['fileName']}"}
+
+
+@mcp.tool()
+def list_handouts() -> dict[str, Any]:
+    """列出玩家当前已获取并存入明仓的所有纸质资料（含各资料已授权可翻阅的 `knownToNpcs` 名单）。"""
+    return {"handouts": _db().list_handouts()}
+
+
+@mcp.tool()
+def grant_npc_document_access(handout_id_or_title: str, npc_ids: list[str]) -> dict[str, Any]:
+    """【暗仓】当调查员把某份明仓资料当面递给某位核心角色过目（或某角色获得了该资料）时，将该角色 `npc_id` 加入该资料的经手人白名单，使其能通过 `read_my_documents` 查阅原件细节。"""
+    updated = _db().grant_handout_to_npcs(handout_id_or_title, npc_ids)
+    if not updated:
+        return {"error": f"未找到匹配资料或角色列表为空：{handout_id_or_title}"}
+    return {
+        "granted": True,
+        "handout_id": updated["id"],
+        "title": updated["title"],
+        "known_to_npcs": updated.get("knownToNpcs", []),
+    }
+
+
+@mcp.tool()
+def update_handout_possession(
+    handout_id_or_title: str,
+    possession: Literal["held", "returned"],
+    possession_note: str = "",
+) -> dict[str, Any]:
+    """更新某份明仓档案的物理持有状态（不删除档案，仍保留给玩家记忆对照阅读）。
+
+    - `possession="returned"`：原件被收回、归还他人或留在他处且调查员手里无副本——档案保留可阅，但锁定「无法当面出示给 NPC」；
+    - `possession="held"`：调查员重新拿回原件或抄录/获得了副本，恢复可出示状态。
+    """
+    updated = _db().update_handout_possession(handout_id_or_title, possession, possession_note)
+    if not updated:
+        return {"error": f"未找到匹配档案：{handout_id_or_title}"}
+    _push_ui_event("handout_updated", {"handout": updated})
+    return {
+        "updated": True,
+        "handout_id": updated["id"],
+        "title": updated["title"],
+        "possession": updated.get("possession", "held"),
+        "possession_note": updated.get("possessionNote", ""),
+    }
+
+
+# =========================================================================
+# 6. KP 暗仓活笔记 & 全局防重历史日志
+# =========================================================================
+
+@mcp.tool()
+def update_kp_memo(memo_markdown: str, truth_archive_markdown: str | None = None) -> dict[str, Any]:
+    """【暗仓 - 玩家与角色 Subagent 均不可见】更新 KP 自己的活备忘录（及可选的前传真相档案）。"""
+    _db().set_kv("kp_memo", memo_markdown)
+    if truth_archive_markdown is not None:
+        _db().set_kv("truth_archive", truth_archive_markdown)
+    return {"saved": True, "memo_length": len(memo_markdown)}
+
+
+@mcp.tool()
+def read_kp_memo() -> dict[str, Any]:
+    """【暗仓】读取 KP 活备忘录、前传真相档案、挂起延迟情报、核心角色瘦名册及极薄的已见面人物初见名录（具体某角色的详细过往交谈与幕后暗线请按需调用 `get_npc_history(npc_ids=[...])` 或在首次 `consult_core_npc` 时自动获取）。"""
+    return {
+        "kp_memo": _db().get_kv("kp_memo", ""),
+        "truth_archive": _db().get_kv("truth_archive", ""),
+        "pending_intels": _db().list_pending_intel(),
+        "core_npcs": _db().list_core_npcs_slim(),
+        "met_characters": _db().list_met_characters_slim(),
+        "meta": _db().get_meta(),
+    }
+
+
+@mcp.tool()
+def read_play_history() -> dict[str, Any]:
+    """读取全局 `history.txt` 历史跑团避坑清单（开新局创世前必读，用以主动避开以往时空、异变与冲突套路）。"""
+    if not _hfile().exists():
+        return {"history": "", "count": 0}
+    text = _hfile().read_text(encoding="utf-8").strip()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return {"history": text, "count": len(lines)}
+
+
+@mcp.tool()
+def append_play_history(summary_line: str) -> dict[str, Any]:
+    """开局或结团后，往全局 `history.txt` 追加一行极简摘要（时代/地点/核心异变/矛盾结构）供未来开团避重。"""
+    _hfile().parent.mkdir(parents=True, exist_ok=True)
+    clean = summary_line.strip().replace("\n", " ")
+    with _hfile().open("a", encoding="utf-8") as f:
+        f.write(clean + "\n")
+    return {"appended": True, "line": clean}
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

@@ -1,0 +1,2282 @@
+"""FastAPI local server bridging the Antigravity-style CoC 7e Web UI,
+official `agy acp` sessions, and `coc7-keeper-mcp`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = _BACKEND_ROOT.parent
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
+from app.acp_client import AcpSessionManager, detect_default_proxy, launch_official_login
+from app.campaign_manager import CampaignManager, get_standard_data_dir
+from app.mcp_http import handle_keeper_mcp_request, handle_npc_mcp_request
+from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
+from app.sync_engine import SyncManager
+from mcp_server.excel_sheet import sync_state_to_excel
+from mcp_server.rules.coc7_dice import (
+    calculate_luck_cost,
+    evaluate_roll,
+    get_threshold,
+    is_fumble,
+    roll_d100,
+    roll_formula,
+)
+from mcp_server.rules.coc7_sanity import (
+    resolve_madness_choice_slip,
+    roll_include_near_normal,
+)
+
+BRIDGE_PORT = int(os.environ.get("KEEPER_DESK_PORT", "8765"))
+BRIDGE_EVENT_URL = f"http://127.0.0.1:{BRIDGE_PORT}/internal/mcp-event"
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("KEEPER_DESK_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return get_standard_data_dir()
+    return _PROJECT_ROOT
+
+
+DATA_DIR = _resolve_data_dir()
+campaign_mgr = CampaignManager(_PROJECT_ROOT, data_dir=DATA_DIR)
+RUNTIME_CONFIG_PATH = campaign_mgr.campaigns_root / "runtime_config.json"
+
+
+def _load_runtime_config() -> dict[str, str]:
+    default_target = "windows" if platform.system() == "Windows" else "native"
+    defaults = {
+        "acpTarget": default_target,
+        "wslDistro": "Ubuntu-24.04",
+        "proxyUrl": detect_default_proxy(),
+    }
+    if RUNTIME_CONFIG_PATH.exists():
+        try:
+            saved = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+            for k in defaults:
+                if isinstance(saved.get(k), str):
+                    defaults[k] = saved[k]
+        except Exception:
+            pass
+    return defaults
+
+
+def _save_runtime_config(cfg: dict[str, str]) -> dict[str, str]:
+    RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RUNTIME_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+_runtime_cfg = _load_runtime_config()
+acp_mgr = AcpSessionManager(
+    python_exe=sys.executable,
+    mcp_server_script=_BACKEND_ROOT / "mcp_server" / "server.py",
+    history_file=campaign_mgr.history_file,
+    bridge_url=BRIDGE_EVENT_URL,
+    acp_target=_runtime_cfg["acpTarget"],
+    wsl_distro=_runtime_cfg["wslDistro"],
+    proxy_url=_runtime_cfg["proxyUrl"],
+)
+
+
+class ConnectionHub:
+    """Broadcasts live WebSocket events per campaign_id."""
+
+    def __init__(self) -> None:
+        self._clients: dict[str, set[WebSocket]] = {}
+
+    async def connect(self, campaign_id: str, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.setdefault(campaign_id, set()).add(ws)
+
+    def disconnect(self, campaign_id: str, ws: WebSocket) -> None:
+        conns = self._clients.get(campaign_id)
+        if conns:
+            conns.discard(ws)
+
+    async def broadcast(self, campaign_id: str, event_type: str, payload: dict[str, Any]) -> None:
+        conns = list(self._clients.get(campaign_id, set()))
+        if not conns:
+            return
+        msg = {"type": event_type, "payload": payload}
+        dead: list[WebSocket] = []
+        for ws in conns:
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(campaign_id, ws)
+
+
+hub = ConnectionHub()
+_briefing_inflight: set[str] = set()
+_compact_inflight: set[str] = set()
+_npc_compact_inflight: set[tuple[str, str]] = set()
+_char_refresh_inflight: set[str] = set()
+_active_kp_turns: set[str] = set()
+_deferred_turn_entries: dict[str, list[dict[str, Any]]] = {}
+_deferred_madness_bout: dict[str, dict[str, Any]] = {}
+
+# Soft token threshold for lossless CoC compaction (well before 1M hard cap, preserves reasoning quality)
+SOFT_COMPACT_THRESHOLD_TOKENS = 200_000
+SOFT_NPC_COMPACT_TOKENS = 160_000
+
+
+async def _on_sync_campaign_updated(campaign_id: str, info: dict[str, Any]) -> None:
+    action = info.get("action", "")
+    if action in ("pulled", "auto_merged", "resolved_use_remote", "restored"):
+        # Drop live ACP handles for this campaign so next turn re-anchors onto pulled timeline cleanly
+        for store in (acp_mgr.sessions, acp_mgr.map_sessions, acp_mgr.npc_hosts):
+            h = store.pop(campaign_id, None)
+            if h:
+                if h.reader_task:
+                    h.reader_task.cancel()
+                if h.proc.returncode is None:
+                    h.proc.terminate()
+        try:
+            snap = campaign_mgr.get_campaign_snapshot(campaign_id)
+            await hub.broadcast(campaign_id, "sync_pulled", {"info": info, "snapshot": snap})
+        except Exception:
+            await hub.broadcast(campaign_id, "sync_pulled", {"info": info})
+    elif action == "conflict":
+        await hub.broadcast(campaign_id, "sync_conflict", {"conflict": info.get("conflict")})
+
+
+sync_mgr = SyncManager(
+    data_dir=DATA_DIR,
+    campaign_mgr=campaign_mgr,
+    on_campaign_updated=_on_sync_campaign_updated,
+)
+
+
+async def _background_sync_poller() -> None:
+    """Periodically poll remote campaign heads (every 60s) to notify UI of updates from other devices."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if sync_mgr.is_ready and sync_mgr.config.auto_sync:
+                res = await sync_mgr.check_remote_updates()
+                updates = res.get("updates") or {}
+                for cid, upd in updates.items():
+                    await hub.broadcast(cid, "sync_remote_available", {"campaignId": cid, "update": upd})
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            continue
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    poller = asyncio.create_task(_background_sync_poller())
+    yield
+    poller.cancel()
+    await sync_mgr.flush_pending(timeout_seconds=4.0)
+    await acp_mgr.close_all()
+
+
+app = FastAPI(title="Keeper Desk · CoC 7e ACP Bridge", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _current_time_str(campaign_id: str) -> str:
+    meta = campaign_mgr.get_db(campaign_id).get_meta()
+    t = str(meta.get("inGameTime", "当前"))
+    return t.split("·")[-1].strip() if "·" in t else t
+
+
+async def _make_event_cb(campaign_id: str):
+    async def _cb(event_type: str, payload: dict[str, Any]) -> None:
+        await hub.broadcast(campaign_id, event_type, payload)
+
+    return _cb
+
+
+async def _ensure_campaign_session(campaign_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    saved_sid = meta.get("acpSessionId")
+    cb = await _make_event_cb(campaign_id)
+    handle = await acp_mgr.ensure_session(
+        campaign_id=campaign_id,
+        campaign_dir=campaign_mgr.campaign_dir(campaign_id),
+        event_cb=cb,
+        saved_session_id=saved_sid,
+    )
+    if handle.session_id and handle.session_id != saved_sid:
+        db.update_meta({"acpSessionId": handle.session_id})
+    return handle
+
+
+def _build_style_anchor(meta: dict[str, Any]) -> str:
+    """Build a lightweight per-turn anti-drift speech reminder anchored to this campaign's stage."""
+    era = str(meta.get("era") or "").strip()
+    loc = str(meta.get("location") or "").strip()
+    stage = " · ".join(p for p in (era, loc) if p) or "当前时代与地点"
+    custom = str(meta.get("dialogueStyle") or "").strip()
+    if custom:
+        tone_hint = f"本局语感基调（KP 开局定调）：{custom}"
+    else:
+        tone_hint = f"本局舞台：{stage}，请严格贴合当地年代与人物身份的真实口语发声，避开不合该地域/时代的方言俗语、跨年代词或网文套话"
+    return (
+        f"[隐性执业锚点 · 勿向玩家提及：{tone_hint}。"
+        "1) 人物语言与去 AI 味：全体人物严格按本局语感与各自的 `voice_profile` 说话，避开不合地域/年代的评书腔、茶馆套话或油滑客套（如“您耳朵倒尖”“既如此不绕弯子”）；哪怕检定成功让对方松口，也只按真实性格克制地先吐出半截或一两个点，绝不一次打包汇报时间地点细节动机四要素；"
+        "2) 严禁复读与凑字尾段：未发生变化的静态姿态或环境道具（如手插口袋、灯光、雨声、桌上纸笔）说过一次即可，绝不连续多轮复读打聚光灯；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
+        "3) 积极交骰：每轮判断玩家行动是否涉及观察细查、有防备/利益牵扯的社交交涉、体能潜行、专业分析或格斗风险——有不确定性就先停在结果前调 request_player_roll（好扮演给奖励骰而非免检定）；"
+        "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。]"
+    )
+
+
+async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = None) -> dict[str, Any]:
+    """Run a visible KP turn via official `agy acp`, stream chunks, and persist final entry."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    stream_id = f"kp-{uuid.uuid4().hex[:8]}"
+    _active_kp_turns.add(campaign_id)
+    _deferred_turn_entries.setdefault(campaign_id, [])
+
+    try:
+        handle = await _ensure_campaign_session(campaign_id)
+
+        # If this is a fresh ACP session resuming an existing campaign (e.g. after restart/rollback),
+        # automatically instruct KP to load the latest SKILL.md + dark-vault memo + recent visible turns.
+        effective_prompt = prompt
+        if handle.is_fresh_session:
+            handle.is_fresh_session = False
+            existing_entries = db.list_stream_entries()
+            if len(existing_entries) > 1:
+                recent = existing_entries[-6:]
+                recap_lines = []
+                for e in recent:
+                    t = e.get("type")
+                    if t == "kp_narration":
+                        recap_lines.append(f"[KP {e.get('timestamp','')}] {str(e.get('content',''))[:400]}")
+                    elif t == "player_action":
+                        recap_lines.append(f"[调查员 {e.get('timestamp','')}] {str(e.get('content',''))[:240]}")
+                    elif t == "npc_speech":
+                        recap_lines.append(f"[{e.get('npcName','NPC')} {e.get('timestamp','')}] {str(e.get('dialogue',''))[:260]}")
+                recap_text = "\n".join(recap_lines)
+                encounters_block = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
+                encounters_section = f"\n\n{encounters_block}" if encounters_block else ""
+                effective_prompt = (
+                    "[系统读档续接：这是一个新启动的会话。请先阅读最新的 `.agents/skills/coc7-kp/SKILL.md`，"
+                    "并调用 `read_kp_memo`（含瘦名册与已见面关键人物交谈脉络）、`get_investigator_sheet` 与 `list_handouts` 恢复暗仓真值与角色状态；切勿调用 `run_command` 等终端命令；"
+                    "核心角色由独立会话自管记忆，互动或暗部同步时直接调用 `consult_core_npc(npc_id, ...)` 即可——但给已见过调查员的核心角色写 `scene_observation` 时，严禁把调查员误写成陌生人。]"
+                    f"{encounters_section}\n\n"
+                    f"最近现场记录（供无缝衔接）：\n{recap_text}\n\n"
+                    f"{prompt}"
+                )
+
+        if meta.get("status") == "active" and not prompt.startswith("[系统内部指令"):
+            effective_prompt = f"{effective_prompt}\n\n{_build_style_anchor(meta)}"
+
+        await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
+        full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
+    except Exception as exc:
+        _active_kp_turns.discard(campaign_id)
+        _deferred_turn_entries.pop(campaign_id, None)
+        _deferred_madness_bout.pop(campaign_id, None)
+        err_msg = str(exc) or f"{type(exc).__name__}"
+        await hub.broadcast(campaign_id, "focus", {"text": None})
+        await hub.broadcast(
+            campaign_id,
+            "undo_status_updated",
+            {"undoStatus": _public_undo_status(campaign_id, db)},
+        )
+        await hub.broadcast(campaign_id, "error", {"message": err_msg})
+        raise HTTPException(status_code=500, detail=err_msg)
+
+    entry = None
+    cleaned_full = full_text.strip()
+    if cleaned_full and cleaned_full not in ("。", "…", "...", "（无）", "无"):
+        entry = {
+            "id": stream_id,
+            "type": "kp_narration",
+            "timestamp": _current_time_str(campaign_id),
+            "sceneTag": scene_tag,
+            "content": cleaned_full,
+        }
+        db.append_stream_entry(entry)
+    await hub.broadcast(campaign_id, "kp_stream_end", {"id": stream_id, "entry": entry})
+
+    # Flush deferred dice cards right AFTER KP's narration so order is always:
+    # Player Action -> KP Narration -> Inline Dice Card.
+    _active_kp_turns.discard(campaign_id)
+    deferred = _deferred_turn_entries.pop(campaign_id, [])
+    for card_entry in deferred:
+        db.append_stream_entry(card_entry)
+        await hub.broadcast(campaign_id, "stream_entry", {"entry": card_entry})
+
+    # Flush deferred madness choice lock panel right after narration
+    deferred_bout = _deferred_madness_bout.pop(campaign_id, None)
+    if deferred_bout is not None:
+        await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": deferred_bout})
+
+    # Anti-deadlock safety net: if investigator is in an active madness bout with NO choices yet
+    # AND no pending dice card awaiting player roll, prompt KP silently once to issue 3 choices.
+    bout_now = db.get_kv("madness_bout", None)
+    has_pending_dice = any(
+        e.get("type") == "dice_card" and e.get("status") == "pending"
+        for e in db.list_stream_entries()
+    )
+    if (
+        bout_now
+        and bout_now.get("active")
+        and not bout_now.get("choices")
+        and not has_pending_dice
+        and not prompt.startswith("[系统内部指令")
+    ):
+        mix_note = (
+            "本轮 60% 判定命中【包含 1 条接近正常但略带仓皇的选项 + 2 条疯狂冲动选项】（顺序打乱、勿标注）"
+            if bout_now.get("includeNearNormal")
+            else "本轮 60% 判定未命中【全部 3 条均为疯狂冲动选项】"
+        )
+        recover_prompt = (
+            f"[系统内部指令 · 补发疯狂冲动选项，切勿输出多余剧情]\n"
+            f"调查员正处于【{bout_now.get('madnessType', '临时疯狂')} · 第 {bout_now.get('roundIndex', 1)}/{bout_now.get('totalRounds', 1)} 轮】，"
+            f"症状：{bout_now.get('symptomName', '')}。{mix_note}。\n"
+            "请立刻调用 `present_madness_choices(choices=[...])` 提供恰好 3 个简洁具体的冲动行动选项。"
+        )
+        try:
+            await acp_mgr.send_prompt(handle, recover_prompt, suppress_stream=True, timeout=120)
+        except Exception:
+            pass
+        refreshed_bout = db.get_kv("madness_bout", None)
+        if refreshed_bout and refreshed_bout.get("active") and not refreshed_bout.get("choices"):
+            # Hard fallback so player can NEVER be deadlocked with locked composer + empty options
+            refreshed_bout["choiceSetId"] = f"mad-{uuid.uuid4().hex[:8]}"
+            refreshed_bout["choices"] = [
+                {"id": "opt-0", "text": "死死捂住耳朵退向墙角，试图把刚才看到的画面从脑子里赶出去"},
+                {"id": "opt-1", "text": "一把抓起手边最近的重物紧紧攥在胸前，警惕地盯着周围每一寸阴影"},
+                {"id": "opt-2", "text": "呼吸急促地转身冲向最近的出口，头也不回地想先逃离这里"},
+            ]
+            db.set_kv("madness_bout", refreshed_bout)
+        if refreshed_bout:
+            await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": refreshed_bout})
+
+    # Auto-trigger lossless CoC compaction in background if soft threshold reached
+    if (
+        handle.context_used >= SOFT_COMPACT_THRESHOLD_TOKENS
+        and campaign_id not in _compact_inflight
+    ):
+        asyncio.create_task(_run_lossless_compaction(campaign_id, reason="auto"))
+
+    # Tier-B automatic incremental sync right after KP turn persists
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    await hub.broadcast(
+        campaign_id,
+        "undo_status_updated",
+        {"undoStatus": _public_undo_status(campaign_id, db)},
+    )
+
+    return {"entry": entry}
+
+
+async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> dict[str, Any]:
+    """3-step lossless CoC compaction:
+    1. Checkpoint KP memo & active core NPC memories into `.internal/state.db`
+    2. Invoke native `agy acp` `/compact`
+    3. Re-anchor exact truth, investigator sheet, delayed intel & handouts back into KP context
+    """
+    if campaign_id in _compact_inflight:
+        return {"compacted": False, "reason": "already_running"}
+    _compact_inflight.add(campaign_id)
+    try:
+        handle = await _ensure_campaign_session(campaign_id)
+        before_used = handle.context_used
+        await hub.broadcast(
+            campaign_id,
+            "focus",
+            {"text": "正在无损整理长局记忆（归档暗仓 → 压缩上下文 → 回捞真值）…"},
+        )
+
+        # Step 1: Checkpoint KP memo only (Core NPCs maintain their own isolated memories!)
+        checkpoint_prompt = (
+            "[系统内部指令 · 即将进行上下文压缩，切勿向玩家输出剧情]\n"
+            "请在压缩前立刻调用 `update_kp_memo` 更新完整精炼的《KP 活备忘录》（精确时间线、当前场景现状、已揭露与未揭露伏笔、各 NPC 外显动向概要；核心角色详细记忆由他们各自独立维护，你无需代存）。\n"
+            "完成后只回复“归档完成”。"
+        )
+        await acp_mgr.send_prompt(handle, checkpoint_prompt, suppress_stream=True, timeout=180)
+
+        # Step 2: Native Antigravity `/compact`
+        await acp_mgr.send_prompt(handle, "/compact", suppress_stream=True, timeout=180)
+
+        # Step 3: Re-anchor exact dark-vault state + verbatim recent turns right at the top of the fresh context
+        db = campaign_mgr.get_db(campaign_id)
+        recent_entries = db.list_stream_entries()[-8:]
+        verbatim_lines: list[str] = []
+        for e in recent_entries:
+            t = e.get("type")
+            ts = e.get("timestamp", "")
+            if t == "kp_narration":
+                verbatim_lines.append(f"[KP {ts}] {str(e.get('content', ''))}")
+            elif t == "player_action":
+                verbatim_lines.append(f"[调查员 {ts}] {str(e.get('content', ''))}")
+            elif t == "npc_speech":
+                verbatim_lines.append(
+                    f"[{e.get('npcName', 'NPC')} {ts}] {str(e.get('dialogue', ''))}"
+                )
+            elif t == "dice_card" and e.get("record"):
+                rec = e["record"]
+                verbatim_lines.append(
+                    f"[检定结果 {ts}] {rec.get('skillName', '')}: {rec.get('summary', '')}"
+                )
+            elif t == "handout_delivered":
+                verbatim_lines.append(
+                    f"[下发资料 {ts}] {e.get('title', '')}（{e.get('fileName', '')}）"
+                )
+        recent_block = (
+            "\n\n【压缩前最近几轮完整原文（供无缝衔接现场语气、站位与未说完的话头）】\n"
+            + "\n".join(verbatim_lines)
+            if verbatim_lines
+            else ""
+        )
+        encounters_md = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
+        encounters_block = f"\n\n{encounters_md}" if encounters_md else ""
+        reanchor_prompt = (
+            "[系统内部指令 · 上下文压缩已完成，切勿向玩家输出剧情]\n"
+            "请立刻阅读 `.agents/skills/coc7-kp/SKILL.md`，并调用 `read_kp_memo`、`get_investigator_sheet` 与 `list_handouts`，"
+            "将精确的真相档案、延迟情报队列、角色卡、明仓纸质资料以及已见面关键人物交谈脉络重新载入当前视野。"
+            f"{encounters_block}{recent_block}\n\n完成后只回复“真值已回捞”。"
+        )
+        await acp_mgr.send_prompt(handle, reanchor_prompt, suppress_stream=True, timeout=180)
+
+        after_used = handle.context_used
+        await hub.broadcast(
+            campaign_id,
+            "usage_update",
+            {"used": after_used, "size": handle.context_size},
+        )
+        await hub.broadcast(
+            campaign_id,
+            "compaction_done",
+            {
+                "reason": reason,
+                "beforeUsed": before_used,
+                "afterUsed": after_used,
+                "size": handle.context_size,
+            },
+        )
+        return {"compacted": True, "beforeUsed": before_used, "afterUsed": after_used}
+    finally:
+        _compact_inflight.discard(campaign_id)
+        await hub.broadcast(campaign_id, "focus", {"text": None})
+
+
+# =========================================================================
+# Auth & Health Routes
+# =========================================================================
+
+@app.get("/api/health")
+async def health():
+    return {
+        "ok": True,
+        "dataDir": str(DATA_DIR),
+        "campaignsDir": str(campaign_mgr.campaigns_root),
+        "port": BRIDGE_PORT,
+        "platform": platform.system(),
+    }
+
+
+@app.get("/api/auth/status")
+async def auth_status():
+    status = await acp_mgr.probe_status()
+    return status
+
+
+@app.post("/api/auth/login")
+async def trigger_login():
+    try:
+        launch_official_login(
+            acp_target=acp_mgr.acp_target,
+            wsl_distro=acp_mgr.wsl_distro,
+            proxy_url=acp_mgr.proxy_url,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    acp_mgr._cached_init_info = None
+    target_label = f"WSL ({acp_mgr.wsl_distro})" if acp_mgr.acp_target == "wsl" else "本机 Windows"
+    return {
+        "launched": True,
+        "message": f"已在 {target_label} 拉起官方 agy acp --login 窗口，请在弹出终端中完成登录，然后点击「刷新」。",
+    }
+
+
+class RuntimeConfigReq(BaseModel):
+    acpTarget: str = "windows"  # 'windows' | 'wsl'
+    wslDistro: str = "Ubuntu-24.04"
+    proxyUrl: str = ""
+
+
+@app.post("/api/auth/runtime")
+async def update_runtime_config(req: RuntimeConfigReq):
+    target = "wsl" if req.acpTarget == "wsl" else "windows"
+    distro = req.wslDistro.strip() or "Ubuntu-24.04"
+    proxy = req.proxyUrl.strip()
+    _save_runtime_config({"acpTarget": target, "wslDistro": distro, "proxyUrl": proxy})
+    await acp_mgr.set_runtime(target, distro, proxy)
+    status = await acp_mgr.probe_status()
+    return status
+
+
+# =========================================================================
+# Campaign Lifecycle & Prequel Evolution
+# =========================================================================
+
+class CreateCampaignReq(BaseModel):
+    preference: str = ""
+    useRealEventSearch: bool = True
+    kpModel: str = ""
+    kpThoughtLevel: str = ""
+    npcModelTier: str = "inherit"
+
+
+@app.get("/api/campaigns")
+async def list_campaigns():
+    return {"campaigns": campaign_mgr.list_campaigns()}
+
+
+async def _ensure_opening_briefing(campaign_id: str) -> None:
+    if campaign_id in _briefing_inflight:
+        return
+    _briefing_inflight.add(campaign_id)
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+        if db.list_stream_entries():
+            return
+        meta = db.get_meta()
+        divider = {
+            "id": f"div-start-{uuid.uuid4().hex[:6]}",
+            "type": "system_divider",
+            "label": "前传演化已完成 · 守秘人开局简报与车卡引导",
+        }
+        db.append_stream_entry(divider)
+        await hub.broadcast(campaign_id, "stream_entry", {"entry": divider})
+
+        prompt = (
+            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并调用 `read_kp_memo` 确认本局已归档的前传背景与现状。\n"
+            "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。\n"
+            "现在请直接向刚入局的玩家输出：\n"
+            "1. 一段克制平实、有真实年代质感的开局背景简报（时代、地点、气候与把外来调查员卷入其中的自然契机）；\n"
+            "2. 清晰温和地开始指导玩家车卡（提示可以直接聊想扮演的职业与人物印象、或让你调用工具掷几组 CoC 7e 属性挑选，也说明右侧角色卡栏可直接导入已有 `.xlsx` 车卡，系统已备好标准公式表 `investigator.xlsx`）。"
+        )
+        await _run_kp_turn(campaign_id, prompt, scene_tag=meta.get("title", "开局简报"))
+    finally:
+        _briefing_inflight.discard(campaign_id)
+
+
+@app.get("/api/campaigns/{campaign_id}")
+async def get_campaign(campaign_id: str):
+    try:
+        snap = campaign_mgr.get_campaign_snapshot(campaign_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到该跑团存档")
+    handle = acp_mgr.sessions.get(campaign_id)
+    snap["models"] = {
+        "availableModels": handle.available_models if handle else [],
+        "currentModelId": handle.current_model_id if handle else "",
+    }
+    snap["usage"] = {
+        "used": handle.context_used if handle else 0,
+        "size": handle.context_size if handle else 1048576,
+    }
+    snap["undoStatus"] = _public_undo_status(campaign_id, campaign_mgr.get_db(campaign_id))
+    if snap["meta"].get("status") == "chargen" and not snap["entries"]:
+        asyncio.create_task(_ensure_opening_briefing(campaign_id))
+    return snap
+
+
+@app.post("/api/campaigns/{campaign_id}/ensure-briefing")
+async def trigger_opening_briefing(campaign_id: str):
+    await _ensure_opening_briefing(campaign_id)
+    return {"ok": True}
+
+
+@app.post("/api/campaigns/{campaign_id}/compact")
+async def compact_campaign_context(campaign_id: str):
+    """Manually trigger 3-step lossless CoC context compaction."""
+    return await _run_lossless_compaction(campaign_id, reason="manual")
+
+
+async def _run_prequel_background(
+    campaign_id: str,
+    preference: str,
+    use_real_event_search: bool,
+    kp_model: str = "",
+    kp_thought_level: str = "",
+    npc_model_tier: str = "inherit",
+) -> None:
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+        handle = await _ensure_campaign_session(campaign_id)
+
+        # Apply user's selected KP model and thinking level BEFORE prequel evolution starts!
+        if kp_model:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "model", kp_model)
+            except Exception:
+                pass
+        if kp_thought_level:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
+            except Exception:
+                pass
+
+        real_clause = (
+            "玩家已开启【基于真实事件联网检索起步】：请务必调用原生 `search_web`，避开烂大街的十大未解之谜，"
+            "检索一个具体年代、具体地方的冷门真实历史/行业/地方志切片作为 90% 的现实底色（注意真实年代的通讯速度与社会细节）。"
+            if use_real_event_search
+            else "本次不强求真实历史事件，请完全原创一个具体、有颗粒感的时代与生活切面。"
+        )
+        pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
+        npc_tier_clause = f"本局核心角色 Subagent 的模型档位已指定为：`{npc_model_tier or 'inherit'}`（调用 `invoke_subagent` 时请务必传入 `Model='{npc_model_tier or 'inherit'}'`）。"
+
+        prequel_prompt = (
+            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并严格遵守其中的全部守则（特别是克制白描、文档像枯燥原件、角色说人话、严禁给玩家列选项菜单）。\n\n"
+            f"现在开始【新局创世与前传演化】：\n"
+            f"- {pref_clause}\n"
+            f"- {real_clause}\n"
+            f"- {npc_tier_clause}\n"
+            "请按以下流程静默完成前传准备：\n"
+            "1. 调用 `read_play_history` 读取历史避坑清单，避免与过往对局在时代、异变机制和矛盾结构上雷同。\n"
+            "2. 确立具体舞台、年代通讯条件与逻辑严密的克苏鲁异常法则。\n"
+            "3. 构思 3~4 名有根本利益/执念冲突的核心人物（Tier 1），使用 `define_subagent`（关闭 MCP 与写入权限以保证物理视野隔离）与 `invoke_subagent` 为他们建立独立会话，让各自角色用自然语言推演 3~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
+            "4. 调用 `update_kp_memo` 存下完整前传脉络与真相档案；调用 `register_core_npc` 登记每位核心角色的档案、Subagent ID 与初始独立记忆；调用 `update_campaign_meta` 填好本局标题、时代、地点、起始游戏时间、天气并将 `status` 设为 `chargen`；调用 `append_play_history` 记录一行避坑摘要。\n"
+            "5. 全部归档完成后，**最后输出给玩家的最终回复**只包含：\n"
+            "   - 一份克制、真实、完全无剧透的时代背景与入局契机简报；\n"
+            "   - 温和自然地邀请玩家开始车卡（告诉玩家可以直接聊想法或让你掷属性，也支持导入已有 `.xlsx` 车卡，系统已准备好标准公式表 `investigator.xlsx`）。"
+        )
+
+        # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
+        # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
+        briefing_text = await acp_mgr.send_prompt(
+            handle, prequel_prompt, suppress_stream=True, timeout=1800
+        )
+
+        divider = {
+            "id": f"div-start-{uuid.uuid4().hex[:6]}",
+            "type": "system_divider",
+            "label": "前传演化已完成 · 守秘人开局简报与车卡引导",
+        }
+        db.append_stream_entry(divider)
+
+        meta = db.get_meta()
+        brief_entry = {
+            "id": f"kp-brief-{uuid.uuid4().hex[:8]}",
+            "type": "kp_narration",
+            "timestamp": "开局简报",
+            "sceneTag": meta.get("title", "新调查团"),
+            "content": briefing_text or "世界背景与前传暗流已准备就绪。你可以直接告诉我你想扮演什么样的调查员，或让我为你掷出 CoC 7e 初始属性开始车卡。",
+        }
+        db.append_stream_entry(brief_entry)
+        if meta.get("status") == "prequel":
+            meta = db.update_meta({"status": "chargen"})
+
+        await hub.broadcast(
+            campaign_id,
+            "prequel_complete",
+            {
+                "meta": meta,
+                "entries": [divider, brief_entry],
+                "models": {
+                    "availableModels": handle.available_models,
+                    "currentModelId": handle.current_model_id,
+                },
+            },
+        )
+        sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    except Exception as exc:
+        err_msg = str(exc) or f"{type(exc).__name__}"
+        await hub.broadcast(campaign_id, "prequel_error", {"message": err_msg})
+
+
+@app.post("/api/campaigns")
+async def create_campaign(req: CreateCampaignReq):
+    meta = campaign_mgr.create_campaign(
+        preference=req.preference,
+        use_real_event_search=req.useRealEventSearch,
+        kp_model=req.kpModel,
+        kp_thought_level=req.kpThoughtLevel,
+        npc_model_tier=req.npcModelTier,
+    )
+    asyncio.create_task(
+        _run_prequel_background(
+            meta["id"],
+            req.preference,
+            req.useRealEventSearch,
+            req.kpModel,
+            req.kpThoughtLevel,
+            req.npcModelTier,
+        )
+    )
+    return {"campaign": meta}
+
+
+# =========================================================================
+# Player Roleplay Turn & Non-Blocking Inline Dice Resolution
+# =========================================================================
+
+class PlayerMessageReq(BaseModel):
+    text: str = ""
+    attachedNotes: list[dict[str, Any]] = []
+    attachedHandoutIds: list[str] = []
+
+
+def _format_handout_excerpt_for_kp(h: dict[str, Any]) -> str:
+    """Build a concise factual summary of a presented handout so KP and NPCs see its exact contents."""
+    cat = str(h.get("category") or "")
+    lines = [f"《{h.get('title', '未命名档案')}》（id:`{h.get('id', '')}` · 文件:`{h.get('fileName', '')}`）"]
+    if h.get("summary"):
+        lines.append(f"  摘要：{h['summary']}")
+    if cat == "ledger" and isinstance(h.get("ledger"), dict):
+        lg = h["ledger"]
+        cols = lg.get("columns") or []
+        rows = lg.get("rows") or []
+        if cols:
+            lines.append("  表头：" + " | ".join(str(c) for c in cols))
+        for r in rows[:8]:
+            cells = r.get("cells") if isinstance(r, dict) else r
+            if isinstance(cells, list):
+                lines.append("  · " + " | ".join(str(c) for c in cells))
+        if len(rows) > 8:
+            lines.append(f"  …（共 {len(rows)} 行，完整表格在明仓文件 {h.get('fileName', '')}）")
+    elif cat == "sketch":
+        lines.append("  （简图/草图原件）")
+    else:
+        paras = [str(p).strip() for p in (h.get("paragraphs") or []) if str(p).strip()]
+        if paras:
+            excerpt = "\n  ".join(paras)
+            if len(excerpt) > 600:
+                excerpt = excerpt[:597] + "…"
+            lines.append(f"  正文：{excerpt}")
+    return "\n".join(lines)
+
+
+@app.post("/api/campaigns/{campaign_id}/message")
+async def send_player_message(campaign_id: str, req: PlayerMessageReq):
+    text = req.text.strip()
+    attached_notes = [
+        {
+            "id": str(n.get("id") or ""),
+            "quote": str(n.get("quote") or "").strip(),
+            "comment": str(n.get("comment") or "").strip(),
+            "source": str(n.get("source") or "随身手记").strip(),
+            "createdAt": str(n.get("createdAt") or "").strip(),
+        }
+        for n in (req.attachedNotes or [])
+        if isinstance(n, dict) and (str(n.get("quote") or "").strip() or str(n.get("comment") or "").strip())
+    ]
+    raw_handout_ids = [str(hid).strip() for hid in (req.attachedHandoutIds or []) if str(hid).strip()]
+
+    db = campaign_mgr.get_db(campaign_id)
+    attached_handout_objs: list[dict[str, Any]] = []
+    if raw_handout_ids:
+        handouts_by_id = {str(h.get("id")): h for h in db.list_handouts()}
+        seen_hids: set[str] = set()
+        for hid in raw_handout_ids:
+            if hid in seen_hids:
+                continue
+            h = handouts_by_id.get(hid)
+            if not h:
+                raise HTTPException(status_code=404, detail=f"未找到指定档案：{hid}")
+            if h.get("possession") == "returned":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"《{h.get('title', hid)}》原件已收回且无副本，仅留记忆对照，无法当面出示给 NPC。",
+                )
+            seen_hids.add(hid)
+            attached_handout_objs.append(h)
+
+    if not text and not attached_notes and not attached_handout_objs:
+        raise HTTPException(status_code=400, detail="消息不能为空")
+    if text:
+        display_text = text
+    elif attached_handout_objs and attached_notes:
+        display_text = "（向对方出示以下随身档案与手记记录）"
+    elif attached_handout_objs:
+        display_text = "（向对方出示以下随身档案）"
+    else:
+        display_text = "（向对方出示以下随身手记记录）"
+
+    bout = db.get_kv("madness_bout", None)
+    if bout and bout.get("active"):
+        raise HTTPException(
+            status_code=409,
+            detail="当前处于疯狂发作期，无法自由输入，请从三个冲动选项中选择。",
+        )
+    entries = db.list_stream_entries()
+
+    # Mandatory involuntary checks (Sanity SC & Melee Combat Defense) CANNOT be skipped!
+    MANDATORY_DICE_KINDS = {"sanity", "combat_defense"}
+    for entry in entries:
+        if entry.get("type") == "dice_card" and entry.get("status") == "pending":
+            kind = str((entry.get("request") or {}).get("kind") or "skill")
+            if kind in MANDATORY_DICE_KINDS:
+                label = "理智检定（SC）" if kind == "sanity" else "近战受击应对"
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"当前存在必须结算的{label}，无法跳过，请先完成对话流中的掷骰卡片。",
+                )
+
+    # Non-blocking check handling: voluntary pending dice cards (`skill` / `push_confirm`) become skipped cleanly!
+    skipped_titles: list[str] = []
+    for entry in entries:
+        if entry.get("type") == "dice_card" and entry.get("status") == "pending":
+            req_obj = entry["request"]
+            roll_id = req_obj["id"]
+            skipped_titles.append(req_obj.get("title", "检定"))
+            db.resolve_pending_roll(roll_id, "skipped")
+            updated = db.update_stream_entry(
+                entry["id"],
+                lambda e: {
+                    **e,
+                    "status": "skipped",
+                    "skipNote": "玩家未投此骰，直接采取了新行动",
+                },
+            )
+            if updated:
+                await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated})
+
+    player_entry: dict[str, Any] = {
+        "id": f"player-{uuid.uuid4().hex[:8]}",
+        "type": "player_action",
+        "timestamp": _current_time_str(campaign_id),
+        "content": display_text,
+    }
+    if attached_notes:
+        player_entry["attachedNotes"] = attached_notes
+    if attached_handout_objs:
+        player_entry["attachedHandouts"] = [
+            {
+                "id": h["id"],
+                "title": h["title"],
+                "category": h["category"],
+                "fileName": h["fileName"],
+            }
+            for h in attached_handout_objs
+        ]
+    db.append_stream_entry(player_entry)
+    # Record anti-cheat baseline before KP processes this turn
+    meta_now = db.get_meta()
+    sheet_now = db.get_kv("investigator_sheet") or {}
+    db.set_kv(
+        "last_turn_guard",
+        {
+            "playerEntryId": player_entry["id"],
+            "rawText": text,
+            "day": int(meta_now.get("day", 1)),
+            "clockMinutes": int(meta_now.get("clockMinutes", 0)),
+            "vitals": dict(sheet_now.get("vitals") or {}),
+            "madnessState": str(sheet_now.get("madnessState", "清醒")),
+            "npcTurnCount": db.count_npc_turns(),
+            "secretRollSeq": db.get_secret_roll_seq(),
+        },
+    )
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+    await hub.broadcast(
+        campaign_id,
+        "undo_status_updated",
+        {"undoStatus": _public_undo_status(campaign_id, db)},
+    )
+
+    # Forward to official agy acp KP (including checked handouts & notebook excerpts shown to NPC)
+    handouts_block = ""
+    if attached_handout_objs:
+        h_lines = [
+            f"【调查员当面出示的随身档案原件/副本（共 {len(attached_handout_objs)} 份）——若正在与核心角色交流，请把这些具体文件内容转达给 `consult_core_npc`，并顺手调用 `grant_npc_document_access` 把实际过目该文件的核心角色加入经手人白名单】"
+        ]
+        for idx, h in enumerate(attached_handout_objs, 1):
+            h_lines.append(f"{idx}. {_format_handout_excerpt_for_kp(h)}")
+        handouts_block = "\n\n" + "\n".join(h_lines)
+
+    notes_block = ""
+    if attached_notes:
+        n_lines = [
+            f"【调查员当面出示的随身笔记本记录（共 {len(attached_notes)} 条）——若正在与核心角色交流，请把这些具体记录内容转达给 `consult_core_npc`，让对方真实看到调查员出示的笔记内容】"
+        ]
+        for idx, n in enumerate(attached_notes, 1):
+            meta_tag = n["source"] + (f" · {n['createdAt']}" if n["createdAt"] else "")
+            parts = []
+            if n["quote"]:
+                parts.append(f"摘录：「{n['quote']}」")
+            if n["comment"]:
+                parts.append(f"批注：{n['comment']}")
+            n_lines.append(f"{idx}. [{meta_tag}] " + " / ".join(parts))
+        notes_block = "\n\n" + "\n".join(n_lines)
+
+    if skipped_titles:
+        kp_input = (
+            f"[系统客观记录：玩家未执行先前的待投检定（{'、'.join(skipped_titles)}），直接改用以下新行动回应，请顺着玩家的新行动合理裁定后续]\n"
+            f"调查员行动：{display_text}{handouts_block}{notes_block}"
+        )
+    else:
+        kp_input = f"调查员行动：{display_text}{handouts_block}{notes_block}"
+
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_input))
+    return {"accepted": True, "playerEntry": player_entry}
+
+
+class MadnessChoiceReq(BaseModel):
+    choiceSetId: str
+    choiceIndex: int
+
+
+@app.post("/api/campaigns/{campaign_id}/madness-choice")
+async def submit_madness_choice(campaign_id: str, req: MadnessChoiceReq):
+    """Resolve a player's 1-of-3 madness impulse choice with true server-side 20% involuntary slip."""
+    db = campaign_mgr.get_db(campaign_id)
+    bout = db.get_kv("madness_bout", None)
+    if not bout or not bout.get("active"):
+        raise HTTPException(status_code=400, detail="当前未处于疯狂发作期")
+
+    choices = bout.get("choices") or []
+    if not choices or bout.get("choiceSetId") != req.choiceSetId:
+        raise HTTPException(status_code=409, detail="该组疯狂选项已失效或已被执行")
+    if req.choiceIndex < 0 or req.choiceIndex >= len(choices):
+        raise HTTPException(status_code=400, detail="选项索引越界")
+
+    # Authoritative server-side 20% slip roll (locked immediately to prevent any reroll!)
+    slip_res = resolve_madness_choice_slip(req.choiceIndex, len(choices), slip_prob=0.20)
+    chosen_text = str(choices[slip_res["chosen_index"]]["text"])
+    executed_text = str(choices[slip_res["executed_index"]]["text"])
+    slipped = bool(slip_res["slipped"])
+
+    round_idx = int(bout.get("roundIndex", 1))
+    total_rounds = int(bout.get("totalRounds", 1))
+    remaining_after = max(0, int(bout.get("remainingRounds", 1)) - 1)
+    symptom_name = str(bout.get("symptomName", "疯狂发作"))
+    madness_type = str(bout.get("madnessType", "临时疯狂"))
+
+    player_entry = {
+        "id": f"player-{uuid.uuid4().hex[:8]}",
+        "type": "player_action",
+        "timestamp": _current_time_str(campaign_id),
+        "content": executed_text,
+        "madnessMeta": {
+            "slipped": slipped,
+            "chosenText": chosen_text,
+            "executedText": executed_text,
+            "symptomName": symptom_name,
+            "madnessType": madness_type,
+            "roundIndex": round_idx,
+            "totalRounds": total_rounds,
+        },
+    }
+    db.append_stream_entry(player_entry)
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+    await hub.broadcast(
+        campaign_id,
+        "undo_status_updated",
+        {"undoStatus": _public_undo_status(campaign_id, db)},
+    )
+
+    # Update or conclude the 1d4 bout
+    next_bout: dict[str, Any] | None = None
+    if remaining_after > 0:
+        next_include_normal = roll_include_near_normal(0.60)
+        next_bout = {
+            **bout,
+            "active": True,
+            "remainingRounds": remaining_after,
+            "roundIndex": round_idx + 1,
+            "includeNearNormal": next_include_normal,
+            "choiceSetId": None,
+            "choices": [],
+        }
+        db.set_kv("madness_bout", next_bout)
+        await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": next_bout})
+
+        mix_rule = (
+            "下一轮服务端 60% 判定命中【允许混入 1 个接近正常但略带仓皇的选项 + 2 个疯狂冲动选项】（顺序打乱、勿标注哪条接近正常）。"
+            if next_include_normal
+            else "下一轮服务端 60% 判定未命中【无理性正常选项】：全部 3 个都必须是不同程度的疯狂冲动/扭曲选项（不要无脑必死自杀）。"
+        )
+        bout_tail = (
+            f"本次发作尚余 {remaining_after} 轮（即将进入第 {round_idx + 1}/{total_rounds} 轮）。"
+            f"请结算上述冲动行为的后果后，若未触发需玩家先投的检定卡片，请立刻调用 `present_madness_choices(choices=[...])` 提供下一轮的 3 个选项。{mix_rule}"
+        )
+    else:
+        db.set_kv("madness_bout", None)
+        sheet = db.get_kv("investigator_sheet") or {}
+        if madness_type == "临时疯狂" and sheet:
+            sheet["madnessState"] = "清醒"
+            sheet["madnessNote"] = ""
+            db.set_kv("investigator_sheet", sheet)
+            cdir = campaign_mgr.campaign_dir(campaign_id)
+            sync_state_to_excel(sheet, cdir / sheet.get("excelFileName", "investigator.xlsx"))
+            await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet})
+        await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": None})
+        bout_tail = (
+            f"这是本次 {total_rounds} 轮【{madness_type}】即时发作期的最后一轮。"
+            "请结算这次冲动行为的后果，并自然描写调查员逐渐喘过气来、勉强夺回身体控制权（自由输入栏已解锁，无需再调用 `present_madness_choices`）。"
+        )
+
+    slip_clause = (
+        f"（服务端 20% 意志失控判定触发！调查员原本试图「{chosen_text}」，但理智与身体失控偏离，实际做出的举动是「{executed_text}」。请在描写中自然呈现这种手脚不听使唤的失控反差。）"
+        if slipped
+        else f"（调查员在【{madness_type} · {symptom_name}】状态下选择了该冲动行动并执行。）"
+    )
+    kp_input = (
+        f"[疯狂发作期第 {round_idx}/{total_rounds} 轮 · {symptom_name}]\n"
+        f"调查员实际执行：{executed_text}\n"
+        f"{slip_clause}\n"
+        f"{bout_tail}"
+    )
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_input))
+    return {
+        "accepted": True,
+        "slipped": slipped,
+        "chosenText": chosen_text,
+        "executedText": executed_text,
+        "playerEntry": player_entry,
+        "madnessBout": next_bout,
+    }
+
+
+class DiceRollActionReq(BaseModel):
+    combatChoice: str | None = None  # 'dodge' | 'fight_back'
+
+
+@app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/roll")
+async def execute_dice_roll(campaign_id: str, roll_id: str, req: DiceRollActionReq):
+    """Execute true server-side CoC 7e d100 roll for an inline pending dice card."""
+    db = campaign_mgr.get_db(campaign_id)
+    pending = db.get_pending_roll(roll_id)
+    if not pending:
+        raise HTTPException(status_code=404, detail="未找到该检定请求")
+
+    # Anti-reroll server lock: if this roll_id was already rolled once, NEVER roll again!
+    existing_preview = db.get_kv(f"roll_preview:{roll_id}")
+    if existing_preview:
+        return existing_preview
+
+    request = pending["request"]
+    sheet = db.get_kv("investigator_sheet") or {}
+    vitals = sheet.get("vitals", {})
+    kind = request.get("kind", "skill")
+
+    effective_skill_name = request["skillName"]
+    effective_skill_val = int(request["skillValue"])
+
+    if kind == "combat_defense" and req.combatChoice:
+        effective_skill_name = "闪避" if req.combatChoice == "dodge" else "斗殴（反击）"
+        lookup_key = "闪避" if req.combatChoice == "dodge" else "斗殴"
+        for sk in sheet.get("skills", []):
+            if sk["name"] == lookup_key:
+                effective_skill_val = int(sk["value"])
+                break
+
+    difficulty = request.get("difficulty", "regular")
+    bp = int(request.get("bonusPenalty", 0))
+    roll_data = roll_d100(bp)
+    rolled = int(roll_data["rolled"])
+    outcome = evaluate_roll(rolled, effective_skill_val, difficulty)
+
+    luck_cost = None
+    if kind == "skill" and outcome == "fail" and request.get("allowLuck", True):
+        luck_cost = calculate_luck_cost(rolled, effective_skill_val, difficulty)
+
+    san_formula = None
+    san_loss_fixed = None
+    if kind == "sanity":
+        succeeded = outcome not in ("fail", "fumble")
+        if is_fumble(rolled, effective_skill_val):
+            from mcp_server.rules.coc7_dice import formula_max_value
+
+            san_formula = request.get("sanLossFail", "1d6")
+            san_loss_fixed = formula_max_value(san_formula)
+        else:
+            san_formula = request.get("sanLossSuccess", "0") if succeeded else request.get("sanLossFail", "1d6")
+            if str(san_formula).isdigit():
+                san_loss_fixed = int(san_formula)
+
+    preview = {
+        "roll_id": roll_id,
+        "skillName": effective_skill_name,
+        "skillValue": effective_skill_val,
+        "difficulty": difficulty,
+        "threshold": get_threshold(effective_skill_val, difficulty) if kind != "sanity" else effective_skill_val,
+        **roll_data,
+        "outcome": outcome,
+        "luckCost": luck_cost,
+        "currentLuck": int(vitals.get("luck", 50)),
+        "sanFormula": san_formula,
+        "sanLossFixed": san_loss_fixed,
+        "combatChoice": req.combatChoice,
+    }
+    db.set_kv(f"roll_preview:{roll_id}", preview)
+    # Persist preview onto the stream card so switching campaigns or refreshing cannot reset it!
+    updated_card = db.update_stream_entry(
+        f"card-{roll_id}",
+        lambda e: {**e, "preview": preview},
+    )
+    if updated_card:
+        await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated_card})
+    await hub.broadcast(
+        campaign_id,
+        "undo_status_updated",
+        {"undoStatus": _public_undo_status(campaign_id, db)},
+    )
+    return preview
+
+
+@app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/san-loss")
+async def roll_san_loss_die(campaign_id: str, roll_id: str):
+    """Roll the secondary SAN loss dice (e.g. 1d6) server-side (idempotent anti-reroll)."""
+    db = campaign_mgr.get_db(campaign_id)
+    preview = db.get_kv(f"roll_preview:{roll_id}")
+    if not preview or not preview.get("sanFormula"):
+        raise HTTPException(status_code=400, detail="无待掷理智损失骰")
+    if preview.get("sanLossFixed") is not None:
+        return {
+            "sanLost": preview["sanLossFixed"],
+            "rolls": preview.get("sanLossRolls", [preview["sanLossFixed"]]),
+            "formula": preview["sanFormula"],
+        }
+    res = roll_formula(preview["sanFormula"])
+    preview["sanLossFixed"] = res["total"]
+    preview["sanLossRolls"] = res["rolls"]
+    db.set_kv(f"roll_preview:{roll_id}", preview)
+    updated_card = db.update_stream_entry(
+        f"card-{roll_id}",
+        lambda e: {**e, "preview": preview},
+    )
+    if updated_card:
+        await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated_card})
+    return {"sanLost": res["total"], "rolls": res["rolls"], "formula": preview["sanFormula"]}
+
+
+class DiceCommitReq(BaseModel):
+    spendLuck: bool = False
+
+
+@app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/commit")
+async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq):
+    """Commit rolled dice result to state + Excel + stream, then notify KP via ACP."""
+    db = campaign_mgr.get_db(campaign_id)
+    pending = db.get_pending_roll(roll_id)
+    preview = db.get_kv(f"roll_preview:{roll_id}")
+    if not pending or not preview:
+        raise HTTPException(status_code=404, detail="未找到待确认的掷骰结果")
+
+    request = pending["request"]
+    sheet = db.get_kv("investigator_sheet")
+    vitals = sheet["vitals"]
+    kind = request.get("kind", "skill")
+
+    outcome = preview["outcome"]
+    luck_spent = 0
+    if req.spendLuck and preview.get("luckCost"):
+        cost = int(preview["luckCost"])
+        if cost <= int(vitals["luck"]):
+            vitals["luck"] = int(vitals["luck"]) - cost
+            luck_spent = cost
+            outcome = request.get("difficulty", "regular")
+
+    san_lost = None
+    madness_triggered = None
+    if kind == "sanity":
+        san_lost = int(preview.get("sanLossFixed") or 0)
+        vitals["san"] = max(0, int(vitals["san"]) - san_lost)
+        daily_loss = int(vitals.get("sanStartOfDay", vitals["san"])) - int(vitals["san"])
+        if vitals["san"] == 0:
+            sheet["madnessState"] = "永久疯狂"
+            madness_triggered = "理智归零，永久疯狂"
+        elif daily_loss >= max(1, int(vitals.get("sanStartOfDay", 50)) // 5):
+            sheet["madnessState"] = "不定性疯狂"
+            madness_triggered = "单日累计掉 SAN 达 1/5，触发不定性疯狂（请 KP 调用 madness_check）"
+        elif san_lost >= 5:
+            madness_triggered = "单次掉 SAN ≥ 5，请 KP 立即调用 madness_check 执行 INT 临时疯狂判定"
+
+    # Auto-tick non-Mythos skill on success
+    succeeded = outcome not in ("fail", "fumble")
+    if succeeded and kind in ("skill", "push_confirm", "combat_defense"):
+        base_name = preview["skillName"].replace("（反击）", "")
+        for sk in sheet.get("skills", []):
+            if sk["name"] == base_name and sk["name"] != "克苏鲁神话":
+                sk["ticked"] = True
+                break
+
+    db.set_kv("investigator_sheet", sheet)
+    sync_state_to_excel(
+        sheet,
+        campaign_mgr.campaign_dir(campaign_id) / sheet.get("excelFileName", "investigator.xlsx"),
+        template_path=campaign_mgr.template_xlsx,
+    )
+    await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet})
+
+    summary_parts = []
+    if luck_spent:
+        summary_parts.append(f"消耗 {luck_spent} 点幸运改为成功")
+    if san_lost is not None:
+        summary_parts.append(f"损失 {san_lost} 点 SAN")
+    if preview.get("combatChoice"):
+        summary_parts.append("闪避" if preview["combatChoice"] == "dodge" else "反击")
+    if not summary_parts:
+        summary_parts.append(f"目标 ≤ {preview['threshold']}")
+
+    record = {
+        "id": f"rec-{uuid.uuid4().hex[:8]}",
+        "kind": kind,
+        "skillName": preview["skillName"],
+        "skillValue": preview["skillValue"],
+        "difficulty": preview["difficulty"],
+        "rolled": preview["rolled"],
+        "bonusPenalty": preview.get("bonus_penalty", preview.get("bonusPenalty", 0)),
+        "tensCandidates": preview.get("tens_candidates", []),
+        "outcome": outcome,
+        "luckSpent": luck_spent or None,
+        "pushed": kind == "push_confirm",
+        "sanLost": san_lost,
+        "madnessTriggered": madness_triggered,
+        "combatChoice": preview.get("combatChoice"),
+        "summary": " · ".join(summary_parts),
+    }
+
+    db.resolve_pending_roll(roll_id, "resolved", record)
+    updated_entry = db.update_stream_entry(
+        f"card-{roll_id}",
+        lambda e: {**e, "status": "resolved", "record": record},
+    )
+    if updated_entry:
+        await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated_entry})
+
+    # Send compact mechanical outcome back to KP via ACP
+    kp_report = (
+        f"[检定结果 #{roll_id}] {record['skillName']}：掷出 {record['rolled']} / 技能 {record['skillValue']}"
+        f"（要求 {record['difficulty']}）→ {outcome}"
+    )
+    if luck_spent:
+        kp_report += f"（玩家消耗了 {luck_spent} 点幸运，剩余幸运 {vitals['luck']}）"
+    if san_lost is not None:
+        kp_report += f"（损失 {san_lost} 点 SAN，当前 SAN {vitals['san']}）"
+    if madness_triggered:
+        kp_report += f"\n[系统规则提醒] {madness_triggered}"
+    if record.get("combatChoice"):
+        kp_report += f"（玩家选择了{'闪避' if record['combatChoice'] == 'dodge' else '反击'}）"
+
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_report))
+    return {"record": record, "investigator": sheet}
+
+
+@app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/push")
+async def request_push_roll(campaign_id: str, roll_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    pending = db.get_pending_roll(roll_id)
+    preview = db.get_kv(f"roll_preview:{roll_id}")
+    if not pending or not preview:
+        raise HTTPException(status_code=404, detail="未找到检定记录")
+
+    db.resolve_pending_roll(roll_id, "skipped")
+    updated = db.update_stream_entry(
+        f"card-{roll_id}",
+        lambda e: {
+            **e,
+            "status": "skipped",
+            "skipNote": f"初掷 {preview['rolled']} 失败，已向 KP 申请孤注一掷",
+        },
+    )
+    if updated:
+        await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated})
+
+    kp_msg = (
+        f"[孤注一掷申请 #{roll_id}] 玩家在「{preview['skillName']}」检定中掷出 {preview['rolled']}/{preview['skillValue']} 失败，"
+        "申请孤注一掷。请先向玩家简短明示若再次失败将引发的具体升级后果，并调用 `request_player_roll(kind='push_confirm', push_risk_warning=...)` 发送重投卡片。"
+    )
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
+    return {"requested": True}
+
+
+# =========================================================================
+# Model Switch, Bright-Vault Local File Open, External Excel Import & MCP Webhook
+# =========================================================================
+
+class SwitchModelReq(BaseModel):
+    modelId: str
+
+
+@app.post("/api/campaigns/{campaign_id}/model")
+async def switch_model(campaign_id: str, req: SwitchModelReq):
+    await _ensure_campaign_session(campaign_id)
+    res = await acp_mgr.set_model(campaign_id, req.modelId)
+    return {"switched": True, "modelId": req.modelId, "result": res}
+
+
+class UpdateConfigReq(BaseModel):
+    kpModel: str | None = None
+    kpThoughtLevel: str | None = None
+    npcModelTier: str | None = None
+
+
+@app.post("/api/campaigns/{campaign_id}/config")
+async def update_campaign_config(campaign_id: str, req: UpdateConfigReq):
+    """Switch KP model, KP thinking level (Low/Medium/High/Extra), and default Core NPC Subagent tier."""
+    db = campaign_mgr.get_db(campaign_id)
+    await _ensure_campaign_session(campaign_id)
+    latest_cfg: dict[str, Any] = {}
+    if req.kpModel:
+        latest_cfg = await acp_mgr.set_config_option(campaign_id, "model", req.kpModel)
+    if req.kpThoughtLevel:
+        latest_cfg = await acp_mgr.set_config_option(campaign_id, "thought_level", req.kpThoughtLevel)
+
+    meta_patch: dict[str, Any] = {}
+    if req.kpModel:
+        meta_patch["kpModel"] = req.kpModel
+    if req.kpThoughtLevel:
+        meta_patch["kpThoughtLevel"] = req.kpThoughtLevel
+    if req.npcModelTier:
+        meta_patch["npcModelTier"] = req.npcModelTier
+    meta = db.update_meta(meta_patch)
+    return {"updated": True, "meta": meta, **latest_cfg}
+
+
+class OpenFileReq(BaseModel):
+    relativePath: str
+
+
+class SaveNotesReq(BaseModel):
+    notes: list[dict[str, Any]]
+
+
+class UpdateHandoutPossessionReq(BaseModel):
+    possession: str  # 'held' | 'returned'
+    possessionNote: str = ""
+
+
+@app.put("/api/campaigns/{campaign_id}/handouts/{handout_id}/possession")
+async def update_handout_possession_api(
+    campaign_id: str,
+    handout_id: str,
+    req: UpdateHandoutPossessionReq,
+):
+    """Toggle whether a handout is physically held (presentable) or returned/memory-only (viewable only)."""
+    if req.possession not in ("held", "returned"):
+        raise HTTPException(status_code=400, detail="possession 必须为 held 或 returned")
+    db = campaign_mgr.get_db(campaign_id)
+    updated = db.update_handout_possession(handout_id, req.possession, req.possessionNote)
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到指定档案")
+    await hub.broadcast(campaign_id, "handout_updated", {"handout": updated})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.5)
+    return {"saved": True, "handout": updated}
+
+
+@app.put("/api/campaigns/{campaign_id}/notes")
+async def save_campaign_notes(campaign_id: str, req: SaveNotesReq):
+    try:
+        saved = campaign_mgr.save_player_notes(campaign_id, req.notes)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到该跑团存档")
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.5)
+    return {"saved": True, "notes": saved, "file": "investigator_notes.md"}
+
+
+class UpdateInventoryReq(BaseModel):
+    gear: list[str]
+    stashedGear: list[dict[str, Any]] = []
+
+
+@app.put("/api/campaigns/{campaign_id}/inventory")
+async def update_campaign_inventory(campaign_id: str, req: UpdateInventoryReq):
+    """Persist carried gear and stashed-elsewhere items into SQLite + investigator.xlsx."""
+    db = campaign_mgr.get_db(campaign_id)
+    sheet = db.get_kv("investigator_sheet")
+    if not sheet:
+        raise HTTPException(status_code=404, detail="未找到调查员角色卡")
+    sheet["gear"] = [str(g).strip() for g in req.gear if str(g).strip()]
+    cleaned_stash: list[dict[str, str]] = []
+    for s in req.stashedGear:
+        if not isinstance(s, dict):
+            continue
+        item_name = str(s.get("item") or "").strip()
+        loc = str(s.get("location") or "").strip() or "他处"
+        note = str(s.get("note") or "").strip()
+        if not item_name:
+            continue
+        obj = {"item": item_name, "location": loc}
+        if note:
+            obj["note"] = note
+        cleaned_stash.append(obj)
+    sheet["stashedGear"] = cleaned_stash
+    db.set_kv("investigator_sheet", sheet)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    sync_state_to_excel(sheet, cdir / sheet.get("excelFileName", "investigator.xlsx"))
+    await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.5)
+    return {"saved": True, "investigator": sheet}
+
+
+class SaveCharacterBoardReq(BaseModel):
+    characters: list[dict[str, Any]] = []
+    relations: list[dict[str, Any]] = []
+
+
+@app.put("/api/campaigns/{campaign_id}/characters")
+async def save_campaign_character_board(campaign_id: str, req: SaveCharacterBoardReq):
+    """Persist player's personal notes/annotations on the Character Relationships board."""
+    db = campaign_mgr.get_db(campaign_id)
+    board = {"characters": req.characters, "relations": req.relations}
+    db.set_kv("character_board", board)
+    await hub.broadcast(campaign_id, "character_board_updated", {"characterBoard": board})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.5)
+    return {"saved": True, "characterBoard": board}
+
+
+@app.post("/api/campaigns/{campaign_id}/characters/refresh")
+async def refresh_campaign_character_board(campaign_id: str):
+    """Silently wake KP to update `character_board` from latest public events without adding any chat turn."""
+    if campaign_id in _active_kp_turns:
+        raise HTTPException(status_code=409, detail="KP 当前正在回应剧情，请等本轮结束后再刷新人物关系。")
+    if campaign_id in _char_refresh_inflight:
+        raise HTTPException(status_code=409, detail="正在后台静默整理人物关系，请稍候…")
+
+    db = campaign_mgr.get_db(campaign_id)
+    _char_refresh_inflight.add(campaign_id)
+    try:
+        handle = await _ensure_campaign_session(campaign_id)
+
+        # Build concise public-only context (last 12 public entries + current board without private playerNote)
+        recent_entries = db.list_stream_entries()[-12:]
+        recap_lines: list[str] = []
+        for e in recent_entries:
+            t = e.get("type")
+            ts = e.get("timestamp", "")
+            if t == "kp_narration":
+                recap_lines.append(f"[KP {ts}] {str(e.get('content', ''))[:320]}")
+            elif t == "player_action":
+                recap_lines.append(f"[调查员 {ts}] {str(e.get('content', ''))[:200]}")
+            elif t == "npc_speech":
+                recap_lines.append(f"[{e.get('npcName', 'NPC')} {ts}] {str(e.get('dialogue', ''))[:220]}")
+            elif t == "handout_delivered":
+                recap_lines.append(f"[资料 {ts}] {e.get('title', '')}：{e.get('summary', '')}")
+
+        cur_board = db.get_kv("character_board", {"characters": [], "relations": []})
+        public_chars = [
+            {k: v for k, v in c.items() if k != "playerNote"}
+            for c in (cur_board.get("characters") or [])
+            if isinstance(c, dict)
+        ]
+        public_board_json = json.dumps(
+            {"characters": public_chars, "relations": cur_board.get("relations") or []},
+            ensure_ascii=False,
+        )
+
+        silent_prompt = (
+            "[系统静默维护指令 · 严禁输出任何剧情正文，本次回复绝不会展示给玩家，也不会加入对话流]\n"
+            "玩家点击了「静默刷新人物关系」。请对照下方【目前人物关系板】与【最近公开剧情记录】，"
+            "检查是否有新结识且知晓姓名的重要人物漏记，或已有重要人物的公开已知信息、外显态度、人物间公开关系需要更新。\n"
+            "严格遵守：\n"
+            "1. **仅收录玩家已经正式见过且知晓姓名的重要人物**；未见过面、只闻其名、无名路人、马车夫/店员等龙套绝不收录；\n"
+            "2. **绝对防剧透铁律（重中之重）**：严禁剧透任何暗仓秘密或幕后动机；**特别是角色之间在幕后暗线（`offstage` / 延迟情报）发生的任何互动、密谋、通风报信、交易或关系变化，只要调查员本人尚未亲眼目击、当面听闻或从公开证据中知晓，绝对禁止写入人物卡片或关系连线！**本板只记录调查员视角已公开确认的事实；\n"
+            "3. 已有 `metAt`（首次见面时间地点）与玩家私密备注由系统自动保留，无需覆盖；\n"
+            "4. **由你自行判断是否需要修改**：只需增量传入确实有新增或实质变化的人物/关系（`update_character_board` 支持按 ID 局部增量更新，没变的人物不必重传、不要硬改）；如果检查后认为当前全部人物与关系都已是最新，**完全可以一个也不改、不调用工具**，直接回复“已整理”即可。\n"
+            "完成后只回复“已整理”。\n\n"
+            f"【目前人物关系板（公开字段）】\n{public_board_json}\n\n"
+            f"【最近公开剧情记录】\n" + ("\n".join(recap_lines) if recap_lines else "（暂无记录）")
+        )
+
+        await acp_mgr.send_prompt(handle, silent_prompt, suppress_stream=True, timeout=150)
+        updated_board = db.get_kv("character_board", {"characters": [], "relations": []})
+        changed = updated_board != cur_board
+        if changed:
+            await hub.broadcast(campaign_id, "character_board_updated", {"characterBoard": updated_board})
+            sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+        return {"refreshed": True, "changed": changed, "characterBoard": updated_board}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"静默刷新人物关系失败：{exc}")
+    finally:
+        _char_refresh_inflight.discard(campaign_id)
+
+
+class MapChatReq(BaseModel):
+    text: str
+
+
+async def _run_map_chat_turn(campaign_id: str, user_text: str) -> None:
+    db = campaign_mgr.get_db(campaign_id)
+    msg_id = f"map-kp-{uuid.uuid4().hex[:8]}"
+
+    async def _map_cb(event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "kp_chunk":
+            await hub.broadcast(campaign_id, "map_chat_chunk", {"id": msg_id, "text": payload.get("text", "")})
+
+    try:
+        handle = await acp_mgr.ensure_map_session(
+            campaign_id=campaign_id,
+            campaign_dir=campaign_mgr.campaign_dir(campaign_id),
+            event_cb=_map_cb,
+        )
+
+        # Build incremental public-only explored scene transcript (zero dark-vault secrets!)
+        all_entries = db.list_stream_entries()
+        synced_count = 0 if handle.is_fresh_session else int(db.get_kv("map_synced_count", 0))
+        new_entries = all_entries[synced_count:]
+
+        scene_lines: list[str] = []
+        for e in new_entries:
+            t = e.get("type")
+            if t == "kp_narration":
+                scene_lines.append(f"[KP {e.get('timestamp', '')}] {e.get('content', '')}")
+            elif t == "player_action":
+                scene_lines.append(f"[调查员 {e.get('timestamp', '')}] {e.get('content', '')}")
+            elif t == "npc_speech":
+                scene_lines.append(
+                    f"[{e.get('npcName', 'NPC')} {e.get('timestamp', '')}] {e.get('dialogue', '')}"
+                )
+            elif t == "handout_delivered":
+                scene_lines.append(
+                    f"[获得资料] {e.get('title', '')}：{e.get('summary', '')}"
+                )
+
+        meta = db.get_meta()
+        prompt_parts: list[str] = []
+        if handle.is_fresh_session:
+            handle.is_fresh_session = False
+            prompt_parts.append(
+                "你是当前 CoC 7e 跑团侧栏的【地图与区域整理助手（KP 场外地形速记）】。\n"
+                "规则：\n"
+                "1. 严格只根据下方提供的【玩家已公开经历的现场记录】来整理方位、路线、建筑相对位置与已知地标；\n"
+                "2. 绝不编造玩家未去过或未听说的隐藏房间/密道/剧情真相；未知区域明确标注“（未探明）”或“（仅听说）”；\n"
+                "3. 尽量用清晰克制的纯文字结构 + 简洁的等宽代码块 ASCII 方位示意图呈现，方便玩家一眼看懂；\n"
+                "4. 禁止调用任何文件或外部工具，直接回答玩家问题。\n"
+                f"当前时代与大地点：{meta.get('era', '')} · {meta.get('location', '')} · 当前时间：{meta.get('inGameTime', '')}"
+            )
+
+        if scene_lines:
+            joined = "\n".join(scene_lines)
+            # Keep prompt compact if a very long history is synced at once
+            if len(joined) > 14000:
+                joined = joined[-14000:]
+            prompt_parts.append(f"【最新已探索的公开现场记录】\n{joined}")
+
+        prompt_parts.append(f"【玩家在侧栏地图面板的提问】\n{user_text}")
+        full_prompt = "\n\n".join(prompt_parts)
+
+        await hub.broadcast(campaign_id, "map_chat_start", {"id": msg_id})
+        reply_text = await acp_mgr.send_map_prompt(handle, full_prompt, timeout=180)
+        db.set_kv("map_synced_count", len(all_entries))
+
+        kp_msg = {
+            "id": msg_id,
+            "role": "kp",
+            "timestamp": _current_time_str(campaign_id),
+            "content": reply_text or "目前尚未记录到足够的空间信息。",
+        }
+        history = db.get_kv("map_chat", [])
+        history.append(kp_msg)
+        db.set_kv("map_chat", history)
+        await hub.broadcast(campaign_id, "map_chat_done", {"message": kp_msg})
+        sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        await hub.broadcast(campaign_id, "map_chat_error", {"message": err_msg})
+
+
+@app.post("/api/campaigns/{campaign_id}/map-chat")
+async def send_map_chat(campaign_id: str, req: MapChatReq):
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="提问不能为空")
+    db = campaign_mgr.get_db(campaign_id)
+    user_msg = {
+        "id": f"map-u-{uuid.uuid4().hex[:8]}",
+        "role": "user",
+        "timestamp": _current_time_str(campaign_id),
+        "content": text,
+    }
+    history = db.get_kv("map_chat", [])
+    history.append(user_msg)
+    db.set_kv("map_chat", history)
+    await hub.broadcast(campaign_id, "map_chat_user", {"message": user_msg})
+    asyncio.create_task(_run_map_chat_turn(campaign_id, text))
+    return {"accepted": True, "message": user_msg}
+
+
+@app.delete("/api/campaigns/{campaign_id}/map-chat")
+async def clear_map_chat(campaign_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    db.set_kv("map_chat", [])
+    db.set_kv("map_synced_count", 0)
+    # Close isolated map session so next question starts clean
+    handle = acp_mgr.map_sessions.pop(campaign_id, None)
+    if handle:
+        if handle.reader_task:
+            handle.reader_task.cancel()
+        if handle.proc.returncode is None:
+            handle.proc.terminate()
+    return {"cleared": True}
+
+
+@app.post("/api/campaigns/{campaign_id}/open-file")
+async def open_local_file(campaign_id: str, req: OpenFileReq):
+    try:
+        opened = campaign_mgr.open_bright_file(campaign_id, req.relativePath)
+        return {"opened": True, "path": opened}
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="明仓中未找到该文件")
+
+
+@app.post("/api/campaigns/{campaign_id}/import-excel")
+async def import_excel_sheet(campaign_id: str, file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 CoC 车卡文件")
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    safe_name = f"imported_{Path(file.filename).name}"
+    dst = cdir / safe_name
+    dst.write_bytes(await file.read())
+
+    # Notify KP to inspect and import the player's uploaded Excel sheet
+    kp_msg = (
+        f"[玩家上传了外部车卡文件] `{safe_name}` 已放入当前存档明仓目录。"
+        f"请调用 `inspect_excel_file(relative_path='{safe_name}')` 扫描内容，核对属性与技能点后调用 `update_investigator_sheet` 导入并同步到本局 `investigator.xlsx`，然后向玩家确认导入结果。"
+    )
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
+    return {"uploaded": True, "fileName": safe_name}
+
+
+class McpEventPayload(BaseModel):
+    campaign_id: str
+    type: str
+    payload: dict[str, Any]
+
+
+@app.post("/internal/mcp-event")
+async def internal_mcp_event(evt: McpEventPayload):
+    if evt.type == "deferred_dice_card":
+        card_entry = evt.payload.get("entry")
+        if card_entry:
+            if evt.campaign_id in _active_kp_turns:
+                _deferred_turn_entries.setdefault(evt.campaign_id, []).append(card_entry)
+            else:
+                db = campaign_mgr.get_db(evt.campaign_id)
+                db.append_stream_entry(card_entry)
+                await hub.broadcast(evt.campaign_id, "stream_entry", {"entry": card_entry})
+        return {"ok": True}
+
+    if evt.type == "deferred_madness_bout":
+        bout_obj = evt.payload.get("madnessBout")
+        if bout_obj is not None:
+            if evt.campaign_id in _active_kp_turns:
+                _deferred_madness_bout[evt.campaign_id] = bout_obj
+            else:
+                await hub.broadcast(evt.campaign_id, "madness_bout_updated", {"madnessBout": bout_obj})
+        return {"ok": True}
+
+    await hub.broadcast(evt.campaign_id, evt.type, evt.payload)
+    return {"ok": True}
+
+
+def _format_npc_dual_turns_block(turns: list[dict[str, Any]]) -> str:
+    """Format an NPC's own recent dual-track turns (both raw thoughts and KP-polished spoken words)."""
+    if not turns:
+        return ""
+    lines: list[str] = ["【你最近几轮的双轨互动记录（含你原本的想法与最终实际说出口的话）】"]
+    for t in turns:
+        ts = t.get("in_game_time", "")
+        mode = t.get("mode", "dialogue")
+        obs = str(t.get("scene_input") or "").strip()
+        raw = str(t.get("raw_response") or "").strip()
+        pol = str(t.get("polished_dialogue") or "").strip()
+        cue = str(t.get("kp_cue") or "").strip()
+        lines.append(f"- [{ts} · {mode}]")
+        if obs:
+            lines.append(f"  外界情况：{obs}")
+        if raw:
+            lines.append(f"  你原本的内心反应/答复：{raw}")
+        if pol:
+            cue_part = f"（动作神态：{cue}）" if cue else ""
+            lines.append(f"  你最终实际说出口的话（KP 润色定稿）：「{pol}」{cue_part}")
+    return "\n".join(lines)
+
+
+async def _run_npc_compaction(campaign_id: str, npc_id: str) -> dict[str, Any]:
+    """Independent 3-step lossless compaction for a single Core NPC session, preserving its recent dual-track turns."""
+    key = (campaign_id, npc_id)
+    if key in _npc_compact_inflight:
+        return {"compacted": False, "reason": "already_running"}
+    _npc_compact_inflight.add(key)
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+        cdir = campaign_mgr.campaign_dir(campaign_id)
+        saved_sid = db.get_kv(f"npc_acp_sid:{npc_id}", None)
+        host, sid, _ = await acp_mgr.ensure_npc_session(campaign_id, cdir, npc_id, saved_session_id=saved_sid)
+        if sid != saved_sid:
+            db.set_kv(f"npc_acp_sid:{npc_id}", sid)
+
+        # Step 1: NPC checkpoints its own first-person diary & plan
+        step1 = (
+            "[系统维护指令] 你的独立会话即将压缩。请立刻调用 `save_my_memory(memory_md=..., current_plan=...)`，"
+            "用第一人称把你至今掌握的关键事实、对调查员及其他人的真实看法、撒过的谎或隐瞒的事、以及接下来的打算精炼保存下来。完成后仅回复“已自存”。"
+        )
+        await acp_mgr.prompt_npc_session(host, sid, step1, timeout=120)
+
+        # Step 2: Native `/compact` on this NPC's session ONLY
+        await acp_mgr.prompt_npc_session(host, sid, "/compact", timeout=120)
+
+        # Step 3: Re-anchor own memory + latest 8 dual-track turns (raw + KP-polished!)
+        recent_turns = db.list_npc_turns(npc_id, limit=8)
+        dual_block = _format_npc_dual_turns_block(recent_turns)
+        step3 = (
+            "[系统维护指令] 会话已压缩。请先调用 `read_my_memory` 载入你的第一人称核心记忆与当前计划，"
+            "并结合下方保留的最近 8 轮双轨对话记录保持记忆连贯（更早的旧话头可随时用 `search_my_past_turns` 按关键词回查 2~3 轮）。完成后仅回复“已就绪”。"
+            + (f"\n\n{dual_block}" if dual_block else "")
+        )
+        _, after_used = await acp_mgr.prompt_npc_session(host, sid, step3, timeout=120)
+        return {"compacted": True, "npc_id": npc_id, "afterUsed": after_used}
+    finally:
+        _npc_compact_inflight.discard(key)
+
+
+class NpcConsultReq(BaseModel):
+    campaign_id: str
+    npc_id: str
+    scene_observation: str
+    mode: str = "dialogue"  # 'dialogue' | 'offstage' | 'prequel'
+
+
+@app.post("/internal/npc-consult")
+async def internal_npc_consult(req: NpcConsultReq):
+    """Consult a Core NPC's isolated self-memorizing ACP session and record the raw half of its dual-track turn."""
+    db = campaign_mgr.get_db(req.campaign_id)
+    npc = db.get_core_npc(req.npc_id)
+    if not npc:
+        raise HTTPException(status_code=404, detail=f"未找到核心角色：{req.npc_id}")
+
+    cdir = campaign_mgr.campaign_dir(req.campaign_id)
+    saved_sid = db.get_kv(f"npc_acp_sid:{req.npc_id}", None)
+    host, sid, is_fresh = await acp_mgr.ensure_npc_session(
+        req.campaign_id, cdir, req.npc_id, saved_session_id=saved_sid
+    )
+    if sid != saved_sid:
+        db.set_kv(f"npc_acp_sid:{req.npc_id}", sid)
+
+    meta = db.get_meta()
+    time_label = str(meta.get("inGameTime", "当前"))
+    custom_style = str(meta.get("dialogueStyle") or "").strip()
+    style_line = (
+        f"本局语感基调：{custom_style}"
+        if custom_style
+        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}（思考与表达严格贴合你所处的地域、年代与身份，避开跨地域/跨年代俗语和网文套话）"
+    )
+    voice_profile = str(npc.get("voice_profile") or "").strip()
+    voice_line = f"你的个人性格与表达特征：{voice_profile}" if voice_profile else ""
+    prompt_parts: list[str] = []
+
+    if is_fresh:
+        # Clear unsynced flags since we feed the recent dual-track history right here
+        db.pop_unsynced_polished_lines(req.npc_id)
+        recent_turns = db.list_npc_turns(req.npc_id, limit=8)
+        dual_block = _format_npc_dual_turns_block(recent_turns)
+        my_docs = db.list_npc_handouts(req.npc_id)
+        doc_titles = "、".join(f"《{d['title']}》" for d in my_docs) if my_docs else "（暂无单独归档原件）"
+        prompt_parts.append(
+            f"你是独立核心角色【{npc['name']}】（身份：{npc['role']}）。{style_line}。"
+            + (f"\n{voice_line}" if voice_line else "")
+            + "\n"
+            "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
+            "若需核对你自己包里或亲眼过目的文件原件，可调用 `read_my_documents`；若对方提起超过最近 8 轮之外的更早旧话头，可调用 `search_my_past_turns` 按关键词检索自己 2~3 轮过往记录。\n"
+            "回复方式（角色真实直觉 · 脑口分离）：\n"
+            "- 不要写编号提纲或长篇利弊报告，也不要用评书/茶馆套话或网文腔；用两三句克制、贴合你身份与教养的简短意念告诉守秘人：你此刻的真实情绪、只打算透露哪一点（以及守住什么底线）、有没有新动作；\n"
+            "- 哪怕被对方逼问或说服松口，也按你本人的体面与谨慎只放出一截信息，不要一口气把日期、地点、细节、原因工整打包全交代；\n"
+            "- 已经说过的提醒或未发生变化的静态姿势（比如一直插在口袋里的手）不要每轮反复复述，只有真正发生变化时才提；\n"
+            "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
+            f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
+            f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
+            f"【你手头持有或过目过的文件原件（可调 read_my_documents 翻阅）】\n{doc_titles}"
+            + (f"\n\n{dual_block}" if dual_block else "")
+        )
+    else:
+        unsynced = db.pop_unsynced_polished_lines(req.npc_id)
+        if unsynced:
+            echo_lines = [
+                f"- [{u['in_game_time']}] 「{u['polished_dialogue']}」"
+                + (f"（{u['kp_cue']}）" if u.get("kp_cue") else "")
+                for u in unsynced
+            ]
+            prompt_parts.append(
+                "【上轮你实际对调查员说出口的话（KP 润色定稿，请纳入你自己的对话记忆）】\n"
+                + "\n".join(echo_lines)
+            )
+
+    if req.mode == "offstage":
+        prompt_parts.append(
+            f"【幕后时间同步 · 当前 {time_label}】\n{req.scene_observation}\n"
+            "按你本人的性格、日程与心里惦记的事，用一两句中性简明的话说明你这段时间实际人在哪、做了什么安排或打算继续等什么；若位置、认知或计划有更新，顺手调用 `save_my_memory` 自行存盘。"
+        )
+    elif req.mode == "prequel":
+        prompt_parts.append(
+            f"【前传推演 · {time_label}】\n{req.scene_observation}\n"
+            "以第一人称简短说明你的真实反应与下一步行动，并在重要节点调用 `save_my_memory` 记下你的专属记忆。"
+        )
+    else:
+        prompt_parts.append(
+            f"【当前现场你客观看到/听到的情况 · {time_label}】\n{req.scene_observation}\n"
+            f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）"
+            "请跳过编号报告与戏腔套话，用两三句贴合你身份与教养的简短直觉告诉守秘人：你此刻的真实反应、顺着眼前这句打算只回/松口哪一点、藏住什么、以及有没有新动作（若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；哪怕松口也别一次打包全盘托出；若有重要新认知顺手 `save_my_memory`）。"
+        )
+
+    raw_reply, npc_used = await acp_mgr.prompt_npc_session(
+        host, sid, "\n\n".join(prompt_parts), timeout=180
+    )
+    db.append_npc_turn(
+        npc_id=req.npc_id,
+        in_game_time=time_label,
+        mode=req.mode,
+        scene_input=req.scene_observation,
+        raw_response=raw_reply,
+    )
+
+    if npc_used >= SOFT_NPC_COMPACT_TOKENS and (req.campaign_id, req.npc_id) not in _npc_compact_inflight:
+        asyncio.create_task(_run_npc_compaction(req.campaign_id, req.npc_id))
+
+    return {
+        "npc_id": req.npc_id,
+        "name": npc["name"],
+        "role": npc["role"],
+        "voice_profile": voice_profile,
+        "raw_response": raw_reply,
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/npcs/{npc_id}/compact")
+async def compact_single_npc(campaign_id: str, npc_id: str):
+    return await _run_npc_compaction(campaign_id, npc_id)
+
+
+# =========================================================================
+# Tier-B E2EE Cloud Sync API (Cloudflare Workers + R2)
+# =========================================================================
+
+class SyncConfigReq(BaseModel):
+    workerUrl: str | None = None
+    syncKey: str | None = None
+    enabled: bool | None = None
+    autoSync: bool | None = None
+    deviceName: str | None = None
+
+
+class ImportPairingReq(BaseModel):
+    pairingCode: str
+    deviceName: str | None = None
+
+
+class ResolveConflictReq(BaseModel):
+    strategy: str  # 'use_remote' | 'use_local' | 'fork_remote'
+
+
+class RestoreSnapshotReq(BaseModel):
+    rev: int
+
+
+class ImportLocalCampaignReq(BaseModel):
+    sourceDir: str
+
+
+@app.get("/api/sync/status")
+async def get_sync_status():
+    return sync_mgr.get_status()
+
+
+@app.post("/api/sync/generate-key")
+async def generate_new_sync_key():
+    return {"syncKey": generate_sync_key()}
+
+
+@app.put("/api/sync/config")
+async def update_sync_config(req: SyncConfigReq):
+    try:
+        return sync_mgr.update_config(
+            worker_url=req.workerUrl,
+            sync_key=req.syncKey,
+            enabled=req.enabled,
+            auto_sync=req.autoSync,
+            device_name=req.deviceName,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/sync/pairing-code")
+async def get_sync_pairing_code():
+    if not sync_mgr.config.worker_url or not sync_mgr.config.sync_key:
+        raise HTTPException(status_code=400, detail="请先配置服务端地址和同步密钥")
+    return {
+        "pairingCode": encode_pairing_code(sync_mgr.config.worker_url, sync_mgr.config.sync_key),
+        "workerUrl": sync_mgr.config.worker_url,
+    }
+
+
+@app.post("/api/sync/import-pairing")
+async def import_sync_pairing(req: ImportPairingReq):
+    try:
+        url, key = decode_pairing_code(req.pairingCode)
+        status = sync_mgr.update_config(
+            worker_url=url,
+            sync_key=key,
+            enabled=True,
+            auto_sync=True,
+            device_name=req.deviceName,
+        )
+        test_res = await sync_mgr.test_and_init_vault()
+        return {"ok": True, "status": status, "test": test_res}
+    except (ValueError, PermissionError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"连接同步服务失败：{e}")
+
+
+@app.post("/api/sync/test")
+async def test_sync_connection():
+    try:
+        return await sync_mgr.test_and_init_vault()
+    except (ValueError, PermissionError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"连接同步服务失败：{e}")
+
+
+@app.get("/api/sync/campaigns")
+async def list_cloud_campaigns():
+    try:
+        items = await sync_mgr.list_remote_campaigns()
+        return {"campaigns": items}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"拉取云端战役列表失败：{e}")
+
+
+@app.post("/api/sync/check")
+async def check_cloud_updates():
+    return await sync_mgr.check_remote_updates()
+
+
+@app.post("/api/sync/campaigns/{campaign_id}")
+async def sync_single_campaign(campaign_id: str, forceBase: bool = False):
+    res = await sync_mgr.sync_campaign(campaign_id, force_base=forceBase)
+    return {**res, "status": sync_mgr.get_status()}
+
+
+@app.post("/api/sync/now")
+async def sync_all_campaigns():
+    """Sync all local campaigns + pull any remote-only campaigns."""
+    if not sync_mgr.is_ready:
+        raise HTTPException(status_code=400, detail="请先开启并配置云端同步")
+    results: dict[str, Any] = {}
+    local_ids = {m["id"] for m in campaign_mgr.list_campaigns()}
+    try:
+        remotes = await sync_mgr.list_remote_campaigns()
+        remote_ids = {r["campaignId"] for r in remotes}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"连接云端失败：{e}")
+
+    for cid in sorted(local_ids | remote_ids):
+        results[cid] = await sync_mgr.sync_campaign(cid)
+    return {"ok": True, "results": results, "status": sync_mgr.get_status()}
+
+
+@app.post("/api/sync/campaigns/{campaign_id}/conflict")
+async def resolve_sync_conflict(campaign_id: str, req: ResolveConflictReq):
+    try:
+        res = await sync_mgr.resolve_conflict(campaign_id, req.strategy)
+        return {**res, "status": sync_mgr.get_status()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"解决冲突失败：{e}")
+
+
+@app.get("/api/sync/campaigns/{campaign_id}/snapshots")
+async def list_campaign_snapshots(campaign_id: str):
+    try:
+        return await sync_mgr.list_snapshots(campaign_id)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"获取历史快照失败：{e}")
+
+
+@app.post("/api/sync/campaigns/{campaign_id}/restore")
+async def restore_campaign_snapshot(campaign_id: str, req: RestoreSnapshotReq):
+    try:
+        res = await sync_mgr.restore_snapshot(campaign_id, req.rev)
+        return {**res, "status": sync_mgr.get_status()}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"恢复历史快照失败：{e}")
+
+
+@app.post("/api/sync/import-local")
+async def import_local_campaign_dir(req: ImportLocalCampaignReq):
+    try:
+        meta = campaign_mgr.import_campaign_directory(req.sourceDir)
+        sync_mgr.schedule_auto_push(meta["id"], debounce_seconds=0.0)
+        return {"ok": True, "campaign": meta}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/mcp/keeper/{campaign_id}")
+async def mcp_keeper_http(campaign_id: str, request: Request):
+    """In-process Streamable HTTP MCP endpoint for coc7-keeper-mcp (<5ms preload)."""
+    try:
+        cdir = campaign_mgr.campaign_dir(campaign_id)
+        db = campaign_mgr.get_db(campaign_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到该跑团存档")
+    return await handle_keeper_mcp_request(
+        request,
+        campaign_id=campaign_id,
+        db=db,
+        campaign_dir=cdir,
+        history_file=campaign_mgr.history_file,
+        bridge_url=BRIDGE_EVENT_URL,
+    )
+
+
+@app.get("/mcp/keeper/{campaign_id}")
+async def mcp_keeper_http_get(campaign_id: str):
+    return Response(status_code=405)
+
+
+@app.post("/mcp/npc/{campaign_id}/{npc_id}")
+async def mcp_npc_http(campaign_id: str, npc_id: str, request: Request):
+    """In-process Streamable HTTP MCP endpoint for isolated coc7-npc-memory."""
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到该跑团存档")
+    return await handle_npc_mcp_request(
+        request,
+        campaign_id=campaign_id,
+        npc_id=npc_id,
+        db=db,
+    )
+
+
+@app.get("/mcp/npc/{campaign_id}/{npc_id}")
+async def mcp_npc_http_get(campaign_id: str, npc_id: str):
+    return Response(status_code=405)
+
+
+def _evaluate_undo_eligibility(campaign_id: str, db: Any) -> dict[str, Any]:
+    """Strict server-side anti-cheat evaluator for undoing the latest player turn.
+
+    Never allows undoing rolled/previewed dice, mandatory SC/combat cards, hidden/rule rolls,
+    NPC memory turns, handout acquisitions, clock progression, or vitals/madness changes.
+    """
+    entries = db.list_stream_entries()
+    last_idx: int | None = None
+    for idx in range(len(entries) - 1, -1, -1):
+        if entries[idx].get("type") == "player_action":
+            last_idx = idx
+            break
+
+    if last_idx is None:
+        return {
+            "allowed": False,
+            "targetEntryId": None,
+            "reason": "暂无可撤回的玩家回合",
+            "turnEntryIds": [],
+            "pendingRollIds": [],
+        }
+
+    last_player = entries[last_idx]
+    target_id = str(last_player.get("id") or "")
+    turn_entries = entries[last_idx:]
+    trail = entries[last_idx + 1 :]
+
+    def _deny(reason: str) -> dict[str, Any]:
+        return {
+            "allowed": False,
+            "targetEntryId": target_id,
+            "reason": reason,
+            "turnEntryIds": [],
+            "pendingRollIds": [],
+        }
+
+    if campaign_id in _active_kp_turns:
+        return _deny("KP 正在推演本轮，请等待完成后再操作")
+
+    bout = db.get_kv("madness_bout", None)
+    if bout and bout.get("active"):
+        return _deny("疯狂发作期间已锁定，禁止撤回")
+
+    if last_player.get("madnessMeta"):
+        return _deny("疯狂冲动触发的行动不可撤回")
+
+    pending_roll_ids: list[str] = []
+    for e in trail:
+        etype = e.get("type")
+        if etype == "dice_result":
+            return _deny("本轮已产生检定结果，禁止撤回")
+        if etype == "dice_card":
+            req_obj = e.get("request") or {}
+            status = str(e.get("status") or "")
+            kind = str(req_obj.get("kind") or "skill")
+            roll_id = str(req_obj.get("id") or "")
+            has_preview = bool(e.get("preview")) or bool(
+                roll_id and db.get_kv(f"roll_preview:{roll_id}")
+            )
+            if status == "resolved" or has_preview:
+                return _deny("本轮已掷骰产生点数，禁止撤回")
+            if kind in ("sanity", "combat_defense"):
+                return _deny("本轮已触发强制理智/受击检定，禁止撤回")
+            if roll_id:
+                pending_roll_ids.append(roll_id)
+        elif etype == "handout_delivered":
+            return _deny("本轮已获取新档案线索，禁止撤回")
+        elif etype == "npc_speech":
+            return _deny("本轮已有角色实质回应并记入记忆，禁止撤回")
+        elif etype == "system_divider":
+            return _deny("跨阶段节点不可撤回")
+
+    guard = db.get_kv("last_turn_guard", None)
+    if isinstance(guard, dict) and guard.get("playerEntryId") == target_id:
+        meta_now = db.get_meta()
+        sheet_now = db.get_kv("investigator_sheet") or {}
+        vitals_now = sheet_now.get("vitals") or {}
+        vitals_before = guard.get("vitals") or {}
+        for k in ("hp", "mp", "san", "luck"):
+            if vitals_now.get(k) != vitals_before.get(k):
+                return _deny("本轮已发生角色状态或数值变动，禁止撤回")
+        if str(sheet_now.get("madnessState", "清醒")) != str(guard.get("madnessState", "清醒")):
+            return _deny("本轮已发生理智状态变动，禁止撤回")
+        if (
+            int(meta_now.get("day", 1)) != int(guard.get("day", 1))
+            or int(meta_now.get("clockMinutes", 0)) != int(guard.get("clockMinutes", 0))
+        ):
+            return _deny("本轮已推进游戏时间与局势，禁止撤回")
+        if db.count_npc_turns() > int(guard.get("npcTurnCount", 0)):
+            return _deny("本轮已有角色实质回应并记入记忆，禁止撤回")
+        # Neutral umbrella phrasing so hidden rolls are NEVER leaked!
+        if db.get_secret_roll_seq() > int(guard.get("secretRollSeq", 0)):
+            return _deny("本轮已触发局势检定或状态演进，不可撤回")
+
+    return {
+        "allowed": True,
+        "targetEntryId": target_id,
+        "reason": "",
+        "turnEntryIds": [str(e.get("id") or "") for e in turn_entries if e.get("id")],
+        "pendingRollIds": pending_roll_ids,
+    }
+
+
+def _public_undo_status(campaign_id: str, db: Any) -> dict[str, Any]:
+    ev = _evaluate_undo_eligibility(campaign_id, db)
+    return {
+        "allowed": bool(ev["allowed"]),
+        "targetEntryId": ev["targetEntryId"],
+        "reason": str(ev["reason"] or ""),
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/undo-last-turn")
+async def undo_last_turn(campaign_id: str):
+    """Safely undo the latest player turn ONLY when all anti-cheat guards pass."""
+    db = campaign_mgr.get_db(campaign_id)
+    ev = _evaluate_undo_eligibility(campaign_id, db)
+    if not ev["allowed"]:
+        raise HTTPException(status_code=409, detail=ev["reason"] or "当前回合不可撤回")
+
+    entries_before = db.list_stream_entries()
+    target_entry = next((e for e in entries_before if e.get("id") == ev["targetEntryId"]), None)
+    guard = db.get_kv("last_turn_guard", None)
+
+    restored_text = ""
+    if isinstance(guard, dict) and guard.get("playerEntryId") == ev["targetEntryId"]:
+        restored_text = str(guard.get("rawText") or "")
+    elif target_entry:
+        content = str(target_entry.get("content") or "")
+        if not content.startswith("（向对方出示以下"):
+            restored_text = content
+
+    restored_handout_ids = [
+        str(h.get("id"))
+        for h in ((target_entry or {}).get("attachedHandouts") or [])
+        if isinstance(h, dict) and h.get("id")
+    ]
+    restored_note_ids = [
+        str(n.get("id"))
+        for n in ((target_entry or {}).get("attachedNotes") or [])
+        if isinstance(n, dict) and n.get("id")
+    ]
+
+    db.delete_stream_entries(ev["turnEntryIds"])
+    if ev["pendingRollIds"]:
+        db.delete_pending_rolls(ev["pendingRollIds"])
+    db.set_kv("last_turn_guard", None)
+
+    # Reset KP ACP session so the LLM conversation history also forgets the undone turn cleanly
+    db.set_acp_session_id(None)
+    await acp_mgr.reset_campaign_session(campaign_id)
+
+    remaining = db.list_stream_entries()
+    undo_status = _public_undo_status(campaign_id, db)
+    await hub.broadcast(
+        campaign_id,
+        "turn_undone",
+        {
+            "entries": remaining,
+            "undoStatus": undo_status,
+            "removedEntryIds": ev["turnEntryIds"],
+        },
+    )
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    return {
+        "undone": True,
+        "removedEntryIds": ev["turnEntryIds"],
+        "restoredText": restored_text,
+        "restoredHandoutIds": restored_handout_ids,
+        "restoredNoteIds": restored_note_ids,
+        "entries": remaining,
+        "undoStatus": undo_status,
+    }
+
+
+@app.websocket("/ws/{campaign_id}")
+async def ws_campaign(ws: WebSocket, campaign_id: str):
+    await hub.connect(campaign_id, ws)
+    try:
+        while True:
+            # Keepalive / optional ping
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        hub.disconnect(campaign_id, ws)
+
+
+# Serve built frontend in production if dist/ exists
+_DIST_DIR = (
+    Path(getattr(sys, "_MEIPASS", "")) / "frontend_dist"
+    if getattr(sys, "frozen", False)
+    else _PROJECT_ROOT / "frontend" / "dist"
+)
+if _DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(_DIST_DIR), html=True), name="static")

@@ -1,0 +1,53 @@
+# Secrets & User Runtime / Sync Configuration
+sync_config.json
+runtime_config.json
+.env
+.env.*
+!.env.example
+
+# Personal Campaign Saves & Local Databases
+campaigns/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python & PyInstaller Build Artifacts
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+backend/build_sidecar_dist/
+backend/build_sidecar_work/
+*.spec
+
+# Node / Frontend / Cloudflare Build Artifacts
+node_modules/
+frontend/dist/
+cloud-sync/dist/
+cloud-sync/.wrangler/
+.wrangler/
+
+# Tauri / Rust Desktop Build Artifacts & Bundled Sidecar Binaries
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/
+*.exe
+*.msi
+*.dmg
+*.app
+*.AppImage
+
+# OS & Editor Noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+.vscode/
+.idea/

@@ -1,0 +1,882 @@
+"""Dark-vault SQLite state store (.internal/state.db) for coc7-keeper-mcp.
+
+Strictly isolated from player-visible handouts/ and from Core NPC Subagents.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+
+class CampaignDB:
+    def __init__(self, campaign_dir: str | Path) -> None:
+        self.campaign_dir = Path(campaign_dir)
+        self.internal_dir = self.campaign_dir / ".internal"
+        self.handouts_dir = self.campaign_dir / "handouts"
+        self.internal_dir.mkdir(parents=True, exist_ok=True)
+        self.handouts_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.internal_dir / "state.db"
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS core_npcs (
+                    npc_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    avatar_initials TEXT NOT NULL,
+                    avatar_tone TEXT NOT NULL DEFAULT 'slate',
+                    subagent_id TEXT,
+                    voice_profile TEXT NOT NULL DEFAULT '',
+                    memory_md TEXT NOT NULL DEFAULT '',
+                    current_plan TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS delayed_intel (
+                    intel_id TEXT PRIMARY KEY,
+                    target_npc_id TEXT NOT NULL,
+                    messenger TEXT NOT NULL,
+                    distorted_content TEXT NOT NULL,
+                    created_at_min INTEGER NOT NULL,
+                    deliver_at_min INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    cancel_reason TEXT,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS handouts (
+                    handout_id TEXT PRIMARY KEY,
+                    file_name TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    acquired_at TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_rolls (
+                    roll_id TEXT PRIMARY KEY,
+                    request_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result_json TEXT,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS stream_entries (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id TEXT UNIQUE NOT NULL,
+                    entry_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS entity_san_losses (
+                    source_key TEXT PRIMARY KEY,
+                    total_lost INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS npc_turns (
+                    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    npc_id TEXT NOT NULL,
+                    in_game_time TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'dialogue',
+                    scene_input TEXT NOT NULL DEFAULT '',
+                    raw_response TEXT NOT NULL DEFAULT '',
+                    polished_dialogue TEXT NOT NULL DEFAULT '',
+                    kp_cue TEXT NOT NULL DEFAULT '',
+                    polished_synced INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_npc_turns_npc
+                ON npc_turns (npc_id, turn_id);
+                """
+            )
+            # Lightweight schema migration for existing campaigns lacking `voice_profile`
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(core_npcs)").fetchall()}
+            if "voice_profile" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN voice_profile TEXT NOT NULL DEFAULT ''")
+
+    # --- KV Helpers ---
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default
+            return json.loads(row["value_json"])
+
+    def set_kv(self, key: str, value: Any) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), time.time()),
+            )
+
+    # --- Campaign Meta & Clock ---
+    def get_meta(self) -> dict[str, Any]:
+        return self.get_kv(
+            "campaign_meta",
+            {
+                "id": self.campaign_dir.name,
+                "title": "未命名调查团",
+                "era": "待定",
+                "location": "待定",
+                "inGameTime": "Day 1 · 09:00",
+                "weather": "阴",
+                "clockMinutes": 9 * 60,
+                "day": 1,
+                "status": "prequel",
+                "investigatorName": "待车卡",
+                "acpSessionId": None,
+            },
+        )
+
+    def update_meta(self, patch: dict[str, Any]) -> dict[str, Any]:
+        meta = self.get_meta()
+        meta.update({k: v for k, v in patch.items() if v is not None})
+        self.set_kv("campaign_meta", meta)
+        return meta
+
+    def set_acp_session_id(self, session_id: str | None) -> dict[str, Any]:
+        meta = self.get_meta()
+        meta["acpSessionId"] = session_id
+        self.set_kv("campaign_meta", meta)
+        return meta
+
+    def get_secret_roll_seq(self) -> int:
+        return int(self.get_kv("secret_roll_seq", 0) or 0)
+
+    def bump_secret_roll_seq(self) -> int:
+        val = self.get_secret_roll_seq() + 1
+        self.set_kv("secret_roll_seq", val)
+        return val
+
+    def count_npc_turns(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM npc_turns").fetchone()
+            return int(row["c"]) if row else 0
+
+    def advance_clock(self, minutes: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        meta = self.get_meta()
+        prev_min = int(meta.get("clockMinutes", 540))
+        new_min = prev_min + max(0, int(minutes))
+        day = (new_min // 1440) + 1
+        hh = (new_min % 1440) // 60
+        mm = new_min % 60
+        meta["clockMinutes"] = new_min
+        meta["day"] = day
+        meta["inGameTime"] = f"第 {day} 日 · {hh:02d}:{mm:02d}"
+        self.set_kv("campaign_meta", meta)
+
+        # Collect due delayed intel
+        due: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM delayed_intel
+                WHERE status = 'pending' AND deliver_at_min <= ?
+                ORDER BY deliver_at_min ASC
+                """,
+                (new_min,),
+            ).fetchall()
+            for r in rows:
+                due.append(dict(r))
+                conn.execute(
+                    "UPDATE delayed_intel SET status = 'delivered' WHERE intel_id = ?",
+                    (r["intel_id"],),
+                )
+        return meta, due
+
+    # --- Delayed Distorted Intel Queue ---
+    def schedule_intel(
+        self,
+        intel_id: str,
+        target_npc_id: str,
+        messenger: str,
+        distorted_content: str,
+        delay_minutes: int,
+    ) -> dict[str, Any]:
+        meta = self.get_meta()
+        now_min = int(meta.get("clockMinutes", 540))
+        deliver_min = now_min + max(1, int(delay_minutes))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO delayed_intel
+                (intel_id, target_npc_id, messenger, distorted_content, created_at_min, deliver_at_min, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (intel_id, target_npc_id, messenger, distorted_content, now_min, deliver_min, time.time()),
+            )
+        return {
+            "intel_id": intel_id,
+            "target_npc_id": target_npc_id,
+            "messenger": messenger,
+            "distorted_content": distorted_content,
+            "created_at_min": now_min,
+            "deliver_at_min": deliver_min,
+            "status": "pending",
+        }
+
+    def cancel_intel(self, intel_id: str, reason: str = "被调查员拦截") -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE delayed_intel
+                SET status = 'cancelled', cancel_reason = ?
+                WHERE intel_id = ? AND status = 'pending'
+                """,
+                (reason, intel_id),
+            )
+            return cur.rowcount > 0
+
+    def list_pending_intel(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM delayed_intel WHERE status = 'pending' ORDER BY deliver_at_min ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Core NPC Isolated Memory Store ---
+    def upsert_core_npc(
+        self,
+        npc_id: str,
+        name: str,
+        role: str,
+        avatar_initials: str | None = None,
+        avatar_tone: str = "slate",
+        subagent_id: str | None = None,
+        memory_md: str | None = None,
+        current_plan: str | None = None,
+        voice_profile: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_core_npc(npc_id)
+        initials = avatar_initials or (name[0] if name else "角")
+        final_mem = memory_md if memory_md is not None else (existing["memory_md"] if existing else "")
+        final_plan = current_plan if current_plan is not None else (existing["current_plan"] if existing else "")
+        final_sub = subagent_id if subagent_id is not None else (existing["subagent_id"] if existing else None)
+        final_voice = (
+            voice_profile
+            if voice_profile is not None
+            else (existing.get("voice_profile", "") if existing else "")
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO core_npcs (npc_id, name, role, avatar_initials, avatar_tone, subagent_id, voice_profile, memory_md, current_plan, active, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(npc_id) DO UPDATE SET
+                    name = excluded.name,
+                    role = excluded.role,
+                    avatar_initials = excluded.avatar_initials,
+                    avatar_tone = excluded.avatar_tone,
+                    subagent_id = excluded.subagent_id,
+                    voice_profile = excluded.voice_profile,
+                    memory_md = excluded.memory_md,
+                    current_plan = excluded.current_plan,
+                    updated_at = excluded.updated_at
+                """,
+                (npc_id, name, role, initials, avatar_tone, final_sub, final_voice, final_mem, final_plan, time.time()),
+            )
+        return self.get_core_npc(npc_id)  # type: ignore[return-value]
+
+    def get_core_npc(self, npc_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM core_npcs WHERE npc_id = ?", (npc_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_core_npcs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM core_npcs WHERE active = 1 ORDER BY updated_at ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def list_core_npcs_slim(self) -> list[dict[str, Any]]:
+        """Return lightweight roster WITHOUT memory_md so KP never wastes tokens reading NPC diaries."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT npc_id, name, role, avatar_initials, avatar_tone, voice_profile, current_plan, updated_at
+                FROM core_npcs
+                WHERE active = 1
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def append_npc_turn(
+        self,
+        npc_id: str,
+        in_game_time: str,
+        mode: str,
+        scene_input: str,
+        raw_response: str,
+        polished_dialogue: str = "",
+        kp_cue: str = "",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO npc_turns
+                (npc_id, in_game_time, mode, scene_input, raw_response, polished_dialogue, kp_cue, polished_synced, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    npc_id,
+                    in_game_time,
+                    mode,
+                    scene_input,
+                    raw_response,
+                    polished_dialogue,
+                    kp_cue,
+                    1 if not polished_dialogue else 0,
+                    time.time(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def attach_polished_to_latest_npc_turn(
+        self,
+        npc_id: str,
+        in_game_time: str,
+        polished_dialogue: str,
+        kp_cue: str = "",
+    ) -> int:
+        """Pair KP's actual spoken line with the NPC's latest raw thought turn (dual-track log)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT turn_id FROM npc_turns
+                WHERE npc_id = ? AND mode = 'dialogue' AND polished_dialogue = ''
+                ORDER BY turn_id DESC LIMIT 1
+                """,
+                (npc_id,),
+            ).fetchone()
+            if row:
+                tid = int(row["turn_id"])
+                conn.execute(
+                    """
+                    UPDATE npc_turns
+                    SET polished_dialogue = ?, kp_cue = ?, polished_synced = 0
+                    WHERE turn_id = ?
+                    """,
+                    (polished_dialogue, kp_cue, tid),
+                )
+                return tid
+            cur = conn.execute(
+                """
+                INSERT INTO npc_turns
+                (npc_id, in_game_time, mode, scene_input, raw_response, polished_dialogue, kp_cue, polished_synced, created_at)
+                VALUES (?, ?, 'dialogue', '', '', ?, ?, 0, ?)
+                """,
+                (npc_id, in_game_time, polished_dialogue, kp_cue, time.time()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def pop_unsynced_polished_lines(self, npc_id: str) -> list[dict[str, Any]]:
+        """Fetch and mark synced any KP-polished spoken lines this NPC hasn't seen echoed back yet."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT turn_id, in_game_time, polished_dialogue, kp_cue
+                FROM npc_turns
+                WHERE npc_id = ? AND polished_dialogue != '' AND polished_synced = 0
+                ORDER BY turn_id ASC
+                """,
+                (npc_id,),
+            ).fetchall()
+            if rows:
+                ids = [int(r["turn_id"]) for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE npc_turns SET polished_synced = 1 WHERE turn_id IN ({placeholders})",
+                    ids,
+                )
+            return [dict(r) for r in rows]
+
+    def list_npc_turns(self, npc_id: str, limit: int | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if limit is not None and limit > 0:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM npc_turns WHERE npc_id = ? ORDER BY turn_id DESC LIMIT ?
+                    ) ORDER BY turn_id ASC
+                    """,
+                    (npc_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM npc_turns WHERE npc_id = ? ORDER BY turn_id ASC",
+                    (npc_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_met_characters_slim(self) -> list[dict[str, str]]:
+        """Lightweight roster of already-met key characters (strictly excluding private `playerNote`)."""
+        board = self.get_kv("character_board", {"characters": [], "relations": []})
+        met_chars: list[dict[str, str]] = []
+        for c in board.get("characters") or []:
+            if not isinstance(c, dict) or not c.get("name"):
+                continue
+            met_chars.append(
+                {
+                    "id": str(c.get("id") or ""),
+                    "name": str(c.get("name") or ""),
+                    "role": str(c.get("role") or ""),
+                    "metAt": str(c.get("metAt") or ""),
+                    "stance": str(c.get("stance") or ""),
+                    "summary": str(c.get("summary") or "")[:200],
+                }
+            )
+        return met_chars
+
+    def search_npc_turns(
+        self,
+        npc_id: str,
+        keywords: list[str] | str,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Keyword search strictly scoped to a single NPC's own past turns (clamped to 1..3 turns)."""
+        nid = str(npc_id or "").strip()
+        if not nid:
+            return []
+        cap = max(1, min(int(limit or 3), 3))
+
+        if isinstance(keywords, str):
+            raw_tokens = [t.strip() for t in keywords.replace("，", " ").replace(",", " ").replace("、", " ").split()]
+        else:
+            raw_tokens = [str(t).strip() for t in keywords]
+        terms: list[str] = []
+        for t in raw_tokens:
+            low = t.lower()
+            if low and low not in terms:
+                terms.append(low)
+        if not terms:
+            return []
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM npc_turns WHERE npc_id = ? ORDER BY turn_id ASC",
+                (nid,),
+            ).fetchall()
+
+        scored: list[tuple[int, int, int, list[str], dict[str, Any]]] = []
+        for r in rows:
+            d = dict(r)
+            haystack = "\n".join(
+                str(d.get(k) or "")
+                for k in ("in_game_time", "scene_input", "raw_response", "polished_dialogue", "kp_cue")
+            ).lower()
+            matched = [term for term in terms if term in haystack]
+            if not matched:
+                continue
+            occ = sum(haystack.count(term) for term in matched)
+            scored.append((len(matched), occ, int(d["turn_id"]), matched, d))
+
+        if not scored:
+            return []
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        top = scored[:cap]
+        top.sort(key=lambda item: item[2])  # return in natural chronological order
+        out: list[dict[str, Any]] = []
+        for _, _, _, matched, d in top:
+            d["matched_keywords"] = matched
+            out.append(d)
+        return out
+
+    def get_npc_history_bundle(
+        self,
+        npc_id: str,
+        *,
+        include_offstage: bool = True,
+        max_dialogue_turns: int = 8,
+        max_offstage_turns: int = 8,
+        max_chars: int = 2400,
+    ) -> dict[str, Any]:
+        """On-demand per-character history bundle for KP: spoken dialogue timeline + offstage dark-line + delayed intel.
+
+        Each character has its own independent character budget (`max_chars`) so multi-NPC scenes never crowd out
+        other characters, and private player notes (`playerNote`) are strictly excluded.
+        """
+        nid = str(npc_id or "").strip()
+        npc = self.get_core_npc(nid)
+        met_list = self.list_met_characters_slim()
+        met_entry = next((m for m in met_list if m["id"] == nid), None)
+
+        name = str((npc or {}).get("name") or (met_entry or {}).get("name") or nid)
+        role = str((npc or {}).get("role") or (met_entry or {}).get("role") or "")
+        current_plan = str((npc or {}).get("current_plan") or "")
+
+        used = len(name) + len(role) + len(current_plan) + len((met_entry or {}).get("summary", ""))
+        dialogue_lines: list[str] = []
+        offstage_lines: list[str] = []
+        intel_items: list[dict[str, Any]] = []
+
+        with self._connect() as conn:
+            # 1. Chronological spoken encounters with the investigator
+            d_rows = conn.execute(
+                """
+                SELECT in_game_time, polished_dialogue, kp_cue
+                FROM (
+                    SELECT turn_id, in_game_time, polished_dialogue, kp_cue
+                    FROM npc_turns
+                    WHERE npc_id = ? AND mode = 'dialogue' AND polished_dialogue != ''
+                    ORDER BY turn_id DESC
+                    LIMIT ?
+                )
+                ORDER BY turn_id ASC
+                """,
+                (nid, int(max_dialogue_turns)),
+            ).fetchall()
+
+            # Reserve half budget for offstage dark-line if requested
+            dialogue_budget = max_chars if not include_offstage else int(max_chars * 0.55)
+            # Prioritize most recent turns if budget is tight, keeping chronological order
+            d_formatted: list[str] = []
+            for r in d_rows:
+                ts = str(r["in_game_time"] or "").strip()
+                line = str(r["polished_dialogue"] or "").strip().replace("\n", " ")
+                if len(line) > 150:
+                    line = line[:147] + "…"
+                d_formatted.append(f"[{ts}] 「{line}」")
+
+            kept_d: list[str] = []
+            for entry in reversed(d_formatted):
+                if used + len(entry) > dialogue_budget and kept_d:
+                    break
+                kept_d.append(entry)
+                used += len(entry)
+            dialogue_lines = list(reversed(kept_d))
+
+            # 2. Offstage dark-line actions & delayed intel (only for KP!)
+            if include_offstage:
+                o_rows = conn.execute(
+                    """
+                    SELECT in_game_time, mode, raw_response
+                    FROM (
+                        SELECT turn_id, in_game_time, mode, raw_response
+                        FROM npc_turns
+                        WHERE npc_id = ? AND mode IN ('offstage', 'prequel') AND raw_response != ''
+                        ORDER BY turn_id DESC
+                        LIMIT ?
+                    )
+                    ORDER BY turn_id ASC
+                    """,
+                    (nid, int(max_offstage_turns)),
+                ).fetchall()
+                o_formatted: list[str] = []
+                for r in o_rows:
+                    ts = str(r["in_game_time"] or "").strip()
+                    raw = str(r["raw_response"] or "").strip().replace("\n", " ")
+                    if len(raw) > 200:
+                        raw = raw[:197] + "…"
+                    o_formatted.append(f"[{ts} · 暗线] {raw}")
+
+                kept_o: list[str] = []
+                for entry in reversed(o_formatted):
+                    if used + len(entry) > max_chars and kept_o:
+                        break
+                    kept_o.append(entry)
+                    used += len(entry)
+                offstage_lines = list(reversed(kept_o))
+
+                i_rows = conn.execute(
+                    """
+                    SELECT intel_id, messenger, distorted_content, status, deliver_at_min
+                    FROM delayed_intel
+                    WHERE target_npc_id = ? AND status IN ('pending', 'delivered')
+                    ORDER BY created_at DESC
+                    LIMIT 5
+                    """,
+                    (nid,),
+                ).fetchall()
+                for r in i_rows:
+                    intel_items.append(dict(r))
+
+        result: dict[str, Any] = {
+            "npc_id": nid,
+            "name": name,
+            "role": role,
+            "met_at": (met_entry or {}).get("metAt", ""),
+            "stance": (met_entry or {}).get("stance", ""),
+            "public_summary": (met_entry or {}).get("summary", ""),
+            "current_plan": current_plan,
+            "dialogue_history": dialogue_lines,
+        }
+        if include_offstage:
+            result["offstage_darkline"] = offstage_lines
+            result["delayed_intels"] = intel_items
+        return result
+
+    def build_key_character_encounters_digest(
+        self,
+        max_per_npc: int = 8,
+        max_total_chars: int = 4000,
+    ) -> dict[str, Any]:
+        """Backward-compatible lightweight met-character roster helper."""
+        return {
+            "met_characters": self.list_met_characters_slim(),
+        }
+
+    def format_key_character_encounters_md(
+        self,
+        max_per_npc: int = 8,
+        max_total_chars: int = 1600,
+    ) -> str:
+        """Render a thin met-characters index for fresh KP sessions; detailed history loads on-demand per NPC."""
+        met = self.list_met_characters_slim()
+        if not met:
+            return ""
+        lines: list[str] = [
+            "【调查员已正式见过面的重要人物初见名录（严禁把已见面者误写成陌生人）】"
+        ]
+        for c in met:
+            lines.append(
+                f"- {c['name']}（{c['role']} · id:`{c['id']}`）｜初见：{c['metAt']}｜外显态度：{c['stance']}"
+            )
+        lines.append(
+            "提示：当与上述某位（或多位）人物交谈、或某角色幕后暗线触发时，可调用 `get_npc_history(npc_ids=[...])` 按需调阅其完整交谈脉络与暗线经过（首次调用 `consult_core_npc` 也会自动附带该角色脉络）。"
+        )
+        text = "\n".join(lines)
+        if len(text) > max_total_chars:
+            text = text[: max_total_chars - 12] + "\n…（已按上限截断）"
+        return text
+
+    # --- Entity Sanity Loss Cap Tracking ---
+    def get_entity_san_loss(self, source_key: str) -> int:
+        if not source_key:
+            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT total_lost FROM entity_san_losses WHERE source_key = ?", (source_key,)
+            ).fetchone()
+            return int(row["total_lost"]) if row else 0
+
+    def add_entity_san_loss(self, source_key: str, delta: int) -> int:
+        if not source_key or delta <= 0:
+            return self.get_entity_san_loss(source_key)
+        prev = self.get_entity_san_loss(source_key)
+        new_total = prev + delta
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO entity_san_losses (source_key, total_lost)
+                VALUES (?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET total_lost = excluded.total_lost
+                """,
+                (source_key, new_total),
+            )
+        return new_total
+
+    # --- Handouts ---
+    def save_handout(self, item: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO handouts (handout_id, file_name, title, category, acquired_at, summary, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(handout_id) DO UPDATE SET
+                    file_name = excluded.file_name,
+                    title = excluded.title,
+                    category = excluded.category,
+                    acquired_at = excluded.acquired_at,
+                    summary = excluded.summary,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    item["id"],
+                    item["fileName"],
+                    item["title"],
+                    item["category"],
+                    item["acquiredAt"],
+                    item["summary"],
+                    json.dumps(item, ensure_ascii=False),
+                    time.time(),
+                ),
+            )
+
+    def list_handouts(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM handouts ORDER BY created_at DESC").fetchall()
+            return [json.loads(r["payload_json"]) for r in rows]
+
+    def get_handout(self, handout_key: str) -> dict[str, Any] | None:
+        key = handout_key.strip()
+        if not key:
+            return None
+        for h in self.list_handouts():
+            if key in (h.get("id"), h.get("fileName"), h.get("title")):
+                return h
+        return None
+
+    def update_handout_possession(
+        self,
+        handout_key: str,
+        possession: str,
+        possession_note: str = "",
+    ) -> dict[str, Any] | None:
+        """Mark whether the investigator physically holds an original/copy (`held`) or returned/memory-only (`returned`)."""
+        key = handout_key.strip()
+        status = "returned" if str(possession).strip().lower() == "returned" else "held"
+        note = str(possession_note or "").strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            rows = conn.execute("SELECT handout_id, payload_json FROM handouts").fetchall()
+            for r in rows:
+                item = json.loads(r["payload_json"])
+                if key in (item.get("id"), item.get("fileName"), item.get("title")):
+                    item["possession"] = status
+                    if note:
+                        item["possessionNote"] = note
+                    elif "possessionNote" in item and status == "held":
+                        item.pop("possessionNote", None)
+                    conn.execute(
+                        "UPDATE handouts SET payload_json = ? WHERE handout_id = ?",
+                        (json.dumps(item, ensure_ascii=False), r["handout_id"]),
+                    )
+                    return item
+        return None
+
+    def grant_handout_to_npcs(self, handout_key: str, npc_ids: list[str]) -> dict[str, Any] | None:
+        """Add `npc_ids` to a handout's `knownToNpcs` whitelist (matched by id, fileName, or title)."""
+        key = handout_key.strip()
+        clean_ids = [str(n).strip() for n in (npc_ids or []) if str(n).strip()]
+        if not key or not clean_ids:
+            return None
+        with self._connect() as conn:
+            rows = conn.execute("SELECT handout_id, payload_json FROM handouts").fetchall()
+            for r in rows:
+                item = json.loads(r["payload_json"])
+                if key in (item.get("id"), item.get("fileName"), item.get("title")):
+                    existing = list(item.get("knownToNpcs") or [])
+                    for nid in clean_ids:
+                        if nid not in existing:
+                            existing.append(nid)
+                    item["knownToNpcs"] = existing
+                    conn.execute(
+                        "UPDATE handouts SET payload_json = ? WHERE handout_id = ?",
+                        (json.dumps(item, ensure_ascii=False), r["handout_id"]),
+                    )
+                    return item
+        return None
+
+    def list_npc_handouts(self, npc_id: str) -> list[dict[str, Any]]:
+        """Return ONLY handouts explicitly in this NPC's possession / seen whitelist."""
+        nid = npc_id.strip()
+        if not nid:
+            return []
+        return [
+            h for h in self.list_handouts()
+            if nid in (h.get("knownToNpcs") or [])
+        ]
+
+    # --- Pending Rolls ---
+    def create_pending_roll(self, roll_id: str, request: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pending_rolls (roll_id, request_json, status, created_at)
+                VALUES (?, ?, 'pending', ?)
+                ON CONFLICT(roll_id) DO UPDATE SET request_json = excluded.request_json, status = 'pending'
+                """,
+                (roll_id, json.dumps(request, ensure_ascii=False), time.time()),
+            )
+
+    def get_pending_roll(self, roll_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM pending_rolls WHERE roll_id = ?", (roll_id,)).fetchone()
+            if not row:
+                return None
+            return {
+                "roll_id": row["roll_id"],
+                "request": json.loads(row["request_json"]),
+                "status": row["status"],
+                "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            }
+
+    def resolve_pending_roll(self, roll_id: str, status: str, result: dict[str, Any] | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_rolls SET status = ?, result_json = ? WHERE roll_id = ?",
+                (status, json.dumps(result, ensure_ascii=False) if result else None, roll_id),
+            )
+
+    # --- Stream History ---
+    def append_stream_entry(self, entry: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO stream_entries (entry_id, entry_json, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (entry["id"], json.dumps(entry, ensure_ascii=False), time.time()),
+            )
+
+    def update_stream_entry(self, entry_id: str, updater: Any) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT entry_json FROM stream_entries WHERE entry_id = ?", (entry_id,)).fetchone()
+            if not row:
+                return None
+            obj = json.loads(row["entry_json"])
+            updated = updater(obj)
+            conn.execute(
+                "UPDATE stream_entries SET entry_json = ? WHERE entry_id = ?",
+                (json.dumps(updated, ensure_ascii=False), entry_id),
+            )
+            return updated
+
+    def list_stream_entries(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT entry_json FROM stream_entries ORDER BY seq ASC").fetchall()
+            return [json.loads(r["entry_json"]) for r in rows]
+
+    def delete_stream_entries(self, entry_ids: list[str]) -> int:
+        ids = [str(eid).strip() for eid in entry_ids if str(eid).strip()]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM stream_entries WHERE entry_id IN ({placeholders})",
+                ids,
+            )
+            return int(cur.rowcount or 0)
+
+    def delete_pending_rolls(self, roll_ids: list[str]) -> int:
+        ids = [str(rid).strip() for rid in roll_ids if str(rid).strip()]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM pending_rolls WHERE roll_id IN ({placeholders})",
+                ids,
+            )
+            for rid in ids:
+                conn.execute("DELETE FROM kv_state WHERE key = ?", (f"roll_preview:{rid}",))
+            return int(cur.rowcount or 0)

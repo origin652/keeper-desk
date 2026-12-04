@@ -1,0 +1,472 @@
+import type {
+  CampaignSummary,
+  CharacterBoard,
+  DiceRollRecord,
+  HandoutItem,
+  InvestigatorSheet,
+  MadnessBoutState,
+  MapChatMessage,
+  PlayerNote,
+  StashedItem,
+  StreamEntry,
+  UndoStatus,
+} from '../types/trpg'
+
+export interface SelectOption {
+  value: string
+  name: string
+}
+
+export interface AcpAuthStatus {
+  installed: boolean
+  connected: boolean
+  acpTarget?: 'windows' | 'wsl'
+  wslDistro?: string
+  proxyUrl?: string
+  binary: string | null
+  version: string | null
+  availableModels: Array<{ modelId: string; name: string }>
+  currentModelId: string
+  modelOptions?: SelectOption[]
+  currentModel?: string
+  thoughtOptions?: SelectOption[]
+  currentThoughtLevel?: string
+  subscriptionTier?: string | null
+  subscriptionTierId?: string | null
+  error?: string
+}
+
+export interface CampaignSnapshot {
+  meta: CampaignSummary
+  investigator: InvestigatorSheet
+  handouts: HandoutItem[]
+  entries: StreamEntry[]
+  notes?: PlayerNote[]
+  mapChat?: MapChatMessage[]
+  madnessBout?: MadnessBoutState | null
+  characterBoard?: CharacterBoard
+  models?: {
+    availableModels: Array<{ modelId: string; name: string }>
+    currentModelId: string
+  }
+  usage?: {
+    used: number
+    size: number
+  }
+  undoStatus?: UndoStatus
+}
+
+export interface ServerDicePreview {
+  roll_id: string
+  skillName: string
+  skillValue: number
+  difficulty: 'regular' | 'hard' | 'extreme'
+  threshold: number
+  rolled: number
+  tens_candidates: number[]
+  bonus_penalty: number
+  outcome: 'critical' | 'extreme' | 'hard' | 'regular' | 'fail' | 'fumble'
+  luckCost: number | null
+  currentLuck: number
+  sanFormula: string | null
+  sanLossFixed: number | null
+  combatChoice: 'dodge' | 'fight_back' | null
+}
+
+export interface SyncConfigPublic {
+  enabled: boolean
+  configured: boolean
+  workerUrl: string
+  hasKey: boolean
+  keyPreview: string
+  autoSync: boolean
+  deviceId: string
+  deviceName: string
+}
+
+export interface SyncConflictInfo {
+  campaignId: string
+  localRev: number
+  remoteRev: number
+  localSummary: string
+  remoteSummary: string
+  remoteDevice: string
+  remoteUpdatedAt: number
+  reasons: string[]
+}
+
+export interface SyncRemoteUpdate {
+  remoteRev: number
+  localRev: number
+  updatedAt: number
+  deviceName: string
+  title: string
+}
+
+export interface SyncStatusResponse {
+  config: SyncConfigPublic
+  state: 'unconfigured' | 'idle' | 'syncing' | 'offline' | 'conflict'
+  lastSyncAt: number | null
+  lastError: string | null
+  pendingCampaigns: string[]
+  remoteUpdates: Record<string, SyncRemoteUpdate>
+  conflicts: SyncConflictInfo[]
+}
+
+export interface CloudCampaignInfo {
+  campaignId: string
+  title: string
+  era: string
+  location: string
+  inGameTime: string
+  investigatorName: string
+  remoteRev: number
+  localRev: number
+  hasLocal: boolean
+  needsPull: boolean
+  updatedAt: number
+  deviceName: string
+  historyRevs: number[]
+}
+
+function getApiBase(): string {
+  const win = window as unknown as { __KEEPER_API_BASE__?: string }
+  if (win.__KEEPER_API_BASE__) {
+    return win.__KEEPER_API_BASE__.replace(/\/+$/, '')
+  }
+  if (
+    window.location.protocol === 'tauri:' ||
+    window.location.hostname === 'tauri.localhost' ||
+    window.location.protocol === 'file:'
+  ) {
+    return 'http://127.0.0.1:8765'
+  }
+  return ''
+}
+
+function apiUrl(path: string): string {
+  return `${getApiBase()}${path}`
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(apiUrl(url), {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  })
+  if (!res.ok) {
+    const detail = await res.text()
+    try {
+      const parsed = JSON.parse(detail) as { detail?: string }
+      if (parsed.detail) throw new Error(parsed.detail)
+    } catch (err) {
+      if (err instanceof Error && err.message !== detail) throw err
+    }
+    throw new Error(detail || `HTTP ${res.status}`)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  checkHealth: () => apiJson<{ ok: boolean }>('/api/health'),
+  getAuthStatus: () => apiJson<AcpAuthStatus>('/api/auth/status'),
+  triggerLogin: () =>
+    apiJson<{ launched: boolean; message: string }>('/api/auth/login', {
+      method: 'POST',
+    }),
+  updateRuntimeConfig: (cfg: {
+    acpTarget: 'windows' | 'wsl'
+    wslDistro: string
+    proxyUrl: string
+  }) =>
+    apiJson<AcpAuthStatus>('/api/auth/runtime', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+
+  listCampaigns: () => apiJson<{ campaigns: CampaignSummary[] }>('/api/campaigns'),
+  createCampaign: (
+    preference: string,
+    useRealEventSearch: boolean,
+    kpModel = '',
+    kpThoughtLevel = '',
+    npcModelTier = 'inherit'
+  ) =>
+    apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
+      method: 'POST',
+      body: JSON.stringify({
+        preference,
+        useRealEventSearch,
+        kpModel,
+        kpThoughtLevel,
+        npcModelTier,
+      }),
+    }),
+  getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),
+
+  sendMessage: (
+    id: string,
+    text: string,
+    attachedNotes: PlayerNote[] = [],
+    attachedHandoutIds: string[] = []
+  ) =>
+    apiJson<{ accepted: boolean; playerEntry: StreamEntry }>(
+      `/api/campaigns/${id}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text, attachedNotes, attachedHandoutIds }),
+      }
+    ),
+
+  undoLastTurn: (id: string) =>
+    apiJson<{
+      undone: boolean
+      removedEntryIds: string[]
+      restoredText: string
+      restoredHandoutIds: string[]
+      restoredNoteIds: string[]
+      entries: StreamEntry[]
+      undoStatus: UndoStatus
+    }>(`/api/campaigns/${id}/undo-last-turn`, {
+      method: 'POST',
+    }),
+
+  updateHandoutPossession: (
+    id: string,
+    handoutId: string,
+    possession: 'held' | 'returned',
+    possessionNote = ''
+  ) =>
+    apiJson<{ saved: boolean; handout: HandoutItem }>(
+      `/api/campaigns/${id}/handouts/${handoutId}/possession`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ possession, possessionNote }),
+      }
+    ),
+
+  submitMadnessChoice: (id: string, choiceSetId: string, choiceIndex: number) =>
+    apiJson<{
+      accepted: boolean
+      slipped: boolean
+      chosenText: string
+      executedText: string
+      playerEntry: StreamEntry
+      madnessBout: MadnessBoutState | null
+    }>(`/api/campaigns/${id}/madness-choice`, {
+      method: 'POST',
+      body: JSON.stringify({ choiceSetId, choiceIndex }),
+    }),
+
+  rollDice: (id: string, rollId: string, combatChoice?: 'dodge' | 'fight_back') =>
+    apiJson<ServerDicePreview>(`/api/campaigns/${id}/dice/${rollId}/roll`, {
+      method: 'POST',
+      body: JSON.stringify({ combatChoice: combatChoice ?? null }),
+    }),
+
+  rollSanLoss: (id: string, rollId: string) =>
+    apiJson<{ sanLost: number; rolls: number[]; formula: string }>(
+      `/api/campaigns/${id}/dice/${rollId}/san-loss`,
+      { method: 'POST' }
+    ),
+
+  commitDice: (id: string, rollId: string, spendLuck = false) =>
+    apiJson<{ record: DiceRollRecord; investigator: InvestigatorSheet }>(
+      `/api/campaigns/${id}/dice/${rollId}/commit`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ spendLuck }),
+      }
+    ),
+
+  requestPush: (id: string, rollId: string) =>
+    apiJson<{ requested: boolean }>(`/api/campaigns/${id}/dice/${rollId}/push`, {
+      method: 'POST',
+    }),
+
+  switchModel: (id: string, modelId: string) =>
+    apiJson<{ switched: boolean; modelId: string }>(`/api/campaigns/${id}/model`, {
+      method: 'POST',
+      body: JSON.stringify({ modelId }),
+    }),
+
+  updateCampaignConfig: (
+    id: string,
+    cfg: { kpModel?: string; kpThoughtLevel?: string; npcModelTier?: string }
+  ) =>
+    apiJson<{
+      updated: boolean
+      currentModel?: string
+      currentThoughtLevel?: string
+    }>(`/api/campaigns/${id}/config`, {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+
+  compactContext: (id: string) =>
+    apiJson<{ compacted: boolean; beforeUsed?: number; afterUsed?: number }>(
+      `/api/campaigns/${id}/compact`,
+      { method: 'POST' }
+    ),
+
+  saveNotes: (id: string, notes: PlayerNote[]) =>
+    apiJson<{ saved: boolean; notes: PlayerNote[]; file: string }>(
+      `/api/campaigns/${id}/notes`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ notes }),
+      }
+    ),
+
+  updateInventory: (id: string, gear: string[], stashedGear: StashedItem[]) =>
+    apiJson<{ saved: boolean; investigator: InvestigatorSheet }>(
+      `/api/campaigns/${id}/inventory`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ gear, stashedGear }),
+      }
+    ),
+
+  saveCharacterBoard: (id: string, board: CharacterBoard) =>
+    apiJson<{ saved: boolean; characterBoard: CharacterBoard }>(
+      `/api/campaigns/${id}/characters`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(board),
+      }
+    ),
+
+  refreshCharacterBoard: (id: string) =>
+    apiJson<{ refreshed: boolean; changed?: boolean; characterBoard: CharacterBoard }>(
+      `/api/campaigns/${id}/characters/refresh`,
+      { method: 'POST' }
+    ),
+
+  sendMapMessage: (id: string, text: string) =>
+    apiJson<{ accepted: boolean; message: MapChatMessage }>(
+      `/api/campaigns/${id}/map-chat`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      }
+    ),
+
+  clearMapChat: (id: string) =>
+    apiJson<{ cleared: boolean }>(`/api/campaigns/${id}/map-chat`, {
+      method: 'DELETE',
+    }),
+
+  openBrightFile: (id: string, relativePath: string) =>
+    apiJson<{ opened: boolean; path: string }>(`/api/campaigns/${id}/open-file`, {
+      method: 'POST',
+      body: JSON.stringify({ relativePath }),
+    }),
+
+  importExcel: async (id: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch(apiUrl(`/api/campaigns/${id}/import-excel`), {
+      method: 'POST',
+      body: fd,
+    })
+    if (!res.ok) throw new Error(await res.text())
+    return res.json() as Promise<{ uploaded: boolean; fileName: string }>
+  },
+
+  // --- Tier-B E2EE Cloud Sync API ---
+  getSyncStatus: () => apiJson<SyncStatusResponse>('/api/sync/status'),
+  generateSyncKey: () => apiJson<{ syncKey: string }>('/api/sync/generate-key', { method: 'POST' }),
+  updateSyncConfig: (cfg: {
+    workerUrl?: string
+    syncKey?: string
+    enabled?: boolean
+    autoSync?: boolean
+    deviceName?: string
+  }) =>
+    apiJson<SyncStatusResponse>('/api/sync/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  getSyncPairingCode: () =>
+    apiJson<{ pairingCode: string; workerUrl: string }>('/api/sync/pairing-code'),
+  importSyncPairing: (pairingCode: string, deviceName?: string) =>
+    apiJson<{ ok: boolean; status: SyncStatusResponse }>('/api/sync/import-pairing', {
+      method: 'POST',
+      body: JSON.stringify({ pairingCode, deviceName }),
+    }),
+  testSyncConnection: () =>
+    apiJson<{ ok: boolean; remoteCampaignCount: number }>('/api/sync/test', {
+      method: 'POST',
+    }),
+  listCloudCampaigns: () => apiJson<{ campaigns: CloudCampaignInfo[] }>('/api/sync/campaigns'),
+  checkCloudUpdates: () =>
+    apiJson<{ ok?: boolean; updates: Record<string, SyncRemoteUpdate> }>('/api/sync/check', {
+      method: 'POST',
+    }),
+  syncAllNow: () =>
+    apiJson<{ ok: boolean; results: Record<string, unknown>; status: SyncStatusResponse }>(
+      '/api/sync/now',
+      { method: 'POST' }
+    ),
+  syncSingleCampaign: (id: string, forceBase = false) =>
+    apiJson<{
+      ok: boolean
+      action?: string
+      rev?: number
+      mode?: string
+      deltaBytes?: number
+      summary?: string
+      error?: string
+      status: SyncStatusResponse
+    }>(`/api/sync/campaigns/${id}${forceBase ? '?forceBase=true' : ''}`, {
+      method: 'POST',
+    }),
+  resolveSyncConflict: (id: string, strategy: 'use_remote' | 'use_local' | 'fork_remote') =>
+    apiJson<{ ok: boolean; strategy: string; forkedCampaignId?: string; status: SyncStatusResponse }>(
+      `/api/sync/campaigns/${id}/conflict`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ strategy }),
+      }
+    ),
+  listCampaignSnapshots: (id: string) =>
+    apiJson<{ campaignId: string; historyRevs: number[]; head: { rev: number; baseRev: number } | null }>(
+      `/api/sync/campaigns/${id}/snapshots`
+    ),
+  restoreCampaignSnapshot: (id: string, rev: number) =>
+    apiJson<{ ok: boolean; restoredFromRev: number; rev: number; status: SyncStatusResponse }>(
+      `/api/sync/campaigns/${id}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ rev }),
+      }
+    ),
+  importLocalCampaign: (sourceDir: string) =>
+    apiJson<{ ok: boolean; campaign: CampaignSummary }>('/api/sync/import-local', {
+      method: 'POST',
+      body: JSON.stringify({ sourceDir }),
+    }),
+
+  connectCampaignWs: (
+    campaignId: string,
+    onEvent: (type: string, payload: Record<string, unknown>) => void
+  ): WebSocket => {
+    const base = getApiBase()
+    let wsUrl: string
+    if (base) {
+      wsUrl = `${base.replace(/^http/, 'ws')}/ws/${campaignId}`
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      wsUrl = `${proto}//${window.location.host}/ws/${campaignId}`
+    }
+    const ws = new WebSocket(wsUrl)
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data)
+        onEvent(msg.type, msg.payload ?? {})
+      } catch {
+        // ignore malformed frames
+      }
+    }
+    return ws
+  },
+}

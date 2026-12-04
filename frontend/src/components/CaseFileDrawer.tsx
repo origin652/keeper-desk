@@ -1,0 +1,1339 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  X,
+  FileSpreadsheet,
+  FolderOpen,
+  Upload,
+  Check,
+  Newspaper,
+  FileText,
+  Table2,
+  Map as MapIcon,
+  ExternalLink,
+  BookMarked,
+  Trash2,
+  Plus,
+  Compass,
+  ArrowUp,
+  Maximize2,
+  Briefcase,
+  MapPin,
+  ChevronDown,
+  ChevronRight,
+  Users,
+  Lock,
+  Share2,
+} from 'lucide-react'
+import type {
+  CharacterBoard,
+  HandoutCategory,
+  HandoutItem,
+  InvestigatorSheet,
+  MapChatMessage,
+  PlayerNote,
+  StashedItem,
+} from '../types/trpg'
+import { MarkdownContent } from './MarkdownContent'
+import { CharacterBoardView } from './CharacterBoardView'
+
+export type AuxTabKey = 'handouts' | 'notes' | 'characters' | 'map' | 'sheet'
+
+interface CaseFileDrawerProps {
+  open: boolean
+  activeTab: AuxTabKey
+  selectedHandoutId: string | null
+  handouts: HandoutItem[]
+  selectedHandoutIdsForSend: string[]
+  notes: PlayerNote[]
+  selectedNoteIds: string[]
+  characterBoard: CharacterBoard
+  characterRefreshing?: boolean
+  liveMode?: boolean
+  mapChat: MapChatMessage[]
+  streamingMapMsg: { id: string; text: string } | null
+  mapLoading: boolean
+  investigator: InvestigatorSheet
+  onClose: () => void
+  onTabChange: (tab: AuxTabKey) => void
+  onSelectHandout: (id: string) => void
+  onToggleHandoutForSend: (id: string) => void
+  onClearSelectedHandouts: () => void
+  onFocusComposerWithHandouts: () => void
+  onToggleHandoutPossession: (id: string, next: 'held' | 'returned') => void
+  onOpenLocalFile: (relativePath: string) => void
+  onImportExcel: (file: File) => void
+  onAddFreeNote: (text: string) => void
+  onUpdateNoteComment: (noteId: string, comment: string) => void
+  onDeleteNote: (noteId: string) => void
+  onToggleNoteSelect: (noteId: string) => void
+  onClearSelectedNotes: () => void
+  onFocusComposerWithNotes: () => void
+  onSendMapMessage: (text: string) => void
+  onClearMapChat: () => void
+  onUpdateInventory: (gear: string[], stashedGear: StashedItem[]) => void
+  onUpdateCharacterNote: (charId: string, note: string) => void
+  onRefreshCharacterBoard?: () => void
+}
+
+function normalizeSvgMarkup(raw: string): string {
+  return raw.replace(/<svg\b([^>]*)>/i, (full, attrs: string) => {
+    if (/viewBox\s*=/i.test(attrs)) return full
+    const wm = attrs.match(/\bwidth\s*=\s*["'](\d+(?:\.\d+)?)(?:px)?["']/i)
+    const hm = attrs.match(/\bheight\s*=\s*["'](\d+(?:\.\d+)?)(?:px)?["']/i)
+    if (wm && hm) {
+      return `<svg${attrs} viewBox="0 0 ${wm[1]} ${hm[1]}">`
+    }
+    return full
+  })
+}
+
+function SignalStationSvg() {
+  return (
+    <div
+      className="archival-paper"
+      style={{ borderRadius: 'var(--radius-md)', padding: 16 }}
+    >
+      <div
+        style={{
+          fontFamily: 'var(--font-serif)',
+          fontSize: 13,
+          fontWeight: 700,
+          marginBottom: 8,
+          display: 'flex',
+          justifyContent: 'space-between',
+          borderBottom: '1px solid var(--paper-rule)',
+          paddingBottom: 6,
+        }}
+      >
+        <span>南堤旧气象信号台 · 平面测绘草图</span>
+        <span style={{ fontSize: 11, color: 'var(--paper-muted)' }}>比例 1:200 · 北 ↑</span>
+      </div>
+      <svg
+        viewBox="0 0 440 272"
+        style={{ width: '100%', height: 'auto', display: 'block' }}
+        role="img"
+        aria-label="旧气象信号台与地下蓄水井平面草图"
+      >
+        <defs>
+          <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+            <path
+              d="M 20 0 L 0 0 0 20"
+              fill="none"
+              stroke="rgba(30,27,22,0.08)"
+              strokeWidth="0.7"
+            />
+          </pattern>
+        </defs>
+        <rect width="440" height="272" fill="url(#grid)" />
+
+        {/* Riverbank shoreline */}
+        <path
+          d="M 0 226 Q 120 206, 240 222 T 440 210 L 440 272 L 0 272 Z"
+          fill="rgba(48, 76, 86, 0.14)"
+          stroke="rgba(48, 76, 86, 0.45)"
+          strokeWidth="1.2"
+          strokeDasharray="4 3"
+        />
+        <text x="292" y="252" fontSize="11" fill="#3a4c52" fontFamily="serif">
+          辽河口南滩（退潮暗渠）
+        </text>
+
+        {/* Main Signal Station */}
+        <rect
+          x="22"
+          y="34"
+          width="176"
+          height="116"
+          fill="rgba(255,255,255,0.38)"
+          stroke="#1e1b16"
+          strokeWidth="1.8"
+        />
+        <line x1="110" y1="34" x2="110" y2="150" stroke="#1e1b16" strokeWidth="1.2" />
+        <text x="66" y="74" textAnchor="middle" fontSize="11.5" fill="#1e1b16" fontFamily="serif" fontWeight="600">
+          一层值班室
+        </text>
+        <text x="66" y="94" textAnchor="middle" fontSize="9.5" fill="#5b5244" fontFamily="serif">
+          气压计 / 铁炉
+        </text>
+        <text x="154" y="74" textAnchor="middle" fontSize="11.5" fill="#1e1b16" fontFamily="serif" fontWeight="600">
+          楼梯与壁橱
+        </text>
+        <text x="154" y="94" textAnchor="middle" fontSize="9.5" fill="#5b5244" fontFamily="serif">
+          通二楼风球台
+        </text>
+
+        {/* Back door & path */}
+        <rect x="195" y="106" width="6" height="24" fill="#8c2d25" />
+        <text x="206" y="140" fontSize="9.5" fill="#8c2d25" fontFamily="serif">
+          后院木门（插销）
+        </text>
+
+        {/* Courtyard & Sealed Cistern */}
+        <rect
+          x="198"
+          y="42"
+          width="216"
+          height="136"
+          fill="none"
+          stroke="#1e1b16"
+          strokeWidth="1.2"
+          strokeDasharray="5 3"
+        />
+        <circle
+          cx="342"
+          cy="112"
+          r="30"
+          fill="rgba(140, 45, 37, 0.12)"
+          stroke="#8c2d25"
+          strokeWidth="1.8"
+        />
+        <circle
+          cx="342"
+          cy="112"
+          r="21"
+          fill="none"
+          stroke="#8c2d25"
+          strokeWidth="1"
+          strokeDasharray="3 2"
+        />
+        <text
+          x="342"
+          y="109"
+          textAnchor="middle"
+          fontSize="10.5"
+          fill="#8c2d25"
+          fontFamily="serif"
+          fontWeight="700"
+        >
+          地下蓄水井
+        </text>
+        <text
+          x="342"
+          y="123"
+          textAnchor="middle"
+          fontSize="9"
+          fill="#8c2d25"
+          fontFamily="serif"
+        >
+          两道铅封
+        </text>
+
+        {/* Underground tunnel dotted line */}
+        <line
+          x1="342"
+          y1="142"
+          x2="342"
+          y2="218"
+          stroke="#8c2d25"
+          strokeWidth="1.4"
+          strokeDasharray="3 3"
+        />
+        <text x="350" y="192" fontSize="9.5" fill="#8c2d25" fontFamily="serif">
+          暗渠直通江底
+        </text>
+
+        {/* Oil drums note */}
+        <rect x="216" y="56" width="60" height="24" fill="rgba(30,27,22,0.08)" stroke="#1e1b16" strokeWidth="1" />
+        <text x="246" y="72" textAnchor="middle" fontSize="9.5" fill="#1e1b16" fontFamily="serif">
+          重油桶×7
+        </text>
+      </svg>
+    </div>
+  )
+}
+
+export function CaseFileDrawer({
+  open,
+  activeTab,
+  selectedHandoutId,
+  handouts,
+  selectedHandoutIdsForSend,
+  notes,
+  selectedNoteIds,
+  characterBoard,
+  characterRefreshing,
+  liveMode,
+  mapChat,
+  streamingMapMsg,
+  mapLoading,
+  investigator,
+  onClose,
+  onTabChange,
+  onSelectHandout,
+  onToggleHandoutForSend,
+  onClearSelectedHandouts,
+  onFocusComposerWithHandouts,
+  onToggleHandoutPossession,
+  onOpenLocalFile,
+  onImportExcel,
+  onAddFreeNote,
+  onUpdateNoteComment,
+  onDeleteNote,
+  onToggleNoteSelect,
+  onClearSelectedNotes,
+  onFocusComposerWithNotes,
+  onSendMapMessage,
+  onClearMapChat,
+  onUpdateInventory,
+  onUpdateCharacterNote,
+  onRefreshCharacterBoard,
+}: CaseFileDrawerProps) {
+  const [categoryFilter, setCategoryFilter] = useState<'all' | HandoutCategory>('all')
+  const [skillQuery, setSkillQuery] = useState('')
+  const [freeNoteText, setFreeNoteText] = useState('')
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
+  const [editingComment, setEditingComment] = useState('')
+  const [mapInput, setMapInput] = useState('')
+  const [sketchFitMode, setSketchFitMode] = useState<'fit' | 'scroll'>('fit')
+  const [zoomedSketch, setZoomedSketch] = useState<{ title: string; svg: string } | null>(
+    null
+  )
+  const [inventoryOpen, setInventoryOpen] = useState(true)
+  const [stashingIdx, setStashingIdx] = useState<number | null>(null)
+  const [stashLocInput, setStashLocInput] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const mapBottomRef = useRef<HTMLDivElement>(null)
+  const mapTextareaRef = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    if (activeTab === 'map') {
+      mapBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }
+  }, [activeTab, mapChat.length, streamingMapMsg?.text])
+
+  const submitMapInput = () => {
+    const trimmed = mapInput.trim()
+    if (!trimmed || mapLoading) return
+    onSendMapMessage(trimmed)
+    setMapInput('')
+    if (mapTextareaRef.current) {
+      mapTextareaRef.current.style.height = 'auto'
+    }
+  }
+
+  const filteredHandouts = useMemo(() => {
+    if (categoryFilter === 'all') return handouts
+    return handouts.filter((h) => h.category === categoryFilter)
+  }, [handouts, categoryFilter])
+
+  const selectedHandout = useMemo(() => {
+    return (
+      handouts.find((h) => h.id === selectedHandoutId) ??
+      filteredHandouts[0] ??
+      null
+    )
+  }, [handouts, filteredHandouts, selectedHandoutId])
+
+  const filteredSkills = useMemo(() => {
+    const q = skillQuery.trim().toLowerCase()
+    if (!q) return investigator.skills
+    return investigator.skills.filter(
+      (s) => s.name.toLowerCase().includes(q) || s.category.includes(q)
+    )
+  }, [investigator.skills, skillQuery])
+
+  const charPairs: Array<[string, number]> = [
+    ['STR 力量', investigator.characteristics.STR],
+    ['CON 体质', investigator.characteristics.CON],
+    ['SIZ 体型', investigator.characteristics.SIZ],
+    ['DEX 敏捷', investigator.characteristics.DEX],
+    ['APP 外貌', investigator.characteristics.APP],
+    ['INT 智力', investigator.characteristics.INT],
+    ['POW 意志', investigator.characteristics.POW],
+    ['EDU 教育', investigator.characteristics.EDU],
+  ]
+
+  return (
+    <aside className={`aux-pane ${open ? '' : 'closed'}`}>
+      <div className="aux-header">
+        <div className="aux-tabs">
+          <button
+            className={`aux-tab ${activeTab === 'handouts' ? 'active' : ''}`}
+            onClick={() => onTabChange('handouts')}
+          >
+            <FolderOpen size={13} />
+            档案 ({handouts.length})
+          </button>
+          <button
+            className={`aux-tab ${activeTab === 'notes' ? 'active' : ''}`}
+            onClick={() => onTabChange('notes')}
+          >
+            <BookMarked size={13} />
+            手记 ({notes.length})
+          </button>
+          <button
+            className={`aux-tab ${activeTab === 'characters' ? 'active' : ''}`}
+            onClick={() => onTabChange('characters')}
+          >
+            <Users size={13} />
+            人物 ({characterBoard.characters.length})
+          </button>
+          <button
+            className={`aux-tab ${activeTab === 'map' ? 'active' : ''}`}
+            onClick={() => onTabChange('map')}
+          >
+            <Compass size={13} />
+            地图
+          </button>
+          <button
+            className={`aux-tab ${activeTab === 'sheet' ? 'active' : ''}`}
+            onClick={() => onTabChange('sheet')}
+          >
+            <FileSpreadsheet size={13} />
+            角色卡
+          </button>
+        </div>
+
+        <button className="icon-btn" onClick={onClose} title="收起侧栏">
+          <X size={15} />
+        </button>
+      </div>
+
+      {activeTab === 'handouts' ? (
+        <div className="aux-body">
+          <div className="filter-row">
+            {(
+              [
+                ['all', '全部'],
+                ['newspaper', '报刊'],
+                ['letter', '信件日记'],
+                ['ledger', '账本表格'],
+                ['sketch', '简图'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                className={`filter-chip ${categoryFilter === key ? 'active' : ''}`}
+                onClick={() => setCategoryFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {selectedHandoutIdsForSend.length > 0 && (
+            <div className="notebook-select-bar animate-entry">
+              <span>已勾选 {selectedHandoutIdsForSend.length} 份随身档案待出示给 NPC</span>
+              <div className="notebook-select-bar-actions">
+                <button
+                  type="button"
+                  className="notebook-select-go"
+                  onClick={onFocusComposerWithHandouts}
+                >
+                  去输入框发送
+                </button>
+                <button
+                  type="button"
+                  className="notebook-select-clear"
+                  onClick={onClearSelectedHandouts}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="handout-list">
+            {filteredHandouts.map((item) => {
+              const isSelected = selectedHandout?.id === item.id
+              const isReturned = item.possession === 'returned'
+              const isChecked = !isReturned && selectedHandoutIdsForSend.includes(item.id)
+              return (
+                <div
+                  key={item.id}
+                  className={`handout-list-row ${isSelected ? 'selected' : ''} ${
+                    isChecked ? 'checked-for-send' : ''
+                  } ${isReturned ? 'returned' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className={`handout-check-btn ${isChecked ? 'checked' : ''} ${
+                      isReturned ? 'locked' : ''
+                    }`}
+                    disabled={isReturned}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (!isReturned) onToggleHandoutForSend(item.id)
+                    }}
+                    title={
+                      isReturned
+                        ? item.possessionNote
+                          ? `无法出示（${item.possessionNote}）`
+                          : '原件已收回且无副本，仅保留记忆对照，无法出示给 NPC'
+                        : isChecked
+                          ? '取消勾选出示'
+                          : '勾选此档案出示给 NPC'
+                    }
+                  >
+                    {isReturned ? (
+                      <Lock size={10} />
+                    ) : isChecked ? (
+                      <Check size={11} />
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    className="handout-list-item-main"
+                    onClick={() => onSelectHandout(item.id)}
+                  >
+                    <div className="handout-list-left">
+                      {item.category === 'newspaper' && (
+                        <Newspaper size={13} className="muted-icon" />
+                      )}
+                      {item.category === 'letter' && (
+                        <FileText size={13} className="muted-icon" />
+                      )}
+                      {item.category === 'ledger' && (
+                        <Table2 size={13} className="muted-icon" />
+                      )}
+                      {item.category === 'sketch' && (
+                        <MapIcon size={13} className="muted-icon" />
+                      )}
+                      <strong>{item.title}</strong>
+                      {isReturned && (
+                        <span
+                          className="handout-memory-tag"
+                          title={item.possessionNote || '原件已收回，仅留记忆对照'}
+                        >
+                          仅记忆
+                        </span>
+                      )}
+                      {item.unread && <span className="unread-dot" />}
+                    </div>
+                    <span className="handout-list-time tabular">{item.acquiredAt}</span>
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+
+          {selectedHandout && (
+            <div className="animate-entry" key={selectedHandout.id}>
+              {selectedHandout.possession === 'returned' && (
+                <div className="handout-returned-banner">
+                  <Lock size={12} />
+                  <span>
+                    {selectedHandout.possessionNote
+                      ? `仅记忆对照（${selectedHandout.possessionNote}）· 无法当面出示`
+                      : '原件已收回且无副本 · 仅保留记忆对照阅读，无法当面出示给 NPC'}
+                  </span>
+                </div>
+              )}
+
+              <div className="handout-detail-toolbar">
+                <span className="handout-path-label">
+                  {selectedHandout.category === 'newspaper' && <Newspaper size={13} />}
+                  {selectedHandout.category === 'letter' && <FileText size={13} />}
+                  {selectedHandout.category === 'ledger' && <Table2 size={13} />}
+                  {selectedHandout.category === 'sketch' && <MapIcon size={13} />}
+                  <span>handouts/{selectedHandout.fileName}</span>
+                </span>
+                <div className="handout-detail-actions">
+                  <button
+                    type="button"
+                    className={`icon-btn handout-present-btn ${
+                      selectedHandoutIdsForSend.includes(selectedHandout.id) ? 'active' : ''
+                    }`}
+                    disabled={selectedHandout.possession === 'returned'}
+                    onClick={() => onToggleHandoutForSend(selectedHandout.id)}
+                    title={
+                      selectedHandout.possession === 'returned'
+                        ? '原件已收回且无副本，无法出示给 NPC'
+                        : selectedHandoutIdsForSend.includes(selectedHandout.id)
+                          ? '取消出示'
+                          : '将这份随身档案加入输入框出示给 NPC'
+                    }
+                  >
+                    <Share2 size={11} />
+                    {selectedHandout.possession === 'returned'
+                      ? '不可出示'
+                      : selectedHandoutIdsForSend.includes(selectedHandout.id)
+                        ? '已选出示'
+                        : '出示给 NPC'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn handout-poss-btn"
+                    onClick={() =>
+                      onToggleHandoutPossession(
+                        selectedHandout.id,
+                        selectedHandout.possession === 'returned' ? 'held' : 'returned'
+                      )
+                    }
+                    title={
+                      selectedHandout.possession === 'returned'
+                        ? '若已取回原件或抄录了副本，点击恢复可出示状态'
+                        : '若原件已交还/收回且无副本，点击标为仅记忆对照'
+                    }
+                  >
+                    {selectedHandout.possession === 'returned' ? '标为持有' : '标为已收回'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 'auto', padding: '0 7px', fontSize: 11.5, gap: 4 }}
+                    onClick={() => onOpenLocalFile(`handouts/${selectedHandout.fileName}`)}
+                  >
+                    <ExternalLink size={12} />
+                    原文件
+                  </button>
+                </div>
+              </div>
+
+              {selectedHandout.category === 'newspaper' && (
+                <article
+                  className="archival-paper paper-reader"
+                  data-notable-source={selectedHandout.title}
+                >
+                  <div className="paper-masthead">{selectedHandout.masthead}</div>
+                  <div className="paper-dateline">
+                    <span>{selectedHandout.dateline}</span>
+                    <span>{selectedHandout.byline}</span>
+                  </div>
+                  <h3 className="paper-headline">{selectedHandout.title}</h3>
+                  <div className="paper-body">
+                    <MarkdownContent
+                      content={(selectedHandout.paragraphs ?? []).join('\n\n')}
+                    />
+                  </div>
+                  {selectedHandout.marginalia && (
+                    <div className="paper-marginalia">
+                      <MarkdownContent content={selectedHandout.marginalia} />
+                    </div>
+                  )}
+                </article>
+              )}
+
+              {selectedHandout.category === 'letter' && (
+                <article
+                  className="archival-paper paper-reader"
+                  data-notable-source={selectedHandout.title}
+                >
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--paper-muted)',
+                      borderBottom: '1px solid var(--paper-rule)',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div>{selectedHandout.dateline}</div>
+                    {selectedHandout.sender && (
+                      <div style={{ marginTop: 2 }}>{selectedHandout.sender}</div>
+                    )}
+                  </div>
+                  <div className="paper-body">
+                    <MarkdownContent
+                      content={(selectedHandout.paragraphs ?? []).join('\n\n')}
+                    />
+                  </div>
+                  {selectedHandout.marginalia && (
+                    <div className="paper-marginalia">
+                      <MarkdownContent content={selectedHandout.marginalia} />
+                    </div>
+                  )}
+                </article>
+              )}
+
+              {selectedHandout.category === 'ledger' && selectedHandout.ledger && (
+                <div className="excel-preview">
+                  <div className="excel-toolbar">
+                    <span className="tabular">
+                      工作表：{selectedHandout.ledger.sheetName}
+                    </span>
+                    <button
+                      className="btn-ghost btn-sm"
+                      onClick={() => onOpenLocalFile(`handouts/${selectedHandout.fileName}`)}
+                    >
+                      <FileSpreadsheet size={12} />
+                      Excel 打开
+                    </button>
+                  </div>
+                  <div className="excel-table-wrap">
+                    <table className="excel-table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          {selectedHandout.ledger.columns.map((col, i) => (
+                            <th key={i}>{col}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedHandout.ledger.rows.map((row, rIdx) => (
+                          <tr key={rIdx} className={row.flagged ? 'flagged' : ''}>
+                            <td className="tabular" style={{ color: 'var(--text-muted)' }}>
+                              {rIdx + 2}
+                            </td>
+                            {row.cells.map((cell, cIdx) => (
+                              <td key={cIdx}>
+                                {cell}
+                                {row.flagged && cIdx === row.cells.length - 1 && row.note && (
+                                  <div className="excel-flag-note">{row.note}</div>
+                                )}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {selectedHandout.category === 'sketch' &&
+                (selectedHandout.svgMarkup ? (
+                  <div className="sketch-card-wrap">
+                    <div className="sketch-toolbar">
+                      <div className="sketch-mode-pills">
+                        <button
+                          className={`filter-chip ${sketchFitMode === 'fit' ? 'active' : ''}`}
+                          onClick={() => setSketchFitMode('fit')}
+                        >
+                          适应栏宽
+                        </button>
+                        <button
+                          className={`filter-chip ${sketchFitMode === 'scroll' ? 'active' : ''}`}
+                          onClick={() => setSketchFitMode('scroll')}
+                        >
+                          原尺寸横滚
+                        </button>
+                      </div>
+                      <button
+                        className="icon-btn"
+                        style={{ width: 'auto', padding: '0 7px', fontSize: 11.5, gap: 4 }}
+                        onClick={() =>
+                          setZoomedSketch({
+                            title: selectedHandout.title,
+                            svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
+                          })
+                        }
+                      >
+                        <Maximize2 size={12} />
+                        放大预览
+                      </button>
+                    </div>
+                    <div
+                      className={`archival-paper sketch-svg-frame ${sketchFitMode}`}
+                      data-notable-source={selectedHandout.title}
+                      onClick={() => {
+                        if (sketchFitMode === 'fit') {
+                          setZoomedSketch({
+                            title: selectedHandout.title,
+                            svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
+                          })
+                        }
+                      }}
+                      title={sketchFitMode === 'fit' ? '点击可放大查看完整原图' : undefined}
+                      dangerouslySetInnerHTML={{
+                        __html: normalizeSvgMarkup(selectedHandout.svgMarkup),
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <SignalStationSvg />
+                ))}
+            </div>
+          )}
+        </div>
+      ) : activeTab === 'notes' ? (
+        <div className="aux-body">
+          <div className="notebook-toolbar">
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              在对话或档案中划选文字即可随时标记，自动汇入本页
+            </span>
+            <button
+              className="btn-ghost btn-sm"
+              onClick={() => onOpenLocalFile('investigator_notes.md')}
+              title="打开本地 Markdown 手记文件"
+            >
+              <ExternalLink size={12} />
+              打开 .md
+            </button>
+          </div>
+
+          <form
+            className="notebook-quick-add"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const trimmed = freeNoteText.trim()
+              if (!trimmed) return
+              onAddFreeNote(trimmed)
+              setFreeNoteText('')
+            }}
+          >
+            <input
+              className="field-input"
+              placeholder="直接记一条自己的想法或推测（回车添加）…"
+              value={freeNoteText}
+              onChange={(e) => setFreeNoteText(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="btn-secondary"
+              style={{ flex: 'none', padding: '0 10px' }}
+              disabled={!freeNoteText.trim()}
+            >
+              <Plus size={14} />
+            </button>
+          </form>
+
+          {selectedNoteIds.length > 0 && (
+            <div className="notebook-select-bar animate-entry">
+              <span className="notebook-select-count tabular">
+                已勾选 {selectedNoteIds.length} 条 · 将随下条发言出示
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  style={{ padding: '3px 8px', fontSize: 11.5 }}
+                  onClick={onClearSelectedNotes}
+                >
+                  清空
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  style={{ padding: '3px 9px', fontSize: 11.5 }}
+                  onClick={onFocusComposerWithNotes}
+                >
+                  去发言出示
+                </button>
+              </div>
+            </div>
+          )}
+
+          {notes.length === 0 ? (
+            <div className="notebook-empty">
+              <BookMarked size={20} className="muted-icon" />
+              <p>暂无摘录</p>
+              <span>用鼠标拖选任意 KP 叙述、角色对白或纸质材料中的句子，点击「记入笔记」即可整理成一页手记。</span>
+            </div>
+          ) : (
+            <div className="notebook-page">
+              {notes.map((n, idx) => {
+                const isEditing = editingNoteId === n.id
+                const isChecked = selectedNoteIds.includes(n.id)
+                return (
+                  <div
+                    key={n.id}
+                    className={`notebook-entry animate-entry ${isChecked ? 'selected' : ''}`}
+                  >
+                    <div className="notebook-entry-head">
+                      <label className="notebook-check-label" title="勾选此条笔记，随发言出示给 NPC">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isChecked}
+                          className={`notebook-check ${isChecked ? 'checked' : ''}`}
+                          onClick={() => onToggleNoteSelect(n.id)}
+                        >
+                          {isChecked && <Check size={10} strokeWidth={3} />}
+                        </button>
+                        <span className="notebook-entry-meta">
+                          <span className="tabular">{idx + 1}.</span> {n.source}
+                          {n.createdAt ? ` · ${n.createdAt}` : ''}
+                        </span>
+                      </label>
+                      <button
+                        className="icon-btn"
+                        style={{ width: 22, height: 22 }}
+                        onClick={() => onDeleteNote(n.id)}
+                        title="删除此条笔记"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+
+                    {n.quote && <blockquote className="notebook-quote">{n.quote}</blockquote>}
+
+                    {isEditing ? (
+                      <form
+                        className="notebook-edit-form"
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          onUpdateNoteComment(n.id, editingComment.trim())
+                          setEditingNoteId(null)
+                        }}
+                      >
+                        <input
+                          className="field-input"
+                          autoFocus
+                          placeholder="输入你的批注…"
+                          value={editingComment}
+                          onChange={(e) => setEditingComment(e.target.value)}
+                          onBlur={() => {
+                            onUpdateNoteComment(n.id, editingComment.trim())
+                            setEditingNoteId(null)
+                          }}
+                        />
+                      </form>
+                    ) : (
+                      <div
+                        className={`notebook-comment ${n.comment ? '' : 'empty'}`}
+                        onClick={() => {
+                          setEditingNoteId(n.id)
+                          setEditingComment(n.comment)
+                        }}
+                        title="点击编辑批注"
+                      >
+                        {n.comment || '点击添加批注…'}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      ) : activeTab === 'characters' ? (
+        <CharacterBoardView
+          investigatorName={investigator.name}
+          board={characterBoard}
+          liveMode={liveMode}
+          refreshing={characterRefreshing}
+          onRefresh={onRefreshCharacterBoard}
+          onUpdatePlayerNote={onUpdateCharacterNote}
+        />
+      ) : activeTab === 'map' ? (
+        <div className="map-chat-container">
+          <div className="map-chat-toolbar">
+            <button
+              className="btn-secondary"
+              style={{ flex: 'none', padding: '5px 10px' }}
+              disabled={mapLoading}
+              onClick={() =>
+                onSendMapMessage(
+                  '请用清晰简洁的文字和 ASCII 方位示意图，总结目前我已探索过以及已知相对位置的区域地图。'
+                )
+              }
+            >
+              <Compass size={13} />
+              总结已探索地图
+            </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span className="map-chat-hint">仅基于已探索公开记录 · 不入主栏</span>
+              {mapChat.length > 0 && (
+                <button
+                  className="icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  disabled={mapLoading}
+                  onClick={onClearMapChat}
+                  title="清空侧栏地图对话"
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="map-chat-scroll">
+            {mapChat.length === 0 && !streamingMapMsg && !mapLoading ? (
+              <div className="notebook-empty">
+                <Compass size={20} className="muted-icon" />
+                <p>区域地图与方位速记</p>
+                <span>
+                  点击上方「总结已探索地图」，或直接询问各处建筑、路线与相对方位。此处对话完全独立，不会进入主剧情栏，也绝不剧透未探索区域。
+                </span>
+              </div>
+            ) : (
+              <>
+                {mapChat.map((m) =>
+                  m.role === 'user' ? (
+                    <div key={m.id} className="map-msg-user-wrap animate-entry">
+                      <div className="map-msg-user">{m.content}</div>
+                    </div>
+                  ) : (
+                    <div
+                      key={m.id}
+                      className="map-msg-kp animate-entry"
+                      data-notable-source="探索地图"
+                    >
+                      <div className="map-msg-kp-head">
+                        <span>Keeper · 地图整理</span>
+                        {m.timestamp && <span className="tabular">{m.timestamp}</span>}
+                      </div>
+                      <div className="map-msg-kp-body">
+                        <MarkdownContent content={m.content} />
+                      </div>
+                    </div>
+                  )
+                )}
+
+                {streamingMapMsg && (
+                  <div className="map-msg-kp animate-entry">
+                    <div className="map-msg-kp-head">
+                      <span>Keeper · 地图整理</span>
+                      <span>整理中…</span>
+                    </div>
+                    <div className="map-msg-kp-body">
+                      <MarkdownContent content={streamingMapMsg.text} />
+                    </div>
+                  </div>
+                )}
+
+                {mapLoading && !streamingMapMsg?.text && (
+                  <div className="live-focus-bar animate-entry" style={{ paddingLeft: 2 }}>
+                    <span className="live-focus-dot pulse-dot" />
+                    <span>正在对照已探索记录整理地图…</span>
+                  </div>
+                )}
+                <div ref={mapBottomRef} />
+              </>
+            )}
+          </div>
+
+          <div className="map-chat-composer">
+            <div className="map-composer-box">
+              <textarea
+                ref={mapTextareaRef}
+                className="map-composer-textarea"
+                rows={1}
+                placeholder="询问方位、路线或局部平面图…"
+                value={mapInput}
+                onChange={(e) => {
+                  setMapInput(e.target.value)
+                  e.target.style.height = 'auto'
+                  e.target.style.height = `${Math.min(104, e.target.scrollHeight)}px`
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    submitMapInput()
+                  }
+                }}
+              />
+              <button
+                className="send-btn"
+                style={{ width: 26, height: 26 }}
+                onClick={submitMapInput}
+                disabled={!mapInput.trim() || mapLoading}
+                title="发送 (Enter)"
+              >
+                <ArrowUp size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="aux-body">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xlsx"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              if (f) onImportExcel(f)
+              e.target.value = ''
+            }}
+          />
+          <div className="sheet-actions">
+            <button
+              className="btn-secondary"
+              onClick={() => onOpenLocalFile(investigator.excelFileName)}
+            >
+              <FileSpreadsheet size={14} />
+              在 Excel 中打开
+            </button>
+            <button
+              className="btn-secondary"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload size={14} />
+              导入 .xlsx 车卡
+            </button>
+          </div>
+
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              fontSize: 12.5,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <strong>
+                {investigator.name} · {investigator.age}岁
+              </strong>
+              <span style={{ color: 'var(--text-muted)' }}>{investigator.era}</span>
+            </div>
+            <div style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
+              {investigator.occupation} · 住地：{investigator.residence}
+            </div>
+            <div style={{ color: 'var(--text-muted)', marginTop: 3, fontSize: 11.5 }}>
+              信用评级 {investigator.creditRating} · {investigator.cash}
+            </div>
+          </div>
+
+          <div className="char-grid">
+            {charPairs.map(([label, val]) => (
+              <div key={label} className="char-cell">
+                <span>{label}</span>
+                <strong className="tabular">{val}</strong>
+                <small className="tabular">
+                  {Math.floor(val / 2)} / {Math.floor(val / 5)}
+                </small>
+              </div>
+            ))}
+          </div>
+
+          <div className="derived-strip">
+            <div className="char-cell">
+              <span>伤害加值 DB</span>
+              <strong className="tabular">{investigator.vitals.db}</strong>
+            </div>
+            <div className="char-cell">
+              <span>体格 Build</span>
+              <strong className="tabular">{investigator.vitals.build}</strong>
+            </div>
+            <div className="char-cell">
+              <span>移动力 MOV</span>
+              <strong className="tabular">{investigator.vitals.mov}</strong>
+            </div>
+          </div>
+
+          <div className="inventory-card">
+            <button
+              type="button"
+              className="inventory-header"
+              onClick={() => setInventoryOpen((v) => !v)}
+            >
+              <span className="inventory-header-left">
+                <Briefcase size={13} className="muted-icon" />
+                <strong>随身与存放物品</strong>
+              </span>
+              <span className="inventory-header-right tabular">
+                随身 {(investigator.gear ?? []).length} · 存放{' '}
+                {(investigator.stashedGear ?? []).length}
+                {inventoryOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </span>
+            </button>
+
+            {inventoryOpen && (
+              <div className="inventory-body">
+                <div className="inventory-section">
+                  <div className="inventory-subhead">随身携带</div>
+                  {(investigator.gear ?? []).length === 0 ? (
+                    <div className="inventory-empty">暂无随身记录</div>
+                  ) : (
+                    <div className="inventory-list">
+                      {(investigator.gear ?? []).map((item, idx) => (
+                        <div key={`${item}-${idx}`} className="inventory-item-wrap">
+                          <div className="inventory-row">
+                            <span className="inventory-item-name">{item}</span>
+                            <div className="inventory-row-actions">
+                              <button
+                                type="button"
+                                className="inventory-action-btn"
+                                onClick={() => {
+                                  if (stashingIdx === idx) {
+                                    setStashingIdx(null)
+                                  } else {
+                                    setStashingIdx(idx)
+                                    setStashLocInput('')
+                                  }
+                                }}
+                                title="移至存放他处并标注地点"
+                              >
+                                放他处
+                              </button>
+                              <button
+                                type="button"
+                                className="inventory-action-btn danger"
+                                onClick={() => {
+                                  const nextGear = (investigator.gear ?? []).filter(
+                                    (_, i) => i !== idx
+                                  )
+                                  onUpdateInventory(nextGear, investigator.stashedGear ?? [])
+                                }}
+                                title="移除（已消耗/已转交）"
+                              >
+                                <X size={11} />
+                              </button>
+                            </div>
+                          </div>
+                          {stashingIdx === idx && (
+                            <form
+                              className="inventory-stash-form"
+                              onSubmit={(e) => {
+                                e.preventDefault()
+                                const loc = stashLocInput.trim() || '暂存他处'
+                                const nextGear = (investigator.gear ?? []).filter(
+                                  (_, i) => i !== idx
+                                )
+                                const nextStash: StashedItem[] = [
+                                  ...(investigator.stashedGear ?? []),
+                                  { item, location: loc },
+                                ]
+                                onUpdateInventory(nextGear, nextStash)
+                                setStashingIdx(null)
+                                setStashLocInput('')
+                              }}
+                            >
+                              <input
+                                className="field-input"
+                                autoFocus
+                                placeholder="放在哪儿？（如：马车车厢 / 旅店房间）"
+                                value={stashLocInput}
+                                onChange={(e) => setStashLocInput(e.target.value)}
+                              />
+                              <button type="submit" className="btn-secondary btn-sm" style={{ flex: 'none' }}>
+                                确定
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="inventory-section">
+                  <div className="inventory-subhead">存放他处（非随身）</div>
+                  {(investigator.stashedGear ?? []).length === 0 ? (
+                    <div className="inventory-empty">暂无寄放他处的物品</div>
+                  ) : (
+                    <div className="inventory-list">
+                      {(investigator.stashedGear ?? []).map((entry, idx) => (
+                        <div key={`${entry.item}-${idx}`} className="inventory-row stashed">
+                          <div className="inventory-stashed-main">
+                            <span className="inventory-item-name">{entry.item}</span>
+                            <div className="inventory-stashed-meta">
+                              <span className="inventory-loc-pill">
+                                <MapPin size={10} />
+                                {entry.location}
+                              </span>
+                              {entry.note && (
+                                <span className="inventory-note-text">{entry.note}</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="inventory-row-actions">
+                            <button
+                              type="button"
+                              className="inventory-action-btn"
+                              onClick={() => {
+                                const nextStash = (investigator.stashedGear ?? []).filter(
+                                  (_, i) => i !== idx
+                                )
+                                const nextGear = [...(investigator.gear ?? []), entry.item]
+                                onUpdateInventory(nextGear, nextStash)
+                              }}
+                              title="取回并放回随身携带"
+                            >
+                              带身上
+                            </button>
+                            <button
+                              type="button"
+                              className="inventory-action-btn danger"
+                              onClick={() => {
+                                const nextStash = (investigator.stashedGear ?? []).filter(
+                                  (_, i) => i !== idx
+                                )
+                                onUpdateInventory(investigator.gear ?? [], nextStash)
+                              }}
+                              title="移除（已消耗/已转交）"
+                            >
+                              <X size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="field-group">
+            <input
+              className="field-input"
+              placeholder="筛选技能名称或分类（如：侦查、交涉、学术）…"
+              value={skillQuery}
+              onChange={(e) => setSkillQuery(e.target.value)}
+            />
+          </div>
+
+          <div className="skill-list">
+            {filteredSkills.map((sk) => (
+              <div key={sk.name} className="skill-row">
+                <span
+                  className={`skill-tick ${sk.ticked ? 'checked' : ''}`}
+                  title={sk.ticked ? '本局已成功使用，幕间可成长' : '未打勾'}
+                >
+                  {sk.ticked && <Check size={10} strokeWidth={3} />}
+                </span>
+                <span>{sk.name}</span>
+                <strong className="tabular" style={{ textAlign: 'right' }}>
+                  {sk.value}
+                </strong>
+                <span
+                  className="tabular"
+                  style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'right' }}
+                >
+                  {Math.floor(sk.value / 2)} / {Math.floor(sk.value / 5)}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ marginTop: 4 }}>
+            <div
+              style={{
+                fontSize: 11.5,
+                fontWeight: 600,
+                color: 'var(--text-muted)',
+                marginBottom: 8,
+                letterSpacing: '0.05em',
+              }}
+            >
+              调查员背景档案
+            </div>
+            <div className="backstory-list">
+              {investigator.backstory.map((b) => (
+                <div key={b.label} className="backstory-item">
+                  <span>{b.label}</span>
+                  <p>{b.value}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {zoomedSketch && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 95 }}
+          onClick={() => setZoomedSketch(null)}
+        >
+          <div
+            className="sketch-lightbox animate-entry"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sketch-lightbox-head">
+              <strong>{zoomedSketch.title}</strong>
+              <button
+                className="icon-btn"
+                onClick={() => setZoomedSketch(null)}
+                title="关闭预览"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div
+              className="archival-paper sketch-lightbox-body"
+              dangerouslySetInnerHTML={{ __html: zoomedSketch.svg }}
+            />
+          </div>
+        </div>
+      )}
+    </aside>
+  )
+}

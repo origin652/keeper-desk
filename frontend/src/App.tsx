@@ -1,0 +1,2049 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  PanelLeft,
+  FolderOpen,
+  Sun,
+  Moon,
+  ArrowUp,
+  Clock,
+  CloudRain,
+  Dices,
+  Brain,
+  Swords,
+  EyeOff,
+  Newspaper,
+  Compass,
+  MoreHorizontal,
+  Minimize2,
+  BookMarked,
+  X,
+  Cloud,
+  CloudOff,
+  AlertTriangle,
+  RefreshCw,
+} from 'lucide-react'
+import { Sidebar } from './components/Sidebar'
+import { ChatStream } from './components/ChatStream'
+import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
+import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
+import { PrequelLoader } from './components/PrequelLoader'
+import { AcpAuthModal } from './components/AcpAuthModal'
+import { SyncModal } from './components/SyncModal'
+import { SelectionNotePopover } from './components/SelectionNotePopover'
+import {
+  DEMO_CAMPAIGNS,
+  DEMO_HANDOUTS,
+  DEMO_INVESTIGATOR,
+  EXTRA_DEMO_HANDOUT,
+  INITIAL_STREAM,
+} from './data/demoCampaign'
+import {
+  api,
+  type AcpAuthStatus,
+  type CampaignSnapshot,
+  type SyncRemoteUpdate,
+  type SyncStatusResponse,
+} from './services/api'
+import type {
+  CampaignSummary,
+  CharacterBoard,
+  DiceRollRecord,
+  HandoutItem,
+  InvestigatorSheet,
+  MadnessBoutState,
+  MapChatMessage,
+  PendingDiceRequest,
+  PlayerNote,
+  StashedItem,
+  StreamEntry,
+  ThemeMode,
+  UndoStatus,
+} from './types/trpg'
+
+const EMPTY_CHARACTER_BOARD: CharacterBoard = { characters: [], relations: [] }
+const EMPTY_CAMPAIGN: CampaignSummary = {
+  id: '',
+  title: '尚未打开存档',
+  era: '—',
+  location: '—',
+  inGameTime: '—',
+  weather: '—',
+  status: 'active',
+  investigatorName: '—',
+}
+
+const DEMO_IDS = new Set(DEMO_CAMPAIGNS.map((c) => c.id))
+
+const THEME_STORAGE_KEY = 'keeper-desk-theme'
+const SHOW_DEMO_STORAGE_KEY = 'keeper-desk-show-demos'
+
+export function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
+      if (saved === 'light' || saved === 'dark') return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 'dark'
+  })
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 1200
+  )
+  const [auxOpen, setAuxOpen] = useState(true)
+  const [auxTab, setAuxTab] = useState<AuxTabKey>('handouts')
+  const [selectedHandoutId, setSelectedHandoutId] = useState<string | null>(
+    DEMO_HANDOUTS[0].id
+  )
+  const [selectedHandoutIdsForSend, setSelectedHandoutIdsForSend] = useState<string[]>([])
+  const [notes, setNotes] = useState<PlayerNote[]>([])
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([])
+  const [characterBoard, setCharacterBoard] = useState<CharacterBoard>(EMPTY_CHARACTER_BOARD)
+  const [characterRefreshing, setCharacterRefreshing] = useState(false)
+  const [mapChat, setMapChat] = useState<MapChatMessage[]>([])
+  const [streamingMapMsg, setStreamingMapMsg] = useState<{
+    id: string
+    text: string
+  } | null>(null)
+  const [mapLoading, setMapLoading] = useState(false)
+  const [madnessBout, setMadnessBout] = useState<MadnessBoutState | null>(null)
+  const [madnessSubmitting, setMadnessSubmitting] = useState(false)
+  const [showDemoCampaigns, setShowDemoCampaigns] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SHOW_DEMO_STORAGE_KEY) === 'true'
+    } catch {
+      return false
+    }
+  })
+  const [demoMenuOpen, setDemoMenuOpen] = useState(false)
+
+  const [backendOnline, setBackendOnline] = useState(false)
+  const [acpStatus, setAcpStatus] = useState<AcpAuthStatus | null>(null)
+  const [campaigns, setCampaigns] = useState<CampaignSummary[]>([])
+  const [activeCampaignId, setActiveCampaignId] = useState<string>('')
+  const [investigator, setInvestigator] = useState<InvestigatorSheet>(DEMO_INVESTIGATOR)
+  const [handouts, setHandouts] = useState<HandoutItem[]>([])
+  const [entries, setEntries] = useState<StreamEntry[]>([])
+  const [undoStatus, setUndoStatus] = useState<UndoStatus | null>(null)
+  const [undoing, setUndoing] = useState(false)
+
+  const [inputText, setInputText] = useState('')
+  const [focusStatus, setFocusStatus] = useState<string | null>(null)
+  const [streamingKp, setStreamingKp] = useState<{
+    id: string
+    timestamp: string
+    text: string
+  } | null>(null)
+  const [newCampaignOpen, setNewCampaignOpen] = useState(false)
+  const [acpModalOpen, setAcpModalOpen] = useState(false)
+  const [syncModalOpen, setSyncModalOpen] = useState(false)
+  const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null)
+  const [npcModelTier, setNpcModelTier] = useState('inherit')
+  const [contextUsage, setContextUsage] = useState<{ used: number; size: number }>({
+    used: 0,
+    size: 1048576,
+  })
+  const [compacting, setCompacting] = useState(false)
+  const [prequelState, setPrequelState] = useState<{
+    running: boolean
+    preference: string
+    useRealEventSearch: boolean
+  }>({ running: false, preference: '', useRealEventSearch: true })
+  const [toast, setToast] = useState<string | null>(null)
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const wsRef = useRef<WebSocket | null>(null)
+
+  const visibleCampaigns = showDemoCampaigns
+    ? [...campaigns, ...DEMO_CAMPAIGNS]
+    : campaigns
+  const isLiveCampaign =
+    backendOnline && Boolean(activeCampaignId) && !DEMO_IDS.has(activeCampaignId)
+  const activeCampaign =
+    visibleCampaigns.find((c) => c.id === activeCampaignId) ??
+    visibleCampaigns[0] ??
+    EMPTY_CAMPAIGN
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SHOW_DEMO_STORAGE_KEY, String(showDemoCampaigns))
+    } catch {
+      // ignore storage errors
+    }
+  }, [showDemoCampaigns])
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme])
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setDemoMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [])
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => {
+      setToast((curr) => (curr === msg ? null : curr))
+    }, 2800)
+  }, [])
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const st = await api.getAuthStatus()
+      setAcpStatus(st)
+      setBackendOnline(true)
+    } catch {
+      setBackendOnline(false)
+    }
+  }, [])
+
+  const loadLiveCampaign = useCallback(async (cid: string) => {
+    try {
+      const snap = await api.getCampaign(cid)
+      setActiveCampaignId(cid)
+      if (snap.investigator) setInvestigator(snap.investigator)
+      setHandouts(snap.handouts ?? [])
+      setSelectedHandoutId(snap.handouts?.[0]?.id ?? null)
+      setSelectedHandoutIdsForSend([])
+      setEntries(snap.entries ?? [])
+      setUndoStatus(snap.undoStatus ?? null)
+      setUndoing(false)
+      setNotes(snap.notes ?? [])
+      setSelectedNoteIds([])
+      setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+      setMapChat(snap.mapChat ?? [])
+      setMadnessBout(snap.madnessBout ?? null)
+      setMadnessSubmitting(false)
+      setStreamingMapMsg(null)
+      setMapLoading(false)
+      setStreamingKp(null)
+      setFocusStatus(null)
+      if (snap.usage) {
+        setContextUsage(snap.usage)
+      }
+      if (snap.models?.availableModels?.length) {
+        setAcpStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                availableModels: snap.models!.availableModels,
+                currentModelId: snap.models!.currentModelId,
+              }
+            : prev
+        )
+      }
+      setPrequelState((prev) => ({
+        ...prev,
+        running: snap.meta.status === 'prequel',
+      }))
+    } catch (err) {
+      showToast(`读取存档失败：${String(err)}`)
+    }
+  }, [showToast])
+
+  // Initial backend probe & saved campaign list
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        await api.checkHealth()
+        if (cancelled) return
+        setBackendOnline(true)
+        const [authSt, listRes, syncSt] = await Promise.all([
+          api.getAuthStatus(),
+          api.listCampaigns(),
+          api.getSyncStatus().catch(() => null),
+        ])
+        if (cancelled) return
+        setAcpStatus(authSt)
+        if (syncSt) setSyncStatus(syncSt)
+        if (listRes.campaigns.length > 0) {
+          setCampaigns(listRes.campaigns)
+          const firstId = listRes.campaigns[0].id
+          await loadLiveCampaign(firstId)
+          if (syncSt?.config.configured && syncSt.config.autoSync) {
+            void api
+              .syncSingleCampaign(firstId)
+              .then((r) => {
+                if (!cancelled && r.status) setSyncStatus(r.status)
+                if (!cancelled && (r.action === 'pulled' || r.action === 'auto_merged')) {
+                  void loadLiveCampaign(firstId)
+                }
+              })
+              .catch(() => {})
+          }
+        } else if (syncSt?.config.configured && syncSt.config.autoSync) {
+          void api.checkCloudUpdates().then(() => api.getSyncStatus()).then((s) => {
+            if (!cancelled) setSyncStatus(s)
+          }).catch(() => {})
+        }
+      } catch {
+        // Stay gracefully in offline preview mode
+        setBackendOnline(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [loadLiveCampaign])
+
+  // WebSocket subscription for active live campaign (with automatic reconnect + resync)
+  useEffect(() => {
+    if (!isLiveCampaign) {
+      wsRef.current?.close()
+      wsRef.current = null
+      return
+    }
+
+    let disposed = false
+    let reconnectTimer: number | null = null
+    let hasConnectedOnce = false
+
+    const connect = () => {
+      if (disposed) return
+      const ws = api.connectCampaignWs(activeCampaignId, (type, payload) => {
+        if (type === 'focus') {
+          setFocusStatus((payload.text as string | null) ?? null)
+        } else if (type === 'kp_stream_start') {
+          setStreamingKp({
+            id: String(payload.id ?? ''),
+            timestamp: String(payload.timestamp ?? ''),
+            text: '',
+          })
+        } else if (type === 'kp_chunk') {
+          const chunk = String(payload.text ?? '')
+          setStreamingKp((prev) =>
+            prev
+              ? { ...prev, text: prev.text + chunk }
+              : { id: `kp-${Date.now()}`, timestamp: '', text: chunk }
+          )
+        } else if (type === 'kp_stream_end') {
+          const finalEntry = payload.entry as StreamEntry | null
+          setStreamingKp(null)
+          if (finalEntry) {
+            setEntries((prev) =>
+              prev.some((e) => e.id === finalEntry.id) ? prev : [...prev, finalEntry]
+            )
+          }
+        } else if (type === 'stream_entry') {
+          const entry = payload.entry as StreamEntry
+          if (entry) {
+            setEntries((prev) =>
+              prev.some((e) => e.id === entry.id) ? prev : [...prev, entry]
+            )
+          }
+        } else if (type === 'stream_entry_updated') {
+          const updated = payload.entry as StreamEntry
+          if (updated) {
+            setEntries((prev) =>
+              prev.map((e) => (e.id === updated.id ? updated : e))
+            )
+          }
+        } else if (type === 'sheet_updated') {
+          const inv = payload.investigator as InvestigatorSheet
+          if (inv) setInvestigator(inv)
+        } else if (type === 'madness_bout_updated') {
+          setMadnessBout((payload.madnessBout as MadnessBoutState | null) ?? null)
+          setMadnessSubmitting(false)
+        } else if (type === 'character_board_updated') {
+          const cb = payload.characterBoard as CharacterBoard | undefined
+          if (cb) setCharacterBoard(cb)
+        } else if (type === 'campaign_meta_updated') {
+          const meta = payload.meta as CampaignSummary
+          if (meta) {
+            setCampaigns((prev) =>
+              prev.map((c) => (c.id === meta.id ? { ...c, ...meta } : c))
+            )
+          }
+        } else if (type === 'handout_delivered') {
+          const ho = payload.handout as HandoutItem
+          const entry = payload.entry as StreamEntry
+          if (ho) {
+            setHandouts((prev) => [ho, ...prev.filter((h) => h.id !== ho.id)])
+            setSelectedHandoutId(ho.id)
+            if (ho.possession === 'returned') {
+              setSelectedHandoutIdsForSend((prev) => prev.filter((id) => id !== ho.id))
+            }
+          }
+          if (entry) {
+            setEntries((prev) =>
+              prev.some((e) => e.id === entry.id) ? prev : [...prev, entry]
+            )
+          }
+        } else if (type === 'handout_updated') {
+          const ho = payload.handout as HandoutItem
+          if (ho) {
+            setHandouts((prev) =>
+              prev.some((h) => h.id === ho.id)
+                ? prev.map((h) => (h.id === ho.id ? { ...h, ...ho } : h))
+                : [ho, ...prev]
+            )
+            if (ho.possession === 'returned') {
+              setSelectedHandoutIdsForSend((prev) => prev.filter((id) => id !== ho.id))
+            }
+          }
+        } else if (type === 'undo_status_updated') {
+          setUndoStatus((payload.undoStatus as UndoStatus | null) ?? null)
+        } else if (type === 'turn_undone') {
+          const nextEntries = payload.entries as StreamEntry[] | undefined
+          if (nextEntries) setEntries(nextEntries)
+          setUndoStatus((payload.undoStatus as UndoStatus | null) ?? null)
+          setUndoing(false)
+        } else if (type === 'prequel_complete') {
+          const meta = payload.meta as CampaignSummary
+          const newEntries = (payload.entries as StreamEntry[]) ?? []
+          const models = payload.models as
+            | { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string }
+            | undefined
+          setPrequelState((prev) => ({ ...prev, running: false }))
+          if (meta) {
+            setCampaigns((prev) =>
+              prev.map((c) => (c.id === meta.id ? { ...c, ...meta } : c))
+            )
+          }
+          if (newEntries.length) {
+            setEntries((prev) => [...prev, ...newEntries])
+          }
+          if (models?.availableModels?.length) {
+            setAcpStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    availableModels: models.availableModels,
+                    currentModelId: models.currentModelId,
+                  }
+                : prev
+            )
+          }
+          showToast('前传演化完成，进入 KP 指导车卡阶段')
+        } else if (type === 'usage_update') {
+          const used = Number(payload.used ?? 0)
+          const size = Number(payload.size ?? 1048576)
+          setContextUsage({ used, size })
+        } else if (type === 'compaction_done') {
+          setCompacting(false)
+          const reason = payload.reason === 'auto' ? '已自动' : '已完成'
+          const afterK = Math.round(Number(payload.afterUsed ?? 0) / 1000)
+          showToast(`${reason}无损整理记忆（当前上下文约 ${afterK}k）`)
+        } else if (type === 'map_chat_user') {
+          const msg = payload.message as MapChatMessage
+          if (msg) {
+            setMapChat((prev) =>
+              prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+            )
+          }
+        } else if (type === 'map_chat_start') {
+          setMapLoading(true)
+          setStreamingMapMsg({
+            id: String(payload.id ?? `map-kp-${Date.now()}`),
+            text: '',
+          })
+        } else if (type === 'map_chat_chunk') {
+          const chunk = String(payload.text ?? '')
+          setStreamingMapMsg((prev) =>
+            prev
+              ? { ...prev, text: prev.text + chunk }
+              : { id: String(payload.id ?? `map-kp-${Date.now()}`), text: chunk }
+          )
+        } else if (type === 'map_chat_done') {
+          const msg = payload.message as MapChatMessage
+          setStreamingMapMsg(null)
+          setMapLoading(false)
+          if (msg) {
+            setMapChat((prev) =>
+              prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+            )
+          }
+        } else if (type === 'map_chat_error') {
+          setStreamingMapMsg(null)
+          setMapLoading(false)
+          showToast(`地图整理出错：${String(payload.message ?? '未知错误')}`)
+        } else if (type === 'sync_pulled') {
+          const snap = payload.snapshot as CampaignSnapshot | undefined
+          if (snap) {
+            if (snap.meta) {
+              setCampaigns((prev) =>
+                prev.map((c) => (c.id === snap.meta.id ? { ...c, ...snap.meta } : c))
+              )
+            }
+            if (snap.investigator) setInvestigator(snap.investigator)
+            setHandouts(snap.handouts ?? [])
+            setEntries(snap.entries ?? [])
+            setNotes(snap.notes ?? [])
+            setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+            setMapChat(snap.mapChat ?? [])
+            setMadnessBout(snap.madnessBout ?? null)
+          }
+          void api.getSyncStatus().then(setSyncStatus).catch(() => {})
+          const info = (payload.info as { action?: string; rev?: number } | undefined) ?? {}
+          if (info.action === 'auto_merged') {
+            showToast(`已自动无冲突合并云端改动（rev #${info.rev ?? ''}）`)
+          } else if (info.action === 'pulled') {
+            showToast(`已拉取云端增量进度（rev #${info.rev ?? ''}）`)
+          }
+        } else if (type === 'sync_conflict') {
+          void api.getSyncStatus().then(setSyncStatus).catch(() => {})
+          showToast('检测到云端双端并发冲突，请点击顶栏「云同步」选择保留方案')
+        } else if (type === 'sync_remote_available') {
+          const cid = String(payload.campaignId ?? '')
+          const upd = payload.update as SyncRemoteUpdate | undefined
+          if (cid && upd) {
+            setSyncStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    remoteUpdates: { ...prev.remoteUpdates, [cid]: upd },
+                  }
+                : prev
+            )
+          }
+        } else if (type === 'prequel_error' || type === 'error') {
+          setPrequelState((prev) => ({ ...prev, running: false }))
+          setFocusStatus(null)
+          showToast(`KP 执行出错：${String(payload.message ?? '未知错误')}`)
+        }
+      })
+
+      ws.onopen = () => {
+        if (hasConnectedOnce && !disposed) {
+          // Resync any messages persisted while the socket was temporarily disconnected
+          void api
+            .getCampaign(activeCampaignId)
+            .then((snap) => {
+              if (disposed) return
+              if (snap.investigator) setInvestigator(snap.investigator)
+              setHandouts(snap.handouts ?? [])
+              setEntries(snap.entries ?? [])
+              setUndoStatus(snap.undoStatus ?? null)
+              setNotes(snap.notes ?? [])
+              setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+              setMapChat(snap.mapChat ?? [])
+              setMadnessBout(snap.madnessBout ?? null)
+              if (snap.usage) setContextUsage(snap.usage)
+            })
+            .catch(() => {})
+        }
+        hasConnectedOnce = true
+      }
+
+      ws.onclose = () => {
+        if (disposed) return
+        reconnectTimer = window.setTimeout(connect, 2000)
+      }
+
+      wsRef.current = ws
+    }
+
+    connect()
+
+    return () => {
+      disposed = true
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+      wsRef.current?.close()
+      wsRef.current = null
+    }
+  }, [activeCampaignId, isLiveCampaign, showToast])
+
+  const openHandout = (handoutId: string) => {
+    setHandouts((prev) =>
+      prev.map((h) => (h.id === handoutId ? { ...h, unread: false } : h))
+    )
+    setSelectedHandoutId(handoutId)
+    setAuxTab('handouts')
+    setAuxOpen(true)
+  }
+
+  const openSheet = () => {
+    setAuxTab('sheet')
+    setAuxOpen(true)
+  }
+
+  const unreadCount = handouts.filter((h) => h.unread).length
+
+  // --- Demo Triggers (for offline showcase inspection) ---
+  const pushInlineDiceCard = (request: PendingDiceRequest) => {
+    setDemoMenuOpen(false)
+    setEntries((prev) => [
+      ...prev,
+      {
+        id: `card-${request.id}`,
+        type: 'dice_card',
+        timestamp: '21:42',
+        status: 'pending',
+        request,
+      },
+    ])
+  }
+
+  const triggerSkillDemo = () => {
+    pushInlineDiceCard({
+      id: `req-skill-${Date.now()}`,
+      kind: 'skill',
+      title: '侦查检定',
+      skillName: '侦查',
+      skillValue: 65,
+      difficulty: 'hard',
+      bonusPenalty: 0,
+      reason: '隔着门缝辨认门外石阶上来人的装束与手中物件。',
+      allowLuck: true,
+      allowPush: true,
+    })
+  }
+
+  const triggerSanityDemo = () => {
+    pushInlineDiceCard({
+      id: `req-san-${Date.now()}`,
+      kind: 'sanity',
+      title: '理智检定',
+      skillName: '理智',
+      skillValue: investigator.vitals.san,
+      difficulty: 'regular',
+      bonusPenalty: 0,
+      reason: '门缝外出现异样声响与非自然残影。',
+      sanLossSuccess: '1',
+      sanLossFail: '1d6',
+    })
+  }
+
+  const triggerCombatDemo = () => {
+    pushInlineDiceCard({
+      id: `req-combat-${Date.now()}`,
+      kind: 'combat_defense',
+      title: '近战应对 · 码头打手',
+      skillName: '闪避',
+      skillValue: 50,
+      difficulty: 'regular',
+      bonusPenalty: 0,
+      attackerName: '码头打手',
+      attackerSuccessLevel: 'regular',
+      attackerRoll: 38,
+      reason: '对方持撬棍向你挥击（斗殴 38，常规成功）。',
+    })
+  }
+
+  const triggerStealthDemo = () => {
+    setDemoMenuOpen(false)
+    setFocusStatus('KP 正在推演局势…')
+    window.setTimeout(() => {
+      setFocusStatus(null)
+      setEntries((prev) => [
+        ...prev,
+        {
+          id: `kp-stealth-${Date.now()}`,
+          type: 'kp_narration',
+          timestamp: '21:42',
+          content:
+            '楼下门廊的木板轻响了一声，随后安静下来。窗外三号码头方向，两盏熄灭的汽灯一前一后亮了起来。',
+        },
+      ])
+    }, 1250)
+  }
+
+  const triggerHandoutDemo = () => {
+    setDemoMenuOpen(false)
+    const exists = handouts.some((h) => h.id === EXTRA_DEMO_HANDOUT.id)
+    if (!exists) {
+      setHandouts((prev) => [EXTRA_DEMO_HANDOUT, ...prev])
+    }
+    setEntries((prev) => [
+      ...prev,
+      {
+        id: `ho-deliv-${Date.now()}`,
+        type: 'handout_delivered',
+        timestamp: '21:48',
+        handoutId: EXTRA_DEMO_HANDOUT.id,
+        title: EXTRA_DEMO_HANDOUT.title,
+        fileName: EXTRA_DEMO_HANDOUT.fileName,
+        category: EXTRA_DEMO_HANDOUT.category,
+        summary: EXTRA_DEMO_HANDOUT.summary,
+      },
+    ])
+    openHandout(EXTRA_DEMO_HANDOUT.id)
+  }
+
+  // --- Inline Dice Completion ---
+  const handleDiceComplete = (requestId: string, record: DiceRollRecord) => {
+    if (isLiveCampaign) {
+      // Live mode state & KP follow-up are pushed over WebSocket by backend
+      return
+    }
+
+    setEntries((prev) =>
+      prev.map((e) =>
+        e.type === 'dice_card' && e.request.id === requestId
+          ? { ...e, status: 'resolved', record }
+          : e
+      )
+    )
+
+    setInvestigator((prev) => {
+      const nextVitals = { ...prev.vitals }
+      let nextMadness = prev.madnessState
+      if (record.luckSpent) {
+        nextVitals.luck = Math.max(0, nextVitals.luck - record.luckSpent)
+      }
+      if (record.sanLost) {
+        nextVitals.san = Math.max(0, nextVitals.san - record.sanLost)
+        const dailyLoss = nextVitals.sanStartOfDay - nextVitals.san
+        if (dailyLoss >= Math.floor(nextVitals.sanStartOfDay / 5)) {
+          nextMadness = '不定性疯狂'
+        } else if (record.sanLost >= 5) {
+          nextMadness = '临时疯狂'
+        }
+      }
+      const succeeded = record.outcome !== 'fail' && record.outcome !== 'fumble'
+      const nextSkills = prev.skills.map((sk) =>
+        succeeded && sk.name === record.skillName ? { ...sk, ticked: true } : sk
+      )
+      return { ...prev, vitals: nextVitals, madnessState: nextMadness, skills: nextSkills }
+    })
+
+    setFocusStatus('KP 正在推演局势…')
+    window.setTimeout(() => {
+      setFocusStatus(null)
+      const ok = record.outcome !== 'fail' && record.outcome !== 'fumble'
+      setEntries((prev) => [
+        ...prev,
+        {
+          id: `kp-follow-${Date.now()}`,
+          type: 'kp_narration',
+          timestamp: '21:45',
+          content: ok
+            ? '石阶尽头站着两名拎着马灯的男人。为首那位穿深色大衣的人停在蓄水井旁，正低头查看铁盖边缘。'
+            : '雨水顺着门缝落进眼里，窗外只看见两团晃动的马灯光。你靠门时脚下木板轻响了一声，屋外的脚步声停住了。',
+        },
+      ])
+    }, 800)
+  }
+
+  const handleRequestPush = (origReq: PendingDiceRequest, failedRoll: number) => {
+    setEntries((prev) => [
+      ...prev.map((e) =>
+        e.type === 'dice_card' && e.request.id === origReq.id
+          ? {
+              ...e,
+              status: 'skipped' as const,
+              skipNote: `初掷 ${failedRoll} 失败，已申请孤注一掷`,
+            }
+          : e
+      ),
+      {
+        id: `push-ask-${Date.now()}`,
+        type: 'kp_narration',
+        timestamp: '21:43',
+        content: '拉开门栓探身查看若再次失败，门外的人会直接察觉屋里有人并堵住出口。',
+      },
+      {
+        id: `card-push-${Date.now()}`,
+        type: 'dice_card',
+        timestamp: '21:43',
+        status: 'pending',
+        request: {
+          ...origReq,
+          id: `push-confirm-${Date.now()}`,
+          kind: 'push_confirm',
+          title: `${origReq.skillName} · 孤注一掷`,
+          allowLuck: false,
+          allowPush: false,
+          pushRiskWarning: '若再次失败，行踪将被门外的人直接发现。',
+        },
+      },
+    ])
+  }
+
+  // --- Player Freeform Roleplay Send (NEVER blocked by pending dice cards!) ---
+  const triggerMadnessBoutDemo = () => {
+    setDemoMenuOpen(false)
+    const total = Math.floor(Math.random() * 4) + 1
+    setInvestigator((prev) => ({
+      ...prev,
+      madnessState: '临时疯狂',
+      madnessNote: `急性偏执与恐慌（发作期 ${total} 轮）`,
+    }))
+    setMadnessBout({
+      active: true,
+      madnessType: '临时疯狂',
+      symptomName: '急性偏执与恐慌',
+      totalRounds: total,
+      remainingRounds: total,
+      roundIndex: 1,
+      includeNearNormal: Math.random() < 0.6,
+      choiceSetId: `mad-demo-${Date.now()}`,
+      choices: [
+        { id: 'opt-0', text: '死死顶住木门插销，把煤油灯拧灭缩在墙角不敢出声' },
+        { id: 'opt-1', text: '强压住发抖的手，抓起桌上的怀表和手电准备从后窗撤离' },
+        { id: 'opt-2', text: '一把掀翻手边的记录桌挡在身前，冲门外嘶哑地吼着让对方滚开' },
+      ],
+    })
+  }
+
+  const handleSelectMadnessChoice = async (choiceIndex: number) => {
+    if (!madnessBout || !madnessBout.choiceSetId || madnessSubmitting || Boolean(focusStatus)) {
+      return
+    }
+    if (isLiveCampaign) {
+      setMadnessSubmitting(true)
+      try {
+        const res = await api.submitMadnessChoice(
+          activeCampaignId,
+          madnessBout.choiceSetId,
+          choiceIndex
+        )
+        if (res.playerEntry) {
+          setEntries((prev) =>
+            prev.some((e) => e.id === res.playerEntry.id)
+              ? prev
+              : [...prev, res.playerEntry]
+          )
+        }
+        setMadnessBout(res.madnessBout ?? null)
+        if (res.slipped) {
+          showToast('意志滑脱——身体失控执行了另一项冲动')
+        }
+        setFocusStatus('KP 正在推演局势…')
+      } catch (err) {
+        showToast(`提交疯狂行动失败：${String(err)}`)
+      } finally {
+        setMadnessSubmitting(false)
+      }
+      return
+    }
+
+    // Offline demo mode simulation (true 20% slip + 1d4 countdown)
+    const opts = madnessBout.choices
+    const slipped = opts.length > 1 && Math.random() < 0.2
+    let execIdx = choiceIndex
+    if (slipped) {
+      const others = opts.map((_, i) => i).filter((i) => i !== choiceIndex)
+      execIdx = others[Math.floor(Math.random() * others.length)]
+    }
+    const chosenText = opts[choiceIndex].text
+    const executedText = opts[execIdx].text
+    const remAfter = madnessBout.remainingRounds - 1
+
+    setEntries((prev) => [
+      ...prev,
+      {
+        id: `player-mad-${Date.now()}`,
+        type: 'player_action',
+        timestamp: activeCampaign.inGameTime,
+        content: executedText,
+        madnessMeta: {
+          slipped,
+          chosenText,
+          executedText,
+          symptomName: madnessBout.symptomName,
+          madnessType: madnessBout.madnessType,
+          roundIndex: madnessBout.roundIndex,
+          totalRounds: madnessBout.totalRounds,
+        },
+      },
+    ])
+    if (slipped) {
+      showToast('意志滑脱——身体失控执行了另一项冲动')
+    }
+    if (remAfter <= 0) {
+      setMadnessBout(null)
+      setInvestigator((prev) => ({
+        ...prev,
+        madnessState: '清醒',
+        madnessNote: '',
+      }))
+    } else {
+      setMadnessBout({
+        ...madnessBout,
+        remainingRounds: remAfter,
+        roundIndex: madnessBout.roundIndex + 1,
+        choiceSetId: `mad-demo-${Date.now()}`,
+      })
+    }
+  }
+
+  const attachedNotes = notes.filter((n) => selectedNoteIds.includes(n.id))
+  const attachedHandouts = handouts.filter(
+    (h) => h.possession !== 'returned' && selectedHandoutIdsForSend.includes(h.id)
+  )
+
+  const handleToggleHandoutForSend = useCallback(
+    (handoutId: string) => {
+      const target = handouts.find((h) => h.id === handoutId)
+      if (target?.possession === 'returned') {
+        showToast('该档案原件已收回且无副本，仅保留记忆对照，无法出示')
+        return
+      }
+      setSelectedHandoutIdsForSend((prev) =>
+        prev.includes(handoutId)
+          ? prev.filter((id) => id !== handoutId)
+          : [...prev, handoutId]
+      )
+    },
+    [handouts, showToast]
+  )
+
+  const handleClearSelectedHandouts = useCallback(() => {
+    setSelectedHandoutIdsForSend([])
+  }, [])
+
+  const handleFocusComposerWithHandouts = useCallback(() => {
+    textareaRef.current?.focus()
+  }, [])
+
+  const handleToggleHandoutPossession = useCallback(
+    async (handoutId: string, next: 'held' | 'returned') => {
+      setHandouts((prev) =>
+        prev.map((h) =>
+          h.id === handoutId
+            ? {
+                ...h,
+                possession: next,
+                possessionNote:
+                  next === 'returned'
+                    ? h.possessionNote || '原件已收回，仅保留记忆对照'
+                    : '',
+              }
+            : h
+        )
+      )
+      if (next === 'returned') {
+        setSelectedHandoutIdsForSend((prev) => prev.filter((id) => id !== handoutId))
+      }
+      if (isLiveCampaign) {
+        try {
+          const res = await api.updateHandoutPossession(
+            activeCampaignId,
+            handoutId,
+            next,
+            next === 'returned' ? '原件已收回，仅保留记忆对照' : ''
+          )
+          if (res.handout) {
+            setHandouts((prev) =>
+              prev.map((h) => (h.id === res.handout.id ? { ...h, ...res.handout } : h))
+            )
+          }
+          showToast(
+            next === 'returned'
+              ? '已标为「仅记忆对照」（可继续阅读，无法当面出示）'
+              : '已恢复为「随身持有」（可勾选出示给 NPC）'
+          )
+        } catch (err) {
+          showToast(`更新档案持有状态失败：${String(err)}`)
+        }
+      } else {
+        showToast(
+          next === 'returned'
+            ? '已标为「仅记忆对照」（可继续阅读，无法当面出示）'
+            : '已恢复为「随身持有」（可勾选出示给 NPC）'
+        )
+      }
+    },
+    [isLiveCampaign, activeCampaignId, showToast]
+  )
+
+  const handleToggleNoteSelect = useCallback((noteId: string) => {
+    setSelectedNoteIds((prev) =>
+      prev.includes(noteId) ? prev.filter((id) => id !== noteId) : [...prev, noteId]
+    )
+  }, [])
+
+  const handleClearSelectedNotes = useCallback(() => {
+    setSelectedNoteIds([])
+  }, [])
+
+  const handleFocusComposerWithNotes = useCallback(() => {
+    textareaRef.current?.focus()
+  }, [])
+
+  const handleUndoLastTurn = useCallback(async () => {
+    if (!isLiveCampaign || undoing || Boolean(focusStatus)) return
+    setUndoing(true)
+    try {
+      const res = await api.undoLastTurn(activeCampaignId)
+      if (res.entries) setEntries(res.entries)
+      setUndoStatus(res.undoStatus ?? null)
+      if (res.restoredText) {
+        setInputText(res.restoredText)
+        window.setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.focus()
+            textareaRef.current.style.height = 'auto'
+            textareaRef.current.style.height = `${Math.min(140, textareaRef.current.scrollHeight)}px`
+          }
+        }, 20)
+      }
+      if (res.restoredHandoutIds?.length) {
+        setSelectedHandoutIdsForSend(res.restoredHandoutIds)
+      }
+      if (res.restoredNoteIds?.length) {
+        setSelectedNoteIds(res.restoredNoteIds)
+      }
+      showToast('已撤回本轮并将原内容放回输入框')
+    } catch (err) {
+      showToast(`无法撤回：${String(err)}`)
+    } finally {
+      setUndoing(false)
+    }
+  }, [isLiveCampaign, activeCampaignId, undoing, focusStatus, showToast])
+
+  const mandatoryPendingDice = entries.find(
+    (e): e is Extract<StreamEntry, { type: 'dice_card' }> =>
+      e.type === 'dice_card' &&
+      e.status === 'pending' &&
+      (e.request.kind === 'sanity' || e.request.kind === 'combat_defense')
+  )
+
+  const handleSend = async () => {
+    if (mandatoryPendingDice) {
+      showToast('当前有强制理智检定或受击应对未结算，无法跳过')
+      return
+    }
+    const text = inputText.trim()
+    const toAttach = notes.filter((n) => selectedNoteIds.includes(n.id))
+    const toAttachHandouts = handouts.filter(
+      (h) => h.possession !== 'returned' && selectedHandoutIdsForSend.includes(h.id)
+    )
+    if (!text && toAttach.length === 0 && toAttachHandouts.length === 0) return
+    setInputText('')
+    setSelectedNoteIds([])
+    setSelectedHandoutIdsForSend([])
+    if (textareaRef.current) {
+      textareaRef.current.value = ''
+      textareaRef.current.style.height = 'auto'
+    }
+
+    if (isLiveCampaign) {
+      try {
+        const res = await api.sendMessage(
+          activeCampaignId,
+          text,
+          toAttach,
+          toAttachHandouts.map((h) => h.id)
+        )
+        if (res.playerEntry) {
+          setEntries((prev) =>
+            prev.some((e) => e.id === res.playerEntry.id)
+              ? prev
+              : [...prev, res.playerEntry]
+          )
+        }
+        setFocusStatus('KP 正在推演局势…')
+      } catch (err) {
+        showToast(`发送失败：${String(err)}`)
+      }
+      return
+    }
+
+    // Offline preview fallback
+    const hadPendingCombat = entries.some(
+      (e) =>
+        e.type === 'dice_card' &&
+        e.status === 'pending' &&
+        e.request.kind === 'combat_defense'
+    )
+
+    const fallbackContent =
+      text ||
+      (toAttachHandouts.length > 0 && toAttach.length > 0
+        ? '（向对方出示以下随身档案与手记）'
+        : toAttachHandouts.length > 0
+          ? '（向对方出示以下随身档案）'
+          : '（向对方出示以下随身手记记录）')
+
+    setEntries((prev) => [
+      ...prev.map((e) =>
+        e.type === 'dice_card' && e.status === 'pending'
+          ? { ...e, status: 'skipped' as const, skipNote: '已由新行动接续' }
+          : e
+      ),
+      {
+        id: `player-${Date.now()}`,
+        type: 'player_action',
+        timestamp: '21:46',
+        content: fallbackContent,
+        attachedNotes: toAttach.length > 0 ? toAttach : undefined,
+        attachedHandouts:
+          toAttachHandouts.length > 0
+            ? toAttachHandouts.map((h) => ({
+                id: h.id,
+                title: h.title,
+                fileName: h.fileName,
+                category: h.category,
+              }))
+            : undefined,
+      },
+    ])
+
+    setFocusStatus('KP 正在推演局势…')
+    window.setTimeout(() => {
+      setFocusStatus(null)
+      if (hadPendingCombat) {
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `kp-flee-${Date.now()}`,
+            type: 'kp_narration',
+            timestamp: '21:47',
+            content:
+              '你避开正面冲突折向楼梯口，对方一棍砸在桌角上。狭窄湿滑的木梯就在身前，脚步声紧跟着追了上来。',
+          },
+          {
+            id: `card-flee-${Date.now()}`,
+            type: 'dice_card',
+            timestamp: '21:47',
+            status: 'pending',
+            request: {
+              id: `req-flee-${Date.now()}`,
+              kind: 'skill',
+              title: '闪避检定',
+              skillName: '闪避',
+              skillValue: 50,
+              difficulty: 'regular',
+              bonusPenalty: 1,
+              reason: '在狭窄楼梯口抢先拉开身位。',
+              allowLuck: true,
+              allowPush: true,
+            },
+          },
+        ])
+      } else {
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `npc-shen-${Date.now()}`,
+            type: 'npc_speech',
+            timestamp: '21:47',
+            npcId: 'npc-shen',
+            npcName: '沈知微',
+            npcRole: '航运公署稽核员 · 独立角色',
+            avatarInitials: '沈',
+            avatarTone: 'teal',
+            dialogue:
+              '“门没锁，屋里就别关灯了。外头雨大，顺路过来拿份签收底单。”',
+            kpCue: '门外叩了三下，停了一息，门把手轻轻压了下来。',
+          },
+        ])
+      }
+    }, 900)
+  }
+
+  const handleStartNewCampaign = async (opts: NewCampaignOptions) => {
+    setNewCampaignOpen(false)
+    setNpcModelTier(opts.npcModelTier)
+
+    if (backendOnline) {
+      try {
+        const res = await api.createCampaign(
+          opts.preference,
+          opts.useRealEventSearch,
+          opts.kpModel,
+          opts.kpThoughtLevel,
+          opts.npcModelTier
+        )
+        const camp = res.campaign
+        setCampaigns((prev) => [camp, ...prev])
+        setActiveCampaignId(camp.id)
+        setEntries([])
+        setHandouts([])
+        setSelectedHandoutIdsForSend([])
+        setNotes([])
+        setSelectedNoteIds([])
+        setCharacterBoard(EMPTY_CHARACTER_BOARD)
+        setMapChat([])
+        setMadnessBout(null)
+        setMadnessSubmitting(false)
+        setStreamingMapMsg(null)
+        setMapLoading(false)
+        setSelectedHandoutId(null)
+        setAcpStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentModel: opts.kpModel || prev.currentModel,
+                currentThoughtLevel: opts.kpThoughtLevel || prev.currentThoughtLevel,
+              }
+            : prev
+        )
+        setPrequelState({
+          running: true,
+          preference: opts.preference,
+          useRealEventSearch: opts.useRealEventSearch,
+        })
+        return
+      } catch (err) {
+        showToast(`创建真实对局失败：${String(err)}`)
+        return
+      }
+    }
+
+    setPrequelState({
+      running: true,
+      preference: opts.preference,
+      useRealEventSearch: opts.useRealEventSearch,
+    })
+  }
+
+  const handleDemoPrequelDone = useCallback(() => {
+    setPrequelState((prev) => ({ ...prev, running: false }))
+    const newId = `camp-demo-${Date.now()}`
+    DEMO_IDS.add(newId)
+    const title = prequelState.preference
+      ? `${prequelState.preference.slice(0, 14)} · 档案`
+      : '1976年冬 · 岷江旧水电调度站'
+    setCampaigns((prev) => [
+      {
+        id: newId,
+        title,
+        era: prequelState.preference ? '自定义时代' : '1976年冬 · 四川',
+        location: '旧水电调度站',
+        inGameTime: '第 1 日 · 16:20',
+        weather: '山谷大雾',
+        status: 'chargen',
+        investigatorName: '待车卡',
+      },
+      ...prev,
+    ])
+    setActiveCampaignId(newId)
+    setEntries([
+      {
+        id: `div-new-${Date.now()}`,
+        type: 'system_divider',
+        label: '前传演化已完成 · 守秘人简报与车卡',
+      },
+      {
+        id: `kp-brief-${Date.now()}`,
+        type: 'kp_narration',
+        timestamp: '简报',
+        sceneTag: title,
+        content:
+          '上游改道后，三号水电调度站已停机待封，只留三名技术员看守设备。近两周值班簿上的交接时间前后对不上，站里报修的电话线一直没接通。\n\n请先定下你的调查员：可以直接告诉我你想扮演什么身份、让我按 CoC 7e 规则掷属性，或者从右侧角色卡栏导入已有的 `.xlsx` 车卡表。',
+      },
+    ])
+  }, [prequelState.preference])
+
+  const handleSelectCampaign = async (id: string) => {
+    if (backendOnline && !DEMO_IDS.has(id)) {
+      await loadLiveCampaign(id)
+      return
+    }
+    setActiveCampaignId(id)
+    setInvestigator(DEMO_INVESTIGATOR)
+    setHandouts(DEMO_HANDOUTS)
+    setSelectedHandoutId(DEMO_HANDOUTS[0].id)
+    setSelectedHandoutIdsForSend([])
+    setEntries(INITIAL_STREAM)
+    setCharacterBoard(EMPTY_CHARACTER_BOARD)
+    setMapChat([])
+    setMadnessBout(null)
+    setMadnessSubmitting(false)
+    setStreamingMapMsg(null)
+    setMapLoading(false)
+    setPrequelState((prev) => ({ ...prev, running: false }))
+  }
+
+  const handleOpenLocalFile = async (relativePath: string) => {
+    if (!isLiveCampaign) {
+      showToast(`当前为离线演示存档；开启真实对局后将直接打开 ${relativePath}`)
+      return
+    }
+    try {
+      await api.openBrightFile(activeCampaignId, relativePath)
+      showToast(`已打开 ${relativePath}`)
+    } catch (err) {
+      showToast(`打开失败：${String(err)}`)
+    }
+  }
+
+  const handleImportExcel = async (file: File) => {
+    if (!isLiveCampaign) {
+      showToast('请先点击左侧「新开一局」创建真实存档后再导入 .xlsx 车卡')
+      return
+    }
+    try {
+      const res = await api.importExcel(activeCampaignId, file)
+      showToast(`已上传 ${res.fileName}，KP 正在扫描核验…`)
+    } catch (err) {
+      showToast(`上传失败：${String(err)}`)
+    }
+  }
+
+  const handleUpdateConfig = async (cfg: {
+    kpModel?: string
+    kpThoughtLevel?: string
+    npcModelTier?: string
+  }) => {
+    if (cfg.npcModelTier) setNpcModelTier(cfg.npcModelTier)
+    if (!isLiveCampaign) {
+      setAcpStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentModel: cfg.kpModel ?? prev.currentModel,
+              currentThoughtLevel: cfg.kpThoughtLevel ?? prev.currentThoughtLevel,
+            }
+          : prev
+      )
+      showToast('已更新默认偏好（新开真实对局时自动生效）')
+      return
+    }
+    try {
+      const res = await api.updateCampaignConfig(activeCampaignId, cfg)
+      setAcpStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentModel: res.currentModel || cfg.kpModel || prev.currentModel,
+              currentThoughtLevel:
+                res.currentThoughtLevel || cfg.kpThoughtLevel || prev.currentThoughtLevel,
+            }
+          : prev
+      )
+      showToast('已即时更新 KP 模型 / 思考等级配置')
+    } catch (err) {
+      showToast(`更新配置失败：${String(err)}`)
+    }
+  }
+
+  const persistNotes = useCallback(
+    (nextNotes: PlayerNote[]) => {
+      setNotes(nextNotes)
+      if (isLiveCampaign) {
+        void api.saveNotes(activeCampaignId, nextNotes).catch((err) => {
+          showToast(`保存手记失败：${String(err)}`)
+        })
+      }
+    },
+    [isLiveCampaign, activeCampaignId, showToast]
+  )
+
+  const handleAddHighlightNote = useCallback(
+    (quote: string, source: string, comment: string) => {
+      const note: PlayerNote = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        quote,
+        comment,
+        source,
+        createdAt: activeCampaign.inGameTime,
+      }
+      persistNotes([...notes, note])
+      showToast('已记入随身手记')
+    },
+    [notes, activeCampaign.inGameTime, persistNotes, showToast]
+  )
+
+  const handleAddFreeNote = useCallback(
+    (text: string) => {
+      const note: PlayerNote = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        quote: '',
+        comment: text,
+        source: '随记',
+        createdAt: activeCampaign.inGameTime,
+      }
+      persistNotes([...notes, note])
+    },
+    [notes, activeCampaign.inGameTime, persistNotes]
+  )
+
+  const handleUpdateNoteComment = useCallback(
+    (noteId: string, comment: string) => {
+      persistNotes(notes.map((n) => (n.id === noteId ? { ...n, comment } : n)))
+    },
+    [notes, persistNotes]
+  )
+
+  const handleDeleteNote = useCallback(
+    (noteId: string) => {
+      setSelectedNoteIds((prev) => prev.filter((id) => id !== noteId))
+      persistNotes(notes.filter((n) => n.id !== noteId))
+    },
+    [notes, persistNotes]
+  )
+
+  const handleSendMapMessage = useCallback(
+    async (text: string) => {
+      if (isLiveCampaign) {
+        setMapLoading(true)
+        try {
+          const res = await api.sendMapMessage(activeCampaignId, text)
+          if (res.message) {
+            setMapChat((prev) =>
+              prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
+            )
+          }
+        } catch (err) {
+          setMapLoading(false)
+          showToast(`发送地图提问失败：${String(err)}`)
+        }
+        return
+      }
+
+      // Offline preview fallback
+      const userMsg: MapChatMessage = {
+        id: `map-u-${Date.now()}`,
+        role: 'user',
+        timestamp: activeCampaign.inGameTime,
+        content: text,
+      }
+      setMapChat((prev) => [...prev, userMsg])
+      setMapLoading(true)
+      window.setTimeout(() => {
+        setMapLoading(false)
+        setMapChat((prev) => [
+          ...prev,
+          {
+            id: `map-kp-${Date.now()}`,
+            role: 'kp',
+            timestamp: activeCampaign.inGameTime,
+            content:
+              '### 已探索区域（营口南堤 · 演示存档）\n\n```\n        [北 · 三号码头方向（仅目击汽灯）]\n                       │\n  ┌───────────────┐    │\n  │ 一层值班室     │────┼─── [后院木门（带插销）]\n  │ (气压计/铁炉)  │    │          │\n  ├───────────────┤    │    ┌─────┴──────┐\n  │ 楼梯与壁橱     │    │    │ 地下蓄水井  │ (两道铅封)\n  │ (通二楼风球台) │    │    └─────┬──────┘\n  └───────────────┘    │          ┆ 暗渠（未探明）\n                       ▼          ▼\n            ~~~~ 辽河口南滩（退潮滩涂） ~~~~\n```\n\n- **当前位置**：旧气象信号台一层值班室。\n- **未探明区域**：二楼风球台、地下蓄水井内部及暗渠出口。',
+          },
+        ])
+      }, 650)
+    },
+    [isLiveCampaign, activeCampaignId, activeCampaign.inGameTime, showToast]
+  )
+
+  const handleClearMapChat = useCallback(async () => {
+    setMapChat([])
+    setStreamingMapMsg(null)
+    setMapLoading(false)
+    if (isLiveCampaign) {
+      try {
+        await api.clearMapChat(activeCampaignId)
+      } catch (err) {
+        showToast(`清空地图对话失败：${String(err)}`)
+      }
+    }
+  }, [isLiveCampaign, activeCampaignId, showToast])
+
+  const handleUpdateInventory = useCallback(
+    (gear: string[], stashedGear: StashedItem[]) => {
+      setInvestigator((prev) => ({ ...prev, gear, stashedGear }))
+      if (isLiveCampaign) {
+        void api.updateInventory(activeCampaignId, gear, stashedGear).catch((err) => {
+          showToast(`更新物品清单失败：${String(err)}`)
+        })
+      }
+    },
+    [isLiveCampaign, activeCampaignId, showToast]
+  )
+
+  const handleUpdateCharacterNote = useCallback(
+    (charId: string, note: string) => {
+      const nextBoard: CharacterBoard = {
+        ...characterBoard,
+        characters: characterBoard.characters.map((c) =>
+          c.id === charId ? { ...c, playerNote: note } : c
+        ),
+      }
+      setCharacterBoard(nextBoard)
+      if (isLiveCampaign) {
+        void api.saveCharacterBoard(activeCampaignId, nextBoard).catch((err) => {
+          showToast(`保存人物备注失败：${String(err)}`)
+        })
+      }
+    },
+    [characterBoard, isLiveCampaign, activeCampaignId, showToast]
+  )
+
+  const handleRefreshCharacterBoard = useCallback(async () => {
+    if (!isLiveCampaign || characterRefreshing) return
+    setCharacterRefreshing(true)
+    try {
+      const res = await api.refreshCharacterBoard(activeCampaignId)
+      if (res.characterBoard) setCharacterBoard(res.characterBoard)
+      showToast(
+        res.changed === false
+          ? 'KP 检查完毕：当前人物关系已是最新，无需改动'
+          : '已静默更新最新人物关系（未新增对话轮次）'
+      )
+    } catch (err) {
+      showToast(`刷新人物关系失败：${String(err)}`)
+    } finally {
+      setCharacterRefreshing(false)
+    }
+  }, [isLiveCampaign, activeCampaignId, characterRefreshing, showToast])
+
+  const handleCompactContext = async () => {
+    if (!isLiveCampaign || compacting) return
+    setCompacting(true)
+    try {
+      await api.compactContext(activeCampaignId)
+    } catch (err) {
+      setCompacting(false)
+      showToast(`整理记忆失败：${String(err)}`)
+    }
+  }
+
+  const formatTokens = (n: number) =>
+    n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : `${Math.round(n / 1000)}k`
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        campaigns={visibleCampaigns}
+        activeCampaignId={activeCampaignId}
+        investigator={investigator}
+        acpConnected={acpStatus === null ? null : Boolean(acpStatus.connected)}
+        subscriptionTier={acpStatus?.subscriptionTier}
+        onSelectCampaign={handleSelectCampaign}
+        onOpenNewCampaign={() => setNewCampaignOpen(true)}
+        onOpenSheet={openSheet}
+        onOpenAcpAuth={() => setAcpModalOpen(true)}
+      />
+
+      <main className="main-pane">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              className={`icon-btn ${!sidebarCollapsed ? 'active' : ''}`}
+              onClick={() => setSidebarCollapsed((v) => !v)}
+              title="切换左侧档案栏"
+            >
+              <PanelLeft size={16} />
+            </button>
+
+            <div className="scene-breadcrumb">
+              <h1>{activeCampaign.title}</h1>
+              <span className="scene-clock tabular">
+                <Clock size={12} />
+                {activeCampaign.inGameTime}
+                <span className="scene-weather">
+                  <CloudRain size={12} style={{ marginLeft: 4 }} />
+                  {activeCampaign.weather}
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <div className="topbar-right" ref={menuRef}>
+            {showDemoCampaigns && !isLiveCampaign && (
+              <>
+                <button
+                  className={`ghost-top-btn ${demoMenuOpen ? 'active' : ''}`}
+                  onClick={() => setDemoMenuOpen((v) => !v)}
+                  title="演示触发器"
+                >
+                  <MoreHorizontal size={15} />
+                  <span>演示</span>
+                </button>
+
+                {demoMenuOpen && (
+                  <div className="demo-popover animate-entry">
+                    <div className="demo-popover-title">离线界面预览触发器</div>
+                    <button className="demo-menu-item" onClick={triggerSkillDemo}>
+                      <Dices size={14} />
+                      插入明骰卡片（烧幸运 / 孤注一掷）
+                    </button>
+                    <button className="demo-menu-item" onClick={triggerSanityDemo}>
+                      <Brain size={14} />
+                      插入理智检定 SC 卡片
+                    </button>
+                    <button className="demo-menu-item" onClick={triggerMadnessBoutDemo}>
+                      <Brain size={14} />
+                      模拟临时疯狂 1d4 发作（3选1 + 20%失控）
+                    </button>
+                    <button className="demo-menu-item" onClick={triggerCombatDemo}>
+                      <Swords size={14} />
+                      插入近战应对卡片
+                    </button>
+                    <button className="demo-menu-item" onClick={triggerStealthDemo}>
+                      <EyeOff size={14} />
+                      模拟暗骰静默推进
+                    </button>
+                    <button className="demo-menu-item" onClick={triggerHandoutDemo}>
+                      <Newspaper size={14} />
+                      派发纸质资料到明仓
+                    </button>
+                    <button
+                      className="demo-menu-item"
+                      onClick={() => {
+                        setDemoMenuOpen(false)
+                        setNewCampaignOpen(true)
+                      }}
+                    >
+                      <Compass size={14} />
+                      预览开局前传进度条
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            <button
+              className={`ghost-top-btn sync-top-btn ${
+                syncStatus?.state === 'conflict'
+                  ? 'sync-conflict'
+                  : syncStatus?.remoteUpdates?.[activeCampaignId]
+                    ? 'sync-update'
+                    : syncStatus?.state === 'offline'
+                      ? 'sync-offline'
+                      : syncStatus?.config.configured
+                        ? 'sync-ready'
+                        : ''
+              }`}
+              onClick={() => setSyncModalOpen(true)}
+              title="Cloudflare R2 端到端加密云同步"
+            >
+              {syncStatus?.state === 'conflict' ? (
+                <AlertTriangle size={14} />
+              ) : syncStatus?.state === 'offline' ? (
+                <CloudOff size={14} />
+              ) : syncStatus?.state === 'syncing' ? (
+                <RefreshCw size={14} className="spin" />
+              ) : (
+                <Cloud size={14} />
+              )}
+              <span>
+                {syncStatus?.state === 'conflict'
+                  ? '同步冲突'
+                  : syncStatus?.state === 'syncing'
+                    ? '同步中'
+                    : syncStatus?.remoteUpdates?.[activeCampaignId]
+                      ? '云端有更新'
+                      : syncStatus?.state === 'offline'
+                        ? '待同步'
+                        : syncStatus?.config.configured
+                          ? '已同步'
+                          : '云同步'}
+              </span>
+            </button>
+
+            <button
+              className={`ghost-top-btn ${auxOpen ? 'active' : ''}`}
+              onClick={() => setAuxOpen((v) => !v)}
+            >
+              <FolderOpen size={14} />
+              <span>档案 ({handouts.length})</span>
+              {unreadCount > 0 && <span className="unread-dot" />}
+            </button>
+
+            <button
+              className="icon-btn"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title="切换暗色 / 浅色"
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+          </div>
+        </header>
+
+        {syncStatus?.remoteUpdates?.[activeCampaignId] && (
+          <div className="sync-remote-banner animate-entry">
+            <Cloud size={14} />
+            <span>
+              检测到来自{' '}
+              <strong>
+                {syncStatus.remoteUpdates[activeCampaignId].deviceName || '另一台设备'}
+              </strong>{' '}
+              的新进度（rev #{syncStatus.remoteUpdates[activeCampaignId].remoteRev}）
+            </span>
+            <button
+              className="sync-banner-btn"
+              onClick={async () => {
+                try {
+                  const res = await api.syncSingleCampaign(activeCampaignId)
+                  setSyncStatus(res.status)
+                  if (res.ok) await loadLiveCampaign(activeCampaignId)
+                } catch (err) {
+                  showToast(`拉取失败：${String(err)}`)
+                }
+              }}
+            >
+              拉取增量
+            </button>
+          </div>
+        )}
+
+        <ChatStream
+          campaignId={activeCampaignId}
+          liveMode={isLiveCampaign}
+          entries={entries}
+          streamingKp={streamingKp}
+          currentLuck={investigator.vitals.luck}
+          currentInt={investigator.characteristics.INT}
+          dodgeValue={
+            investigator.skills.find((s) => s.name === '闪避')?.value ?? 32
+          }
+          brawlValue={
+            investigator.skills.find((s) => s.name === '斗殴')?.value ?? 25
+          }
+          undoStatus={undoStatus}
+          undoing={undoing}
+          kpBusy={Boolean(focusStatus) || Boolean(streamingKp)}
+          onOpenHandout={openHandout}
+          onDiceComplete={handleDiceComplete}
+          onRequestPush={handleRequestPush}
+          onUndoLastTurn={() => void handleUndoLastTurn()}
+        />
+
+        <div className="composer-wrap">
+          <div className="composer-inner">
+            {focusStatus && (
+              <div className="live-focus-bar animate-entry">
+                <span className="live-focus-dot pulse-dot" />
+                <span>{focusStatus}</span>
+              </div>
+            )}
+
+            {madnessBout?.active ? (
+              <div className="madness-panel animate-entry">
+                <div className="madness-panel-head">
+                  <div className="madness-panel-title">
+                    <Brain size={14} />
+                    <strong>
+                      {madnessBout.madnessType || '临时疯狂'}发作 · {madnessBout.symptomName}
+                    </strong>
+                    <span className="madness-round-badge tabular">
+                      第 {madnessBout.roundIndex} / {madnessBout.totalRounds} 轮
+                    </span>
+                  </div>
+                  <span className="madness-panel-sub">
+                    输入已锁定 · 20% 概率意志失控偏离所选
+                  </span>
+                </div>
+
+                {madnessBout.choices.length > 0 ? (
+                  <div className="madness-choice-list">
+                    {madnessBout.choices.map((opt, idx) => (
+                      <button
+                        key={opt.id}
+                        className="madness-choice-btn"
+                        disabled={madnessSubmitting || Boolean(focusStatus)}
+                        onClick={() => void handleSelectMadnessChoice(idx)}
+                      >
+                        <span className="madness-choice-idx tabular">{idx + 1}</span>
+                        <span className="madness-choice-text">{opt.text}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="madness-waiting-note">
+                    意识失控中，请先完成当前检定或等待局势演变…
+                  </div>
+                )}
+              </div>
+            ) : mandatoryPendingDice ? (
+              <div className="mandatory-dice-lock animate-entry">
+                <div className="mandatory-dice-lock-info">
+                  {mandatoryPendingDice.request.kind === 'sanity' ? (
+                    <Brain size={15} />
+                  ) : (
+                    <Swords size={15} />
+                  )}
+                  <div>
+                    <strong>
+                      {mandatoryPendingDice.request.kind === 'sanity'
+                        ? '强制理智检定（SC）· 输入已锁定'
+                        : '强制近战受击应对 · 输入已锁定'}
+                    </strong>
+                    <span>
+                      {mandatoryPendingDice.request.title} — 不可跳过，请先完成上方掷骰卡片结算
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="sync-secondary-btn"
+                  onClick={() => {
+                    const el = document.getElementById(
+                      `dice-entry-${mandatoryPendingDice.id}`
+                    )
+                    el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                  }}
+                >
+                  定位到检定卡片
+                </button>
+              </div>
+            ) : (
+              <>
+                {attachedHandouts.length > 0 && (
+                  <div className="attached-notes-bar attached-handouts-bar animate-entry">
+                    <span className="attached-notes-label">
+                      <FolderOpen size={12} />
+                      出示档案 ({attachedHandouts.length})
+                    </span>
+                    <div className="attached-notes-chips">
+                      {attachedHandouts.map((h) => (
+                        <span key={h.id} className="attached-note-chip">
+                          <span className="attached-note-chip-text">
+                            {h.title.slice(0, 22)}
+                            {h.title.length > 22 ? '…' : ''}
+                          </span>
+                          <button
+                            type="button"
+                            className="attached-note-chip-rm"
+                            onClick={() => handleToggleHandoutForSend(h.id)}
+                            title="取消出示"
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="attached-notes-clear"
+                      onClick={handleClearSelectedHandouts}
+                    >
+                      清空
+                    </button>
+                  </div>
+                )}
+
+                {attachedNotes.length > 0 && (
+                  <div className="attached-notes-bar animate-entry">
+                    <span className="attached-notes-label">
+                      <BookMarked size={12} />
+                      出示手记 ({attachedNotes.length})
+                    </span>
+                    <div className="attached-notes-chips">
+                      {attachedNotes.map((n) => {
+                        const snippet = (n.quote || n.comment || n.source).slice(0, 18)
+                        return (
+                          <span key={n.id} className="attached-note-chip">
+                            <span className="attached-note-chip-text">
+                              {snippet}
+                              {(n.quote || n.comment || '').length > 18 ? '…' : ''}
+                            </span>
+                            <button
+                              type="button"
+                              className="attached-note-chip-rm"
+                              onClick={() => handleToggleNoteSelect(n.id)}
+                              title="取消引用"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        )
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      className="attached-notes-clear"
+                      onClick={handleClearSelectedNotes}
+                    >
+                      清空
+                    </button>
+                  </div>
+                )}
+
+                <div className="composer-box">
+                  <textarea
+                    ref={textareaRef}
+                    className="composer-textarea"
+                    rows={1}
+                    placeholder={
+                      attachedHandouts.length > 0 || attachedNotes.length > 0
+                        ? `输入你要对对方说的话，或直接回车出示已选的 ${
+                            attachedHandouts.length > 0
+                              ? `${attachedHandouts.length} 份档案`
+                              : ''
+                          }${
+                            attachedHandouts.length > 0 && attachedNotes.length > 0
+                              ? '与 '
+                              : ''
+                          }${
+                            attachedNotes.length > 0
+                              ? `${attachedNotes.length} 条手记`
+                              : ''
+                          }…`
+                        : '输入你的行动或对话…'
+                    }
+                    value={inputText}
+                    onChange={(e) => {
+                      setInputText(e.target.value)
+                      e.target.style.height = 'auto'
+                      e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault()
+                        void handleSend()
+                      }
+                    }}
+                  />
+                  <button
+                    className="send-btn"
+                    onClick={() => void handleSend()}
+                    disabled={
+                      (!inputText.trim() &&
+                        attachedNotes.length === 0 &&
+                        attachedHandouts.length === 0) ||
+                      Boolean(focusStatus)
+                    }
+                    title="发送 (Enter)"
+                  >
+                    <ArrowUp size={16} />
+                  </button>
+                </div>
+              </>
+            )}
+
+            <div className="composer-hint">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                {isLiveCampaign ? (
+                  <>
+                    <span className="tabular">
+                      上下文 {formatTokens(contextUsage.used)} / {formatTokens(contextUsage.size)}
+                    </span>
+                    <button
+                      className="context-compact-btn"
+                      onClick={() => void handleCompactContext()}
+                      disabled={compacting || Boolean(focusStatus)}
+                      title="先归档 KP 暗仓备忘与角色记忆，再执行原生 /compact 压缩并回捞真值"
+                    >
+                      <Minimize2 size={11} />
+                      {compacting ? '整理中…' : '整理记忆'}
+                    </button>
+                  </>
+                ) : (
+                  '演示存档 · 点击「新开一局」启动真实 ACP'
+                )}
+              </span>
+              <span>Enter 发送 · Shift+Enter 换行</span>
+            </div>
+          </div>
+        </div>
+
+        {prequelState.running && (
+          <PrequelLoader
+            useRealEventSearch={prequelState.useRealEventSearch}
+            preference={prequelState.preference}
+            liveMode={isLiveCampaign}
+            onDemoFinished={handleDemoPrequelDone}
+          />
+        )}
+      </main>
+
+      <CaseFileDrawer
+        open={auxOpen}
+        activeTab={auxTab}
+        selectedHandoutId={selectedHandoutId}
+        handouts={handouts}
+        selectedHandoutIdsForSend={selectedHandoutIdsForSend}
+        notes={notes}
+        selectedNoteIds={selectedNoteIds}
+        characterBoard={characterBoard}
+        characterRefreshing={characterRefreshing}
+        liveMode={isLiveCampaign}
+        mapChat={mapChat}
+        streamingMapMsg={streamingMapMsg}
+        mapLoading={mapLoading}
+        investigator={investigator}
+        onClose={() => setAuxOpen(false)}
+        onTabChange={setAuxTab}
+        onSelectHandout={openHandout}
+        onToggleHandoutForSend={handleToggleHandoutForSend}
+        onClearSelectedHandouts={handleClearSelectedHandouts}
+        onFocusComposerWithHandouts={handleFocusComposerWithHandouts}
+        onToggleHandoutPossession={(id, next) => void handleToggleHandoutPossession(id, next)}
+        onOpenLocalFile={handleOpenLocalFile}
+        onImportExcel={handleImportExcel}
+        onAddFreeNote={handleAddFreeNote}
+        onUpdateNoteComment={handleUpdateNoteComment}
+        onDeleteNote={handleDeleteNote}
+        onToggleNoteSelect={handleToggleNoteSelect}
+        onClearSelectedNotes={handleClearSelectedNotes}
+        onFocusComposerWithNotes={handleFocusComposerWithNotes}
+        onSendMapMessage={(text) => void handleSendMapMessage(text)}
+        onClearMapChat={() => void handleClearMapChat()}
+        onUpdateInventory={handleUpdateInventory}
+        onUpdateCharacterNote={handleUpdateCharacterNote}
+        onRefreshCharacterBoard={() => void handleRefreshCharacterBoard()}
+      />
+
+      <SelectionNotePopover onAddNote={handleAddHighlightNote} />
+
+      <NewCampaignModal
+        open={newCampaignOpen}
+        acpStatus={acpStatus}
+        onClose={() => setNewCampaignOpen(false)}
+        onStart={(opts) => void handleStartNewCampaign(opts)}
+      />
+
+      <AcpAuthModal
+        open={acpModalOpen}
+        status={acpStatus}
+        backendOnline={backendOnline}
+        npcModelTier={npcModelTier}
+        showDemoCampaigns={showDemoCampaigns}
+        onClose={() => setAcpModalOpen(false)}
+        onToggleShowDemo={(next) => {
+          setShowDemoCampaigns(next)
+          if (!next && DEMO_IDS.has(activeCampaignId)) {
+            if (campaigns.length > 0) {
+              void loadLiveCampaign(campaigns[0].id)
+            } else {
+              setActiveCampaignId('')
+              setEntries([])
+              setHandouts([])
+              setNotes([])
+              setCharacterBoard(EMPTY_CHARACTER_BOARD)
+            }
+          } else if (next && !activeCampaignId) {
+            setActiveCampaignId(DEMO_CAMPAIGNS[0].id)
+            setInvestigator(DEMO_INVESTIGATOR)
+            setHandouts(DEMO_HANDOUTS)
+            setSelectedHandoutId(DEMO_HANDOUTS[0].id)
+            setEntries(INITIAL_STREAM)
+          }
+        }}
+        onTriggerLogin={async () => {
+          try {
+            const res = await api.triggerLogin()
+            showToast(res.message)
+          } catch (err) {
+            showToast(`启动登录失败：${String(err)}`)
+          }
+        }}
+        onRefresh={() => void refreshAuth()}
+        onUpdateConfig={(cfg) => void handleUpdateConfig(cfg)}
+        onSaveRuntime={async (cfg) => {
+          try {
+            const st = await api.updateRuntimeConfig(cfg)
+            setAcpStatus(st)
+            showToast(
+              st.connected
+                ? `已切换至 ${cfg.acpTarget === 'wsl' ? `WSL (${cfg.wslDistro})` : '本机 Windows'}`
+                : `已切换环境（${st.error || '请点击 ACP 登录'}）`
+            )
+          } catch (err) {
+            showToast(`切换环境失败：${String(err)}`)
+          }
+        }}
+      />
+
+      <SyncModal
+        open={syncModalOpen}
+        activeCampaignId={activeCampaignId}
+        syncStatus={syncStatus}
+        onClose={() => setSyncModalOpen(false)}
+        onStatusChange={setSyncStatus}
+        onCampaignsChanged={async () => {
+          const listRes = await api.listCampaigns()
+          if (listRes.campaigns.length > 0) {
+            setCampaigns(listRes.campaigns)
+            const exists = listRes.campaigns.some((c) => c.id === activeCampaignId)
+            await loadLiveCampaign(exists ? activeCampaignId : listRes.campaigns[0].id)
+          }
+        }}
+        onToast={showToast}
+      />
+
+      {toast && <div className="toast-pill animate-entry">{toast}</div>}
+    </div>
+  )
+}

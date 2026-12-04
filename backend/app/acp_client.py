@@ -1,0 +1,1165 @@
+"""Official Google Antigravity ACP (Agent Client Protocol) thin-client bridge.
+
+Supports both:
+- Windows native `agy.exe acp --stdio`
+- WSL2 isolated `wsl.exe -d <distro> -- ... agy acp --stdio` (with local proxy env injection)
+
+Strictly compliant with Antigravity Additional Terms of Service (Section 6):
+- Launches the unmodified official `agy` binary via ACP stdio JSON-RPC.
+- Never reads or extracts OAuth credentials; delegates login solely to `agy acp --login`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .mcp_http import get_last_tools_list_at
+from .stealth_filter import focus_label_for_tool, is_stealth_tool
+
+
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def to_wsl_path(win_path: str | Path) -> str:
+    """Convert a Windows path like C:\\Users\\foo to /mnt/c/Users/foo."""
+    p = str(Path(win_path).resolve())
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/mnt/{drive}/{rest}"
+    return p.replace("\\", "/")
+
+
+def detect_default_proxy() -> str:
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return "http://127.0.0.1:7897"
+
+
+def find_agy_binary() -> str | None:
+    """Locate the official installed Antigravity CLI binary on Windows/POSIX."""
+    env_override = os.environ.get("AGY_BINARY")
+    if env_override and Path(env_override).exists():
+        return env_override
+
+    in_path = shutil.which("agy") or shutil.which("agy.exe")
+    if in_path:
+        return in_path
+
+    candidates = [
+        Path.home() / ".gemini" / "bin" / "agy.exe",
+        Path.home() / ".gemini" / "bin" / "agy",
+        Path.home() / ".local" / "bin" / "agy",
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+_WSL_AGY_CACHE: dict[str, str] = {}
+
+
+def find_wsl_agy_binary(distro: str = "Ubuntu-24.04") -> str | None:
+    cached = _WSL_AGY_CACHE.get(distro)
+    if cached:
+        return cached
+    for attempt in range(2):
+        try:
+            out = subprocess.check_output(
+                [
+                    "wsl.exe",
+                    "-d",
+                    distro,
+                    "--",
+                    "bash",
+                    "-c",
+                    "command -v agy || ( [ -x ~/.local/bin/agy ] && echo ~/.local/bin/agy ) || ( [ -x ~/.gemini/bin/agy ] && echo ~/.gemini/bin/agy )",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=25,
+            ).strip()
+            if out:
+                resolved = out.splitlines()[0]
+                _WSL_AGY_CACHE[distro] = resolved
+                return resolved
+        except Exception:
+            if attempt == 0:
+                continue
+    return None
+
+
+def get_agy_version(agy_bin: str, acp_target: str = "windows", wsl_distro: str = "Ubuntu-24.04") -> str:
+    try:
+        if acp_target == "wsl":
+            cmd = ["wsl.exe", "-d", wsl_distro, "--", agy_bin, "--version"]
+        else:
+            cmd = [agy_bin, "--version"]
+        out = subprocess.check_output(
+            cmd,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20,
+        ).strip()
+        return out.splitlines()[0] if out else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _proxy_env_args(proxy_url: str) -> list[str]:
+    p = proxy_url.strip()
+    if not p:
+        return []
+    return [
+        f"HTTP_PROXY={p}",
+        f"HTTPS_PROXY={p}",
+        f"ALL_PROXY={p}",
+        f"http_proxy={p}",
+        f"https_proxy={p}",
+        f"all_proxy={p}",
+        "NO_PROXY=127.0.0.1,localhost,::1",
+        "no_proxy=127.0.0.1,localhost,::1",
+    ]
+
+
+def build_acp_spawn_cmd(
+    acp_target: str,
+    wsl_distro: str,
+    proxy_url: str,
+    extra_agy_flags: list[str] | None = None,
+) -> tuple[list[str], dict[str, str] | None, str]:
+    """Return (argv, windows_env, binary_label) for launching `agy acp`."""
+    flags = extra_agy_flags or []
+    if acp_target == "wsl":
+        wsl_bin = find_wsl_agy_binary(wsl_distro)
+        if not wsl_bin:
+            raise RuntimeError(f"WSL ({wsl_distro}) 中未找到 agy，请先在 WSL 中安装 Antigravity CLI。")
+        env_vars = _proxy_env_args(proxy_url)
+        cmd = ["wsl.exe", "-d", wsl_distro, "--"]
+        if env_vars:
+            cmd.extend(["env", *env_vars])
+        cmd.extend([wsl_bin, "acp", *flags])
+        return cmd, None, wsl_bin
+
+    win_bin = find_agy_binary()
+    if not win_bin:
+        raise RuntimeError("未找到本机官方 agy.exe，请先安装 Antigravity CLI。")
+    env = os.environ.copy()
+    if proxy_url.strip():
+        p = proxy_url.strip()
+        env["HTTP_PROXY"] = p
+        env["HTTPS_PROXY"] = p
+        env["ALL_PROXY"] = p
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    return [win_bin, "acp", *flags], env, win_bin
+
+
+def launch_official_login(
+    acp_target: str = "windows",
+    wsl_distro: str = "Ubuntu-24.04",
+    proxy_url: str = "",
+) -> None:
+    """Open an interactive official terminal running `agy acp --login`."""
+    cmd, env, _ = build_acp_spawn_cmd(
+        acp_target=acp_target,
+        wsl_distro=wsl_distro,
+        proxy_url=proxy_url,
+        extra_agy_flags=["--login"],
+    )
+    if os.name == "nt":
+        subprocess.Popen(
+            ["cmd", "/c", "start", "Antigravity ACP Login", *cmd],
+            env=env,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+    else:
+        subprocess.Popen(cmd, env=env)
+
+
+@dataclass
+class AcpSessionHandle:
+    campaign_id: str
+    campaign_dir: Path
+    proc: asyncio.subprocess.Process
+    session_id: str
+    available_models: list[dict[str, Any]] = field(default_factory=list)
+    current_model_id: str = ""
+    config_options: list[dict[str, Any]] = field(default_factory=list)
+    context_used: int = 0
+    context_size: int = 1048576
+    next_rpc_id: int = 10
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_futures: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    reader_task: asyncio.Task[None] | None = None
+    event_cb: EventCallback | None = None
+    stream_buffer: list[str] = field(default_factory=list)
+    turn_active: bool = False
+    is_fresh_session: bool = False
+    last_rejected_tool: str | None = None
+    role_kind: str = "kp"  # 'kp' | 'map' | 'npc'
+    npc_sessions: dict[str, str] = field(default_factory=dict)
+    npc_context_used: dict[str, int] = field(default_factory=dict)
+
+
+def _extract_model_and_thought_options(config_options: list[dict[str, Any]]) -> dict[str, Any]:
+    model_opt = next((c for c in config_options if c.get("id") == "model"), None)
+    thought_opt = next((c for c in config_options if c.get("id") == "thought_level"), None)
+    return {
+        "modelOptions": (model_opt or {}).get("options", []),
+        "currentModel": (model_opt or {}).get("currentValue", ""),
+        "thoughtOptions": (thought_opt or {}).get("options", []),
+        "currentThoughtLevel": (thought_opt or {}).get("currentValue", ""),
+    }
+
+
+class AcpSessionManager:
+    """Manages one official `agy acp` subprocess per active campaign."""
+
+    def __init__(
+        self,
+        python_exe: str | Path,
+        mcp_server_script: str | Path,
+        history_file: str | Path,
+        bridge_url: str,
+        acp_target: str = "windows",
+        wsl_distro: str = "Ubuntu-24.04",
+        proxy_url: str = "",
+        wsl_python_exe: str = "/root/.coc-trpg-venv/bin/python",
+        use_http_mcp: bool = True,
+    ) -> None:
+        self.python_exe = str(Path(python_exe).resolve())
+        self.mcp_server_script = str(Path(mcp_server_script).resolve())
+        self.npc_mcp_script = str((Path(mcp_server_script).resolve().parent / "npc_memory_server.py").resolve())
+        self.history_file = str(Path(history_file).resolve())
+        self.bridge_url = bridge_url
+        self.acp_target = acp_target
+        self.wsl_distro = wsl_distro
+        self.proxy_url = proxy_url or detect_default_proxy()
+        self.wsl_python_exe = wsl_python_exe
+        self.use_http_mcp = use_http_mcp
+        self.sessions: dict[str, AcpSessionHandle] = {}
+        self.map_sessions: dict[str, AcpSessionHandle] = {}
+        self.npc_hosts: dict[str, AcpSessionHandle] = {}
+        self._cached_init_info: dict[str, Any] | None = None
+
+    def _http_base_url(self) -> str:
+        raw = (self.bridge_url or "").strip()
+        if raw.startswith("http://") or raw.startswith("https://"):
+            parsed = urllib.parse.urlsplit(raw)
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return ""
+
+    async def reset_campaign_session(self, campaign_id: str) -> None:
+        """Drop and terminate the active KP ACP subprocess for a campaign (e.g. after undo)."""
+        handle = self.sessions.pop(campaign_id, None)
+        if not handle:
+            return
+        if handle.reader_task:
+            handle.reader_task.cancel()
+        if handle.proc.returncode is None:
+            handle.proc.terminate()
+            try:
+                await asyncio.wait_for(handle.proc.wait(), timeout=2)
+            except Exception:
+                handle.proc.kill()
+
+    async def set_runtime(self, acp_target: str, wsl_distro: str, proxy_url: str) -> None:
+        changed = (
+            acp_target != self.acp_target
+            or wsl_distro != self.wsl_distro
+            or proxy_url != self.proxy_url
+        )
+        self.acp_target = acp_target
+        self.wsl_distro = wsl_distro
+        self.proxy_url = proxy_url
+        self._cached_init_info = None
+        if changed:
+            await self.close_all()
+
+    def _build_mcp_servers(self, campaign_dir: Path) -> tuple[str, list[dict[str, Any]]]:
+        cwd = to_wsl_path(campaign_dir) if self.acp_target == "wsl" else str(campaign_dir)
+        http_base = self._http_base_url()
+        if self.use_http_mcp and http_base:
+            cid_enc = urllib.parse.quote(campaign_dir.name, safe="")
+            return cwd, [
+                {
+                    "type": "http",
+                    "name": "coc7-keeper-mcp",
+                    "url": f"{http_base}/mcp/keeper/{cid_enc}",
+                    "headers": [],
+                }
+            ]
+
+        is_frozen = bool(getattr(sys, "frozen", False))
+        if self.acp_target == "wsl":
+            if is_frozen:
+                cmd = to_wsl_path(self.python_exe)
+                args = [
+                    "--run-mcp-keeper",
+                    "--campaign-dir",
+                    str(campaign_dir),
+                    "--history-file",
+                    self.history_file,
+                    "--bridge-url",
+                    self.bridge_url,
+                ]
+            else:
+                cmd = self.wsl_python_exe
+                args = [
+                    to_wsl_path(self.mcp_server_script),
+                    "--campaign-dir",
+                    cwd,
+                    "--history-file",
+                    to_wsl_path(self.history_file),
+                    "--bridge-url",
+                    self.bridge_url,
+                ]
+            mcp_servers = [{"name": "coc7-keeper-mcp", "command": cmd, "args": args, "env": []}]
+            return cwd, mcp_servers
+
+        args = (
+            [
+                "--run-mcp-keeper",
+                "--campaign-dir",
+                cwd,
+                "--history-file",
+                self.history_file,
+                "--bridge-url",
+                self.bridge_url,
+            ]
+            if is_frozen
+            else [
+                self.mcp_server_script,
+                "--campaign-dir",
+                cwd,
+                "--history-file",
+                self.history_file,
+                "--bridge-url",
+                self.bridge_url,
+            ]
+        )
+        mcp_servers = [{"name": "coc7-keeper-mcp", "command": self.python_exe, "args": args, "env": []}]
+        return cwd, mcp_servers
+
+    def _build_npc_mcp_servers(self, campaign_dir: Path, npc_id: str) -> tuple[str, list[dict[str, Any]]]:
+        """Build neutral /tmp cwd + strictly self-scoped coc7-npc-memory MCP for a single NPC."""
+        cwd = "/tmp" if self.acp_target == "wsl" else tempfile.gettempdir()
+        http_base = self._http_base_url()
+        if self.use_http_mcp and http_base:
+            cid_enc = urllib.parse.quote(campaign_dir.name, safe="")
+            nid_enc = urllib.parse.quote(npc_id, safe="")
+            return cwd, [
+                {
+                    "type": "http",
+                    "name": "coc7-npc-memory",
+                    "url": f"{http_base}/mcp/npc/{cid_enc}/{nid_enc}",
+                    "headers": [],
+                }
+            ]
+
+        is_frozen = bool(getattr(sys, "frozen", False))
+        if self.acp_target == "wsl":
+            if is_frozen:
+                cmd = to_wsl_path(self.python_exe)
+                args = [
+                    "--run-mcp-npc",
+                    "--campaign-dir",
+                    str(campaign_dir),
+                    "--npc-id",
+                    npc_id,
+                ]
+            else:
+                cmd = self.wsl_python_exe
+                args = [
+                    to_wsl_path(self.npc_mcp_script),
+                    "--campaign-dir",
+                    to_wsl_path(campaign_dir),
+                    "--npc-id",
+                    npc_id,
+                ]
+            mcp_servers = [{"name": "coc7-npc-memory", "command": cmd, "args": args, "env": []}]
+            return cwd, mcp_servers
+
+        args = (
+            [
+                "--run-mcp-npc",
+                "--campaign-dir",
+                str(campaign_dir),
+                "--npc-id",
+                npc_id,
+            ]
+            if is_frozen
+            else [
+                self.npc_mcp_script,
+                "--campaign-dir",
+                str(campaign_dir),
+                "--npc-id",
+                npc_id,
+            ]
+        )
+        mcp_servers = [{"name": "coc7-npc-memory", "command": self.python_exe, "args": args, "env": []}]
+        return cwd, mcp_servers
+
+    async def probe_status(self) -> dict[str, Any]:
+        try:
+            cmd, env, binary_label = build_acp_spawn_cmd(
+                acp_target=self.acp_target,
+                wsl_distro=self.wsl_distro,
+                proxy_url=self.proxy_url,
+                extra_agy_flags=["--stdio", "--include-default-customizations=false"],
+            )
+        except RuntimeError as exc:
+            return {
+                "installed": False,
+                "connected": False,
+                "acpTarget": self.acp_target,
+                "wslDistro": self.wsl_distro,
+                "proxyUrl": self.proxy_url,
+                "binary": None,
+                "version": None,
+                "authMethods": [],
+                "error": str(exc),
+            }
+
+        version = get_agy_version(binary_label, self.acp_target, self.wsl_distro)
+        if self._cached_init_info and self._cached_init_info.get("connected"):
+            return {
+                "installed": True,
+                "acpTarget": self.acp_target,
+                "wslDistro": self.wsl_distro,
+                "proxyUrl": self.proxy_url,
+                "binary": binary_label,
+                "version": version,
+                **self._cached_init_info,
+            }
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "keeper-desk", "version": "0.1.0"},
+                },
+            }
+            assert proc.stdin and proc.stdout
+            proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+            result_obj: dict[str, Any] | None = None
+            for _ in range(20):
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                obj = json.loads(text)
+                if obj.get("id") == 1:
+                    result_obj = obj.get("result", {})
+                    break
+
+            avail_models: list[dict[str, Any]] = []
+            current_model_id = ""
+            config_options: list[dict[str, Any]] = []
+            subscription_tier: str | None = None
+            subscription_tier_id: str | None = None
+            authenticated = False
+            auth_error: str | None = None
+
+            if result_obj:
+                with tempfile.TemporaryDirectory() as tmp_probe:
+                    probe_cwd = "/tmp" if self.acp_target == "wsl" else tmp_probe
+                    sess_req = {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/new",
+                        "params": {"cwd": probe_cwd, "mcpServers": []},
+                    }
+                    proc.stdin.write((json.dumps(sess_req) + "\n").encode("utf-8"))
+                    await proc.stdin.drain()
+                    for _ in range(30):
+                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                        if not line:
+                            break
+                        text = line.decode("utf-8", errors="replace").strip()
+                        if not text:
+                            continue
+                        obj = json.loads(text)
+                        if obj.get("id") == 2:
+                            if "error" in obj:
+                                authenticated = False
+                                auth_error = str(obj["error"].get("message") or "需要登录")
+                            else:
+                                authenticated = True
+                                sres = obj.get("result") or {}
+                                mblock = sres.get("models") or {}
+                                avail_models = mblock.get("availableModels") or []
+                                current_model_id = str(mblock.get("currentModelId") or "")
+                                config_options = sres.get("configOptions") or []
+                                tier_obj = ((sres.get("_meta") or {}).get("antigravity") or {}).get("tier")
+                                if isinstance(tier_obj, dict):
+                                    tname = str(tier_obj.get("name") or "").strip()
+                                    tid = str(tier_obj.get("id") or "").strip()
+                                    subscription_tier = tname or None
+                                    subscription_tier_id = tid or None
+                            break
+
+            parsed_cfg = _extract_model_and_thought_options(config_options)
+            info = {
+                "connected": authenticated,
+                "protocolVersion": (result_obj or {}).get("protocolVersion", 1),
+                "agentInfo": (result_obj or {}).get("agentInfo", {}),
+                "authMethods": (result_obj or {}).get("authMethods", []),
+                "availableModels": avail_models,
+                "currentModelId": current_model_id,
+                "subscriptionTier": subscription_tier,
+                "subscriptionTierId": subscription_tier_id,
+                "error": auth_error,
+                **parsed_cfg,
+            }
+            if authenticated:
+                self._cached_init_info = info
+            return {
+                "installed": True,
+                "acpTarget": self.acp_target,
+                "wslDistro": self.wsl_distro,
+                "proxyUrl": self.proxy_url,
+                "binary": binary_label,
+                "version": version,
+                **info,
+            }
+        finally:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except Exception:
+                proc.kill()
+
+    async def ensure_session(
+        self,
+        campaign_id: str,
+        campaign_dir: Path,
+        event_cb: EventCallback,
+        saved_session_id: str | None = None,
+    ) -> AcpSessionHandle:
+        existing = self.sessions.get(campaign_id)
+        if existing and existing.proc.returncode is None:
+            existing.event_cb = event_cb
+            return existing
+
+        cmd, env, _ = build_acp_spawn_cmd(
+            acp_target=self.acp_target,
+            wsl_distro=self.wsl_distro,
+            proxy_url=self.proxy_url,
+            extra_agy_flags=["--stdio", "--sandbox", "--include-default-customizations=false"],
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        handle = AcpSessionHandle(
+            campaign_id=campaign_id,
+            campaign_dir=campaign_dir,
+            proc=proc,
+            session_id="",
+            event_cb=event_cb,
+            role_kind="kp",
+        )
+        handle.reader_task = asyncio.create_task(self._read_loop(handle))
+
+        await self._rpc(
+            handle,
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "keeper-desk", "version": "0.1.0"},
+            },
+            timeout=20,
+        )
+
+        cwd, mcp_servers = self._build_mcp_servers(campaign_dir)
+        uses_http = bool(self.use_http_mcp and self._http_base_url())
+
+        sess_result: dict[str, Any] | None = None
+        if saved_session_id:
+            try:
+                t_before = time.time()
+                sess_result = await self._rpc(
+                    handle,
+                    "session/load",
+                    {
+                        "sessionId": saved_session_id,
+                        "cwd": cwd,
+                        "mcpServers": mcp_servers,
+                    },
+                    timeout=25,
+                )
+                handle.session_id = saved_session_id
+                # Self-heal: if session/load silently failed to preload our HTTP MCP tools, open a fresh session
+                if uses_http and get_last_tools_list_at("keeper", campaign_id) < t_before:
+                    sess_result = None
+            except Exception:
+                sess_result = None
+
+        if sess_result is None:
+            sess_result = await self._rpc(
+                handle,
+                "session/new",
+                {
+                    "cwd": cwd,
+                    "mcpServers": mcp_servers,
+                },
+                timeout=25,
+            )
+            handle.session_id = str(sess_result.get("sessionId", ""))
+            handle.is_fresh_session = True
+
+        models_block = sess_result.get("models") or {}
+        handle.available_models = models_block.get("availableModels") or []
+        handle.current_model_id = str(models_block.get("currentModelId") or "")
+        handle.config_options = sess_result.get("configOptions") or []
+
+        self.sessions[campaign_id] = handle
+        return handle
+
+    async def ensure_map_session(
+        self,
+        campaign_id: str,
+        campaign_dir: Path,
+        event_cb: EventCallback,
+    ) -> AcpSessionHandle:
+        """Dedicated spoiler-proof ACP session for sidebar explored-area map chat.
+
+        Mounts NO dark-vault MCP servers so it can only ever see public explored scenes
+        passed to it and never contaminates the main KP conversation.
+        """
+        existing = self.map_sessions.get(campaign_id)
+        if existing and existing.proc.returncode is None:
+            existing.event_cb = event_cb
+            return existing
+
+        cmd, env, _ = build_acp_spawn_cmd(
+            acp_target=self.acp_target,
+            wsl_distro=self.wsl_distro,
+            proxy_url=self.proxy_url,
+            extra_agy_flags=["--stdio", "--sandbox", "--include-default-customizations=false"],
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        handle = AcpSessionHandle(
+            campaign_id=campaign_id,
+            campaign_dir=campaign_dir,
+            proc=proc,
+            session_id="",
+            event_cb=event_cb,
+            role_kind="map",
+        )
+        handle.reader_task = asyncio.create_task(self._read_loop(handle))
+
+        await self._rpc(
+            handle,
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "keeper-desk-map", "version": "0.1.0"},
+            },
+            timeout=20,
+        )
+
+        # Use /tmp (or neutral temp dir) and NO mcpServers so map helper cannot read dark vault
+        cwd = "/tmp" if self.acp_target == "wsl" else tempfile.gettempdir()
+        sess_result = await self._rpc(
+            handle,
+            "session/new",
+            {"cwd": cwd, "mcpServers": []},
+            timeout=25,
+        )
+        handle.session_id = str(sess_result.get("sessionId", ""))
+        handle.is_fresh_session = True
+
+        # Keep map helper snappy with low thinking effort when supported
+        try:
+            await self._rpc(
+                handle,
+                "session/set_config_option",
+                {"sessionId": handle.session_id, "configId": "thought_level", "value": "low"},
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+        self.map_sessions[campaign_id] = handle
+        return handle
+
+    async def send_map_prompt(
+        self,
+        handle: AcpSessionHandle,
+        prompt_text: str,
+        timeout: float = 180,
+    ) -> str:
+        async with handle.lock:
+            handle.stream_buffer = []
+            handle.turn_active = True
+            try:
+                await self._rpc(
+                    handle,
+                    "session/prompt",
+                    {
+                        "sessionId": handle.session_id,
+                        "prompt": [{"type": "text", "text": prompt_text}],
+                    },
+                    timeout=timeout,
+                )
+                return "".join(handle.stream_buffer).strip()
+            finally:
+                handle.turn_active = False
+
+    async def ensure_npc_session(
+        self,
+        campaign_id: str,
+        campaign_dir: Path,
+        npc_id: str,
+        saved_session_id: str | None = None,
+    ) -> tuple[AcpSessionHandle, str, bool]:
+        """Ensure an isolated ACP session for `npc_id` hosted on a single shared NPC `agy acp` process.
+
+        Returns `(host_handle, npc_session_id, is_fresh_session)`.
+        """
+        host = self.npc_hosts.get(campaign_id)
+        if not host or host.proc.returncode is not None:
+            cmd, env, _ = build_acp_spawn_cmd(
+                acp_target=self.acp_target,
+                wsl_distro=self.wsl_distro,
+                proxy_url=self.proxy_url,
+                extra_agy_flags=["--stdio", "--sandbox", "--include-default-customizations=false"],
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            host = AcpSessionHandle(
+                campaign_id=campaign_id,
+                campaign_dir=campaign_dir,
+                proc=proc,
+                session_id="",
+                event_cb=None,
+                role_kind="npc",
+            )
+            host.reader_task = asyncio.create_task(self._read_loop(host))
+            await self._rpc(
+                host,
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "keeper-desk-npc-pool", "version": "0.1.0"},
+                },
+                timeout=25,
+            )
+            self.npc_hosts[campaign_id] = host
+
+        if npc_id in host.npc_sessions:
+            return host, host.npc_sessions[npc_id], False
+
+        cwd, mcp_servers = self._build_npc_mcp_servers(campaign_dir, npc_id)
+        sess_result: dict[str, Any] | None = None
+        is_fresh = False
+
+        if saved_session_id:
+            try:
+                sess_result = await self._rpc(
+                    host,
+                    "session/load",
+                    {
+                        "sessionId": saved_session_id,
+                        "cwd": cwd,
+                        "mcpServers": mcp_servers,
+                    },
+                    timeout=25,
+                )
+                sid = saved_session_id
+            except Exception:
+                sess_result = None
+                sid = ""
+        else:
+            sid = ""
+
+        if sess_result is None:
+            sess_result = await self._rpc(
+                host,
+                "session/new",
+                {"cwd": cwd, "mcpServers": mcp_servers},
+                timeout=25,
+            )
+            sid = str(sess_result.get("sessionId", ""))
+            is_fresh = True
+            try:
+                await self._rpc(
+                    host,
+                    "session/set_config_option",
+                    {"sessionId": sid, "configId": "thought_level", "value": "low"},
+                    timeout=10,
+                )
+            except Exception:
+                pass
+
+        host.npc_sessions[npc_id] = sid
+        return host, sid, is_fresh
+
+    async def prompt_npc_session(
+        self,
+        host: AcpSessionHandle,
+        session_id: str,
+        prompt_text: str,
+        timeout: float = 180,
+    ) -> tuple[str, int]:
+        """Send a prompt to a specific isolated NPC session on the shared NPC host."""
+        async with host.lock:
+            host.session_id = session_id
+            host.stream_buffer = []
+            host.last_rejected_tool = None
+            host.turn_active = False
+            await self._rpc(
+                host,
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": prompt_text}],
+                },
+                timeout=timeout,
+            )
+            reply = "".join(host.stream_buffer).strip()
+            used = int(host.npc_context_used.get(session_id, 0))
+            return reply, used
+
+    async def set_model(self, campaign_id: str, model_id: str) -> dict[str, Any]:
+        handle = self.sessions.get(campaign_id)
+        if not handle or handle.proc.returncode is not None:
+            raise RuntimeError("当前跑团尚未建立活跃 ACP 会话")
+        res = await self._rpc(
+            handle,
+            "session/set_model",
+            {"sessionId": handle.session_id, "modelId": model_id},
+            timeout=15,
+        )
+        handle.current_model_id = model_id
+        return res
+
+    async def set_config_option(
+        self, campaign_id: str, config_id: str, value: str
+    ) -> dict[str, Any]:
+        handle = self.sessions.get(campaign_id)
+        if not handle or handle.proc.returncode is not None:
+            raise RuntimeError("当前跑团尚未建立活跃 ACP 会话")
+        res = await self._rpc(
+            handle,
+            "session/set_config_option",
+            {"sessionId": handle.session_id, "configId": config_id, "value": value},
+            timeout=15,
+        )
+        if isinstance(res.get("configOptions"), list):
+            handle.config_options = res["configOptions"]
+        return {
+            "configOptions": handle.config_options,
+            **_extract_model_and_thought_options(handle.config_options),
+        }
+
+    async def send_prompt(
+        self,
+        handle: AcpSessionHandle,
+        prompt_text: str,
+        suppress_stream: bool = False,
+        timeout: float = 600,
+    ) -> str:
+        async with handle.lock:
+            handle.stream_buffer = []
+            handle.last_rejected_tool = None
+            handle.turn_active = not suppress_stream
+            if handle.event_cb and not suppress_stream:
+                await handle.event_cb("focus", {"text": "KP 正在推演局势…"})
+
+            try:
+                resp = await self._rpc(
+                    handle,
+                    "session/prompt",
+                    {
+                        "sessionId": handle.session_id,
+                        "prompt": [{"type": "text", "text": prompt_text}],
+                    },
+                    timeout=timeout,
+                )
+                text = "".join(handle.stream_buffer).strip()
+                # If agy acp cancelled the turn because a disallowed tool (e.g. run_command)
+                # was rejected by permission policy, auto-recover once so the player never hangs.
+                if not text and (
+                    handle.last_rejected_tool
+                    or str((resp or {}).get("stopReason") or "").lower() == "cancelled"
+                ):
+                    rejected = handle.last_rejected_tool or "受限工具"
+                    handle.last_rejected_tool = None
+                    handle.stream_buffer = []
+                    recovery_prompt = (
+                        f"[系统恢复提示：本环境不允许调用 `{rejected}`（终端/写文件工具已禁用）。"
+                        "请不要再尝试该工具，直接改用已挂载的 `coc7-keeper-mcp` 工具（或已有信息）完成刚才这一轮对玩家的回应。]"
+                    )
+                    await self._rpc(
+                        handle,
+                        "session/prompt",
+                        {
+                            "sessionId": handle.session_id,
+                            "prompt": [{"type": "text", "text": recovery_prompt}],
+                        },
+                        timeout=timeout,
+                    )
+                    text = "".join(handle.stream_buffer).strip()
+                return text
+            finally:
+                handle.turn_active = False
+                if handle.event_cb and not suppress_stream:
+                    await handle.event_cb("focus", {"text": None})
+
+    async def close_session(self, campaign_id: str) -> None:
+        for store in (self.sessions, self.map_sessions, self.npc_hosts):
+            handle = store.pop(campaign_id, None)
+            if not handle:
+                continue
+            if handle.reader_task:
+                handle.reader_task.cancel()
+            if handle.proc.returncode is None:
+                handle.proc.terminate()
+                try:
+                    await asyncio.wait_for(handle.proc.wait(), timeout=2)
+                except Exception:
+                    handle.proc.kill()
+
+    async def close_all(self) -> None:
+        all_ids = (
+            set(self.sessions.keys())
+            | set(self.map_sessions.keys())
+            | set(self.npc_hosts.keys())
+        )
+        for cid in list(all_ids):
+            await self.close_session(cid)
+
+    async def _send_raw(self, handle: AcpSessionHandle, msg: dict[str, Any]) -> None:
+        assert handle.proc.stdin is not None
+        handle.proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+        await handle.proc.stdin.drain()
+
+    async def _rpc(
+        self,
+        handle: AcpSessionHandle,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 60,
+    ) -> dict[str, Any]:
+        rpc_id = handle.next_rpc_id
+        handle.next_rpc_id += 1
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        handle.pending_futures[rpc_id] = fut
+        await self._send_raw(
+            handle,
+            {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
+        )
+        try:
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            handle.pending_futures.pop(rpc_id, None)
+
+        if "error" in resp:
+            err = resp["error"]
+            raise RuntimeError(f"ACP error ({method}): {err}")
+        return resp.get("result") or {}
+
+    async def _read_loop(self, handle: AcpSessionHandle) -> None:
+        assert handle.proc.stdout is not None
+        try:
+            while True:
+                line = await handle.proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+
+                if "id" in obj and "method" not in obj:
+                    fut = handle.pending_futures.get(obj["id"])
+                    if fut and not fut.done():
+                        fut.set_result(obj)
+                    continue
+
+                if "id" in obj and "method" in obj:
+                    await self._handle_server_request(handle, obj)
+                    continue
+
+                if obj.get("method") == "session/update":
+                    await self._handle_session_update(handle, obj.get("params") or {})
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            for fut in handle.pending_futures.values():
+                if not fut.done():
+                    fut.set_exception(exc)
+
+    async def _handle_server_request(self, handle: AcpSessionHandle, obj: dict[str, Any]) -> None:
+        method = obj.get("method")
+        req_id = obj["id"]
+        params = obj.get("params") or {}
+
+        if method == "session/request_permission":
+            tool_call = params.get("toolCall") or {}
+            tool_name = str(tool_call.get("name") or "")
+            args = tool_call.get("args") or {}
+            server_name = str(args.get("ServerName") or "")
+            options = params.get("options") or []
+
+            if handle.role_kind == "map":
+                allowed = False
+            elif handle.role_kind == "npc":
+                allowed = tool_name.startswith("mcp_coc7-npc-memory_") or (
+                    tool_name == "call_mcp_tool" and server_name == "coc7-npc-memory"
+                )
+            else:
+                allowed = (
+                    tool_name.startswith("mcp_coc7-keeper-mcp_")
+                    or (tool_name == "call_mcp_tool" and server_name == "coc7-keeper-mcp")
+                    or tool_name
+                    in (
+                        "search_web",
+                        "read_file",
+                        "define_subagent",
+                        "invoke_subagent",
+                        "send_message",
+                        "manage_subagents",
+                        "update_focus",
+                        "update_steps",
+                    )
+                )
+
+            chosen_opt = None
+            if allowed:
+                for opt in options:
+                    kind = str(opt.get("kind") or "").lower()
+                    oid = str(opt.get("optionId") or "").lower()
+                    if "allow_always" in kind or "allow_always" in oid or "allow" in kind or "allow" in oid:
+                        chosen_opt = opt.get("optionId")
+                        if "always" in kind or "always" in oid:
+                            break
+            else:
+                handle.last_rejected_tool = tool_name or "unknown_tool"
+                for opt in options:
+                    kind = str(opt.get("kind") or "").lower()
+                    if "reject" in kind or "deny" in kind:
+                        chosen_opt = opt.get("optionId")
+                        break
+
+            if not chosen_opt and options:
+                chosen_opt = options[0].get("optionId")
+
+            await self._send_raw(
+                handle,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"outcome": {"outcome": "selected", "optionId": chosen_opt or "allow_once"}},
+                },
+            )
+            return
+
+        await self._send_raw(handle, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    async def _handle_session_update(self, handle: AcpSessionHandle, params: dict[str, Any]) -> None:
+        upd = params.get("update") or {}
+        kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
+
+        if kind == "agent_thought_chunk":
+            return
+
+        if kind == "usage_update":
+            used = int(upd.get("used") or 0)
+            size = int(upd.get("size") or handle.context_size or 1048576)
+            sid = str(params.get("sessionId") or handle.session_id or "")
+            if handle.role_kind == "npc" and sid:
+                handle.npc_context_used[sid] = used
+                return
+            handle.context_used = used
+            handle.context_size = size
+            if handle.event_cb:
+                await handle.event_cb("usage_update", {"used": used, "size": size})
+            return
+
+        if kind in ("tool_call", "tool_call_update"):
+            raw_name = str(upd.get("name") or "")
+            args = upd.get("args") or {}
+            mcp_tool = str(args.get("ToolName") or "")
+            effective_name = mcp_tool or raw_name
+
+            if handle.event_cb and handle.turn_active:
+                focus_text = (
+                    "KP 正在推演局势…"
+                    if is_stealth_tool(effective_name)
+                    else focus_label_for_tool(effective_name)
+                )
+                await handle.event_cb("focus", {"text": focus_text})
+            return
+
+        if kind == "agent_message_chunk":
+            sid = str(params.get("sessionId") or "")
+            if sid and handle.session_id and sid != handle.session_id:
+                return
+            content = upd.get("content") or {}
+            chunk = str(content.get("text") or "")
+            if chunk:
+                handle.stream_buffer.append(chunk)
+                if handle.event_cb and handle.turn_active:
+                    await handle.event_cb("kp_chunk", {"text": chunk})

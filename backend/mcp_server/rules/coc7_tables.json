@@ -1,0 +1,156 @@
+{
+  "skills": [
+    {"name": "会计", "en": "Accounting", "category": "学术", "base": 5},
+    {"name": "人类学", "en": "Anthropology", "category": "学术", "base": 1},
+    {"name": "估价", "en": "Appraise", "category": "调查", "base": 5},
+    {"name": "考古学", "en": "Archaeology", "category": "学术", "base": 1},
+    {"name": "魅惑", "en": "Charm", "category": "交涉", "base": 15},
+    {"name": "攀爬", "en": "Climb", "category": "行动", "base": 20},
+    {"name": "信用评级", "en": "Credit Rating", "category": "交涉", "base": 0},
+    {"name": "克苏鲁神话", "en": "Cthulhu Mythos", "category": "学术", "base": 0},
+    {"name": "乔装", "en": "Disguise", "category": "交涉", "base": 5},
+    {"name": "闪避", "en": "Dodge", "category": "行动", "base": "DEX/2"},
+    {"name": "驾驶", "en": "Drive Auto", "category": "行动", "base": 20},
+    {"name": "电气维修", "en": "Elec Repair", "category": "行动", "base": 10},
+    {"name": "话术", "en": "Fast Talk", "category": "交涉", "base": 5},
+    {"name": "斗殴", "en": "Fighting (Brawl)", "category": "战斗", "base": 25},
+    {"name": "手枪", "en": "Firearms (Handgun)", "category": "战斗", "base": 20},
+    {"name": "步枪/霰弹枪", "en": "Firearms (Rifle/Shotgun)", "category": "战斗", "base": 25},
+    {"name": "急救", "en": "First Aid", "category": "行动", "base": 30},
+    {"name": "历史", "en": "History", "category": "学术", "base": 5},
+    {"name": "恐吓", "en": "Intimidate", "category": "交涉", "base": 15},
+    {"name": "跳跃", "en": "Jump", "category": "行动", "base": 20},
+    {"name": "母语", "en": "Language (Own)", "category": "学术", "base": "EDU"},
+    {"name": "外语", "en": "Language (Other)", "category": "学术", "base": 1},
+    {"name": "法律", "en": "Law", "category": "学术", "base": 5},
+    {"name": "图书馆使用", "en": "Library Use", "category": "调查", "base": 20},
+    {"name": "聆听", "en": "Listen", "category": "调查", "base": 20},
+    {"name": "锁匠", "en": "Locksmith", "category": "行动", "base": 1},
+    {"name": "机械维修", "en": "Mech Repair", "category": "行动", "base": 10},
+    {"name": "医学", "en": "Medicine", "category": "学术", "base": 1},
+    {"name": "博物学", "en": "Natural World", "category": "学术", "base": 10},
+    {"name": "导航", "en": "Navigate", "category": "行动", "base": 10},
+    {"name": "神秘学", "en": "Occult", "category": "学术", "base": 5},
+    {"name": "操作重型机械", "en": "Op. Hv. Machine", "category": "行动", "base": 1},
+    {"name": "说服", "en": "Persuade", "category": "交涉", "base": 10},
+    {"name": "精神分析", "en": "Psychoanalysis", "category": "学术", "base": 1},
+    {"name": "心理学", "en": "Psychology", "category": "交涉", "base": 10},
+    {"name": "骑术", "en": "Ride", "category": "行动", "base": 5},
+    {"name": "科学", "en": "Science", "category": "学术", "base": 1},
+    {"name": "妙手", "en": "Sleight of Hand", "category": "行动", "base": 10},
+    {"name": "侦查", "en": "Spot Hidden", "category": "调查", "base": 25},
+    {"name": "潜行", "en": "Stealth", "category": "行动", "base": 20},
+    {"name": "生存", "en": "Survival", "category": "行动", "base": 10},
+    {"name": "游泳", "en": "Swim", "category": "行动", "base": 20},
+    {"name": "投掷", "en": "Throw", "category": "战斗", "base": 20},
+    {"name": "追踪", "en": "Track", "category": "调查", "base": 10}
+  ],
+  "occupations": [
+    {
+      "name": "记者",
+      "points_formula": "EDU*4",
+      "credit_range": [9, 30],
+      "skills": ["艺术与手艺（摄影）", "历史", "图书馆使用", "母语", "心理学", "话术", "说服", "任选一项个人专长"]
+    },
+    {
+      "name": "私家侦探",
+      "points_formula": "EDU*2 + max(STR,DEX)*2",
+      "credit_range": [9, 30],
+      "skills": ["艺术与手艺（摄影）", "乔装", "法律", "图书馆使用", "心理学", "侦查", "锁匠", "说服"]
+    },
+    {
+      "name": "医生",
+      "points_formula": "EDU*4",
+      "credit_range": [30, 80],
+      "skills": ["急救", "外语（拉丁语）", "医学", "心理学", "科学（生物学）", "科学（药学）", "任选两项学术或个人技能"]
+    },
+    {
+      "name": "大学教授",
+      "points_formula": "EDU*4",
+      "credit_range": [20, 70],
+      "skills": ["图书馆使用", "外语", "母语", "心理学", "任选四项学术领域技能"]
+    },
+    {
+      "name": "警探",
+      "points_formula": "EDU*2 + max(STR,DEX)*2",
+      "credit_range": [20, 50],
+      "skills": ["乔装", "手枪", "法律", "聆听", "心理学", "侦查", "恐吓", "说服"]
+    },
+    {
+      "name": "古董商",
+      "points_formula": "EDU*4",
+      "credit_range": [30, 70],
+      "skills": ["估价", "艺术与手艺", "历史", "图书馆使用", "外语", "侦查", "说服", "话术"]
+    },
+    {
+      "name": "作家",
+      "points_formula": "EDU*4",
+      "credit_range": [9, 30],
+      "skills": ["艺术与手艺（文学）", "历史", "图书馆使用", "博物学", "神秘学", "外语", "母语", "心理学"]
+    },
+    {
+      "name": "律师",
+      "points_formula": "EDU*4",
+      "credit_range": [30, 80],
+      "skills": ["会计", "法律", "图书馆使用", "心理学", "说服", "话术", "任选两项技能"]
+    },
+    {
+      "name": "工程师",
+      "points_formula": "EDU*4",
+      "credit_range": [30, 60],
+      "skills": ["艺术与手艺（制图）", "电气维修", "图书馆使用", "机械维修", "操作重型机械", "科学（工程学）", "科学（物理学）", "任选一项技能"]
+    },
+    {
+      "name": "图书馆员",
+      "points_formula": "EDU*4",
+      "credit_range": [9, 35],
+      "skills": ["会计", "图书馆使用", "外语", "母语", "历史", "神秘学", "任选两项个人技能"]
+    }
+  ],
+  "bouts_of_madness_realtime": [
+    {"roll": 1, "name": "失忆", "effect": "忘记自上次到达安全场所之后发生的一切，持续 1d10 轮。"},
+    {"roll": 2, "name": "假性残疾", "effect": "陷入心因性失明、失聪或肢体麻痹，持续 1d10 轮。"},
+    {"roll": 3, "name": "暴力倾向", "effect": "被失控的怒火支配，无差别攻击周围的敌人或同伴，持续 1d10 轮。"},
+    {"roll": 4, "name": "偏执妄想", "effect": "坚信所有人都在针对自己、没人值得信任、处处有监视，持续 1d10 轮。"},
+    {"roll": 5, "name": "人际依赖", "effect": "将现场某人错认为自己背景中的重要之人并极力依附或保护对方，持续 1d10 轮。"},
+    {"roll": 6, "name": "昏厥", "effect": "当场晕厥倒地，持续 1d10 轮后苏醒。"},
+    {"roll": 7, "name": "逃避行为", "effect": "不顾一切远离恐惧源，用尽一切手段疯狂逃离现场，持续 1d10 轮。"},
+    {"roll": 8, "name": "歇斯底里", "effect": "大笑、哭嚎、尖叫或陷入无法自控的情绪崩溃，持续 1d10 轮。"},
+    {"roll": 9, "name": "恐惧症发作", "effect": "获得一项新的恐惧症，在持续 1d10 轮内即使恐惧源不在眼前也会产生幻觉。"},
+    {"roll": 10, "name": "躁狂症发作", "effect": "获得一项新的躁狂症，在持续 1d10 轮内无法抑制地沉迷于该冲动行为。"}
+  ],
+  "bouts_of_madness_summary": [
+    {"roll": 1, "name": "失忆（总结）", "effect": "清醒过来时发现自己身处陌生之地，对过去 1d10 小时毫无印象。"},
+    {"roll": 2, "name": "被窃（总结）", "effect": "1d10 小时后恢复清醒，未受重伤，但身上的钱财或随身贵重物品不翼而飞。"},
+    {"roll": 3, "name": "遍体鳞伤（总结）", "effect": "1d10 小时后醒来浑身淤青划伤，体力降至当前一半（不造成重伤）。"},
+    {"roll": 4, "name": "暴力行径（总结）", "effect": "经历一段充满暴力与破坏的失控时间，醒来时双手沾染血迹或尘土。"},
+    {"roll": 5, "name": "信念扭曲（总结）", "effect": "你的思想信念在极端惊恐下发生剧烈偏执化，KP 可改写该背景条目。"},
+    {"roll": 6, "name": "寻觅重要之人（总结）", "effect": "醒来时发现自己不顾一切奔波了 1d10 小时，只为寻找或确认重要之人的安危。"},
+    {"roll": 7, "name": "收容拘留（总结）", "effect": "在警局拘留室或精神病院病房中醒来，渐渐回想起导致被收容的异常举动。"},
+    {"roll": 8, "name": "仓皇出逃（总结）", "effect": "醒来时发现自己正坐在远离现场的火车、船只或公路边。"},
+    {"roll": 9, "name": "恐惧症（总结）", "effect": "获得一项持续的恐惧症，并在 1d10 小时后于采取防范措施的状态下醒来。"},
+    {"roll": 10, "name": "躁狂症（总结）", "effect": "获得一项持续的躁狂症，并在 1d10 小时后沉迷于某种怪癖行为时醒来。"}
+  ],
+  "phobias": [
+    "幽闭恐惧症（对狭窄封闭空间极度恐慌）",
+    "深水/溺水恐惧症（害怕开阔或浑浊水域）",
+    "黑暗恐惧症（无法忍受无光环境）",
+    "尖锐/金属响声恐惧症（听到金属摩擦或钟声便浑身战栗）",
+    "尸体恐惧症（无法直视尸身或墓葬）",
+    "失明/浓雾恐惧症（视线受阻时产生强烈窒息感）",
+    "人群恐惧症（在陌生人聚集处极度不安）",
+    "血液恐惧症（见到血迹会头晕反胃）",
+    "孤立恐惧症（独处时坚信暗处有东西注视自己）",
+    "机械与钟表恐惧症（对规律滴答声或运转机械产生幻听）"
+  ],
+  "manias": [
+    "计数癖（强迫性清点门窗、台阶、账目或呼吸次数）",
+    "洁癖与擦拭癖（不断擦洗双手或物件以清除并不存在的污渍）",
+    "记录强迫症（必须把听到的每句话、每个时间点逐字记下）",
+    "囤积证物癖（拒绝丢弃任何废纸、碎屑或无用物件）",
+    "点灯癖（无法忍受熄灯，执意点亮身边一切光源）",
+    "反复检查门锁癖（必须每隔片刻确认门窗插销是否关牢）",
+    "自言自语癖（低声重复刚刚听到的地名或人名）",
+    "怀疑涂改癖（执意核对所有印刷文字与数字，坚信有人暗中篡改）"
+  ]
+}

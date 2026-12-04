@@ -1,0 +1,195 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn pick_local_port() -> u16 {
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 8765)) {
+        drop(listener);
+        return 8765;
+    }
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            return addr.port();
+        }
+    }
+    8765
+}
+
+fn standard_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("KeeperDesk");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("KeeperDesk");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("KeeperDesk");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("keeper-desk");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("keeper-desk");
+        }
+    }
+    PathBuf::from("KeeperDeskData")
+}
+
+fn locate_sidecar_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        dir.join("keeper-backend.exe"),
+        dir.join("binaries").join("keeper-backend.exe"),
+    ];
+
+    #[cfg(not(target_os = "windows"))]
+    let candidates = [
+        dir.join("keeper-backend"),
+        dir.join("binaries").join("keeper-backend"),
+    ];
+
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+
+    // Fallback: scan directory for `keeper-backend-*` (dev mode)
+    for scan_dir in [dir.to_path_buf(), dir.join("binaries")] {
+        if let Ok(entries) = std::fs::read_dir(scan_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("keeper-backend") && entry.path().is_file() {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_backend(port: u16, max_wait: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+fn spawn_sidecar(port: u16, data_dir: &PathBuf) -> Option<Child> {
+    let bin = locate_sidecar_binary()?;
+    let _ = std::fs::create_dir_all(data_dir);
+
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--data-dir",
+        &data_dir.to_string_lossy(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd.spawn().ok()
+}
+
+fn main() {
+    let port = pick_local_port();
+    let data_dir = standard_data_dir();
+    let sidecar_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let sidecar_for_setup = Arc::clone(&sidecar_child);
+    let sidecar_for_exit = Arc::clone(&sidecar_child);
+
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            if let Some(child) = spawn_sidecar(port, &data_dir) {
+                if let Ok(mut guard) = sidecar_for_setup.lock() {
+                    *guard = Some(child);
+                }
+                wait_for_backend(port, Duration::from_secs(20));
+            }
+
+            let init_js = format!(
+                "window.__KEEPER_API_BASE__ = 'http://127.0.0.1:{port}';"
+            );
+
+            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Keeper Desk · CoC 7e")
+                .inner_size(1400.0, 900.0)
+                .min_inner_size(1024.0, 680.0)
+                .center()
+                .initialization_script(&init_js);
+
+            if let Some(icon) = app.default_window_icon() {
+                builder = builder.icon(icon.clone())?;
+            }
+
+            builder.build()?;
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Failed to build Keeper Desk desktop app");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Ok(mut guard) = sidecar_for_exit.lock() {
+                if let Some(mut child) = guard.take() {
+                    let pid = child.id();
+                    #[cfg(windows)]
+                    {
+                        let mut tk = Command::new("taskkill");
+                        tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW);
+                        let _ = tk.status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    });
+}

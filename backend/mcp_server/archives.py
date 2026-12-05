@@ -415,6 +415,35 @@ def _extract_plot_section(full_text: str, max_len: int = 420) -> str:
     return clean_text(text, max_len=max_len)
 
 
+_NON_STORY_TITLE_RE = re.compile(
+    r"(\blist\s+of\b|\(film\)|\(movie\)|\(tv\b|\(episode\)|\(comic|\(series\)|"
+    r"\banthology\b|\bcollection\b|\bmagazine\b|列表|电影|电视剧|漫画|杂志)",
+    re.IGNORECASE,
+)
+_STORY_LEAD_OK_RE = re.compile(
+    r"(short\s+story|novella|novelette|science\s+fiction|speculative\s+fiction|weird\s+fiction|"
+    r"horror\s+story|story\s+by|科幻短篇|科幻小说|中篇小说|短篇小说)",
+    re.IGNORECASE,
+)
+_STORY_LEAD_BAD_RE = re.compile(
+    r"(comic\s+book|crossover\s+storyline|limited\s+series|is\s+a\s+\d{4}\s+.*film|"
+    r"television\s+episode|statistical\s+hypothesis|probability\s+distribution|research\s+design|"
+    r"short\s+story\s+collection|collection\s+of\s+(?:science\s+fiction|short)\s+stories|is\s+an?\s+anthology)",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_scifi_story(title: str, full_extract: str) -> bool:
+    if not title or _NON_STORY_TITLE_RE.search(title):
+        return False
+    lead = clean_text(full_extract, max_len=420)
+    if len(lead) < 40:
+        return False
+    if _STORY_LEAD_BAD_RE.search(lead):
+        return False
+    return bool(_STORY_LEAD_OK_RE.search(lead))
+
+
 def sample_scifi_sparks_live(
     count: int = 3,
     topic_hint: str = "",
@@ -429,59 +458,77 @@ def sample_scifi_sparks_live(
     host = "zh.wikipedia.org" if use_zh else "en.wikipedia.org"
 
     if use_zh:
-        search_q = f'"科幻" {hint} -列表 -电影'
-        offset = random.randint(0, 60)
+        search_q = f'deepcat:"科幻小说" {hint} -intitle:列表 -intitle:电影'
+        offset = random.randint(0, 30)
     else:
-        base_q = '"is a science fiction short story" OR "is a science fiction novella" "Plot" -list'
+        base_q = 'deepcat:"Science fiction short stories" -intitle:"List of"'
         search_q = f"{base_q} {hint}" if hint else base_q
-        offset = random.randint(0, 80) if hint else random.randint(15, 1400)
+        offset = random.randint(0, 60) if hint else random.randint(0, 1400)
 
     def _run(client: httpx.Client) -> list[dict[str, str]]:
-        # Step 1: search for candidate pages
-        sr_limit = min(20, max(8, target_n * 3))
-        r = client.get(
-            f"https://{host}/w/api.php",
-            params={
-                "action": "query",
-                "list": "search",
-                "srsearch": search_q,
-                "srlimit": sr_limit,
-                "sroffset": offset,
-                "format": "json",
-            },
-        )
-        r.raise_for_status()
-        hits = (r.json().get("query") or {}).get("search") or []
-        if not hits and offset > 0:
-            # Fallback to offset 0 if topic_hint narrowed the pool
+        # Pull from two independent random offsets to prevent single-author clustering in Wikipedia deepcat results
+        if hint or use_zh:
+            offsets = [offset]
+        else:
+            o1 = random.randint(0, 1650)
+            o2 = (o1 + random.randint(250, 900)) % 1700
+            offsets = [o1, o2]
+
+        hits: list[dict[str, Any]] = []
+        seen_pids: set[int] = set()
+        per_batch = min(20, max(10, target_n * 3))
+        for off in offsets:
             r = client.get(
                 f"https://{host}/w/api.php",
                 params={
                     "action": "query",
                     "list": "search",
                     "srsearch": search_q,
-                    "srlimit": sr_limit,
+                    "srlimit": per_batch,
+                    "sroffset": off,
+                    "format": "json",
+                },
+            )
+            r.raise_for_status()
+            for h in (r.json().get("query") or {}).get("search") or []:
+                pid = int(h.get("pageid") or 0)
+                if pid and pid not in seen_pids:
+                    seen_pids.add(pid)
+                    hits.append(h)
+
+        if len(hits) < target_n and offsets[0] > 0:
+            r = client.get(
+                f"https://{host}/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": search_q,
+                    "srlimit": 20,
                     "sroffset": 0,
                     "format": "json",
                 },
             )
             r.raise_for_status()
-            hits = (r.json().get("query") or {}).get("search") or []
+            for h in (r.json().get("query") or {}).get("search") or []:
+                pid = int(h.get("pageid") or 0)
+                if pid and pid not in seen_pids:
+                    seen_pids.add(pid)
+                    hits.append(h)
 
         candidates: list[dict[str, Any]] = []
         for h in hits:
             title = str(h.get("title") or "").strip()
-            low_t = title.lower()
-            if not title or "(film)" in low_t or "list of " in low_t or "列表" in title:
+            if not title or _NON_STORY_TITLE_RE.search(title):
                 continue
             if _norm_title(title) in excluded:
                 continue
             candidates.append(h)
 
         random.shuffle(candidates)
-        chosen = candidates[:target_n]
         results: list[dict[str, str]] = []
-        for h in chosen:
+        for h in candidates:
+            if len(results) >= target_n:
+                break
             pid = str(h["pageid"])
             r2 = client.get(
                 f"https://{host}/w/api.php",
@@ -491,7 +538,7 @@ def sample_scifi_sparks_live(
                     "prop": "extracts",
                     "explaintext": 1,
                     "exsectionformat": "plain",
-                    "exchars": 1600,
+                    "exchars": 1800,
                     "format": "json",
                 },
             )
@@ -499,10 +546,11 @@ def sample_scifi_sparks_live(
             pages = (r2.json().get("query") or {}).get("pages") or {}
             page = next(iter(pages.values()), {})
             title = clean_text(page.get("title") or h.get("title"), max_len=120)
-            plot = _extract_plot_section(page.get("extract") or "", max_len=420)
+            full_ext = str(page.get("extract") or "")
+            if not _is_valid_scifi_story(title, full_ext):
+                continue
+            plot = _extract_plot_section(full_ext, max_len=420)
             if not plot:
-                plot = clean_text(h.get("snippet"), max_len=280)
-            if not title or not plot:
                 continue
             results.append(
                 {
@@ -552,7 +600,63 @@ def _structured_history_path(history_file: Path) -> Path:
     return history_file.with_suffix(".json")
 
 
-def read_structured_history(history_file: Path, max_recent: int = 8) -> dict[str, Any]:
+def _scan_sibling_campaigns_for_avoidance(
+    history_file: Path,
+    exclude_campaign_id: str = "",
+) -> list[dict[str, str]]:
+    """Auto-scan existing local campaign saves so older campaigns without history.json entries are still avoided."""
+    import sqlite3
+
+    root = history_file.parent
+    if not root.exists():
+        return []
+    found: list[dict[str, str]] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not child.is_dir() or child.name == exclude_campaign_id:
+            continue
+        db_file = child / ".internal" / "state.db"
+        if not db_file.exists():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+            row = conn.execute("SELECT value_json FROM kv_state WHERE key='campaign_meta'").fetchone()
+            truth_row = conn.execute("SELECT value_json FROM kv_state WHERE key='truth_archive'").fetchone()
+            conn.close()
+            if not row:
+                continue
+            meta = json.loads(row[0])
+            if meta.get("status") == "prequel":
+                continue
+            truth_preview = ""
+            if truth_row and truth_row[0]:
+                try:
+                    tv = json.loads(truth_row[0])
+                    truth_preview = clean_text(tv, max_len=160)
+                except Exception:
+                    truth_preview = clean_text(truth_row[0], max_len=160)
+            found.append(
+                {
+                    "campaignId": child.name,
+                    "title": str(meta.get("title") or ""),
+                    "era": str(meta.get("era") or ""),
+                    "location": str(meta.get("location") or ""),
+                    "realEventSeed": str(meta.get("realEventSeed") or ""),
+                    "archiveRegion": str(meta.get("archiveRegion") or ""),
+                    "truthExcerpt": truth_preview,
+                }
+            )
+            if len(found) >= 8:
+                break
+        except Exception:
+            continue
+    return found
+
+
+def read_structured_history(
+    history_file: Path,
+    max_recent: int = 8,
+    exclude_campaign_id: str = "",
+) -> dict[str, Any]:
     legacy_text = ""
     if history_file.exists():
         legacy_text = history_file.read_text(encoding="utf-8").strip()
@@ -568,19 +672,25 @@ def read_structured_history(history_file: Path, max_recent: int = 8) -> dict[str
         except Exception:
             records = []
 
+    sibling_saves = _scan_sibling_campaigns_for_avoidance(
+        history_file, exclude_campaign_id=exclude_campaign_id
+    )
     recent = records[-max_recent:]
     avoid_dimensions = {
-        "recent_regions": [r["region"] for r in recent if r.get("region")],
+        "recent_regions": [r["region"] for r in recent if r.get("region")]
+        + [s["era"] for s in sibling_saves if s.get("era")],
         "recent_decades": [r["decade"] for r in recent if r.get("decade")],
-        "recent_settings": [r["settingType"] for r in recent if r.get("settingType")],
+        "recent_settings": [r["settingType"] for r in recent if r.get("settingType")]
+        + [s["title"] for s in sibling_saves if s.get("title")],
         "recent_anomalies": [r["anomalyType"] for r in recent if r.get("anomalyType")],
         "recent_conflicts": [r["conflictStructure"] for r in recent if r.get("conflictStructure")],
         "used_spark_titles": [t for r in records for t in (r.get("sparkTitles") or []) if t],
     }
     return {
         "history": legacy_text,
-        "count": max(len(legacy_lines), len(records)),
+        "count": max(len(legacy_lines), len(records), len(sibling_saves)),
         "structured_records": recent,
+        "existing_local_campaigns": sibling_saves,
         "avoid_dimensions": avoid_dimensions,
     }
 

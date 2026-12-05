@@ -130,6 +130,7 @@ class ConnectionHub:
 
 
 hub = ConnectionHub()
+_prequel_inflight: set[str] = set()
 _briefing_inflight: set[str] = set()
 _compact_inflight: set[str] = set()
 _npc_compact_inflight: set[tuple[str, str]] = set()
@@ -594,7 +595,7 @@ async def list_campaigns():
 
 
 async def _ensure_opening_briefing(campaign_id: str) -> None:
-    if campaign_id in _briefing_inflight:
+    if campaign_id in _prequel_inflight or campaign_id in _briefing_inflight:
         return
     _briefing_inflight.add(campaign_id)
     try:
@@ -667,6 +668,7 @@ async def _run_prequel_background(
     archive_region: str = "any",
     use_scifi_sparks: bool = False,
 ) -> None:
+    _prequel_inflight.add(campaign_id)
     try:
         db = campaign_mgr.get_db(campaign_id)
         handle = await _ensure_campaign_session(campaign_id)
@@ -834,6 +836,8 @@ async def _run_prequel_background(
     except Exception as exc:
         err_msg = str(exc) or f"{type(exc).__name__}"
         await hub.broadcast(campaign_id, "prequel_error", {"message": err_msg})
+    finally:
+        _prequel_inflight.discard(campaign_id)
 
 
 @app.post("/api/campaigns")

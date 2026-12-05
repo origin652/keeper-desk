@@ -1519,7 +1519,13 @@ def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, 
 
 def test_scifi_sparks_opt_in_custom_count_and_one_shot_lock(tmp_path: Path, monkeypatch):
     from mcp_server import server as mcp_srv
-    from mcp_server.archives import _extract_plot_section
+    from mcp_server.archives import _extract_plot_section, _is_valid_scifi_story
+
+    # 0. Lead validator strictly rejects statistics, comics, westerns, and collections
+    assert _is_valid_scifi_story("Kurtosis", "Kurtosis refers to the tailedness of a probability distribution in statistics.") is False
+    assert _is_valid_scifi_story("Zero Hour", "Zero Hour is a comic book crossover storyline published by DC Comics.") is False
+    assert _is_valid_scifi_story("Playgrounds of the Mind", "Playgrounds of the Mind is a 1991 short story collection by Larry Niven.") is False
+    assert _is_valid_scifi_story("Think Like a Dinosaur", "Think Like a Dinosaur is a science fiction novelette by James Patrick Kelly.") is True
 
     # 1. Plot section extraction strips bibliographic intro
     sample_page = (

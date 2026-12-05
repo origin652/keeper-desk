@@ -348,12 +348,25 @@ def request_player_roll(
     - 只要玩家主动尝试观察细查（侦查/聆听/追踪等）、社交破防（说服/话术/魅惑/恐吓/信用——对方有防备、收了钱、怕惹祸或立场对立时必检，好扮演给奖励骰 `+1` 而非免检定）、体能潜行（攀爬/跳跃/潜行/妙手/锁匠等）、专业分析实操（医学/科学/会计/维修/急救等）或格斗冲突（斗殴/闪避/射击/combat_defense），先停在结果之前调用本工具交由玩家掷骰，失败按“代价/残缺信息/对方起疑”推演而非免检定。
     - 仅纯零风险日常行为（正常走路、拿明摆着的物件）免检定。
     - `reason` 必须简短客观，只说明当前检定对应哪一具体动作或状况，严禁在其中建议或暗示玩家下一步可以做什么。
+    - `allow_push`（孤注一掷，默认 `True`）：按 CoC 7e 规则，**常规主动技能检定**（说服/话术/恐吓/魅惑/侦查/图书馆使用/科学/医学/锁匠/机械维修/攀爬/潜行等）**务必保持 `allow_push=True`**，把是否冒更大风险加码重投的选择权留给玩家；**仅在**战斗检定（斗殴/闪避/射击）、理智检定（SC）、幸运检定、二次孤注一掷（`push_confirm`），或客观上无法靠加码行动重来的瞬时感知/纯脑内回忆（如灵感/知识）时才设 `allow_push=False`。
     - 若判定本次属于孤注一掷（Pushed Roll），必须传 `kind="push_confirm"`（并写清 `push_risk_warning`，系统会自动禁用烧幸运与二次孤注一掷）。
     - 调用后请结束本轮发言等待玩家掷骰（或玩家选择跳过直接输入新行动）。
     """
-    if kind == "push_confirm":
-        allow_luck = False
+    raw_sk = skill_name.strip()
+    sk_low = raw_sk.lower()
+    _non_pushable_skills = {
+        "幸运", "luck", "理智", "san", "sanity",
+        "斗殴", "闪避", "射击", "手枪", "步枪", "霰弹枪", "格斗", "近战",
+        "brawl", "dodge", "firearms", "handgun", "rifle", "shotgun",
+    }
+    if kind != "skill":
         allow_push = False
+    if kind in ("push_confirm", "sanity"):
+        allow_luck = False
+    if sk_low in _non_pushable_skills or any(sk_low.startswith(k) for k in ("斗殴", "射击", "格斗", "手枪", "步枪", "霰弹枪", "闪避")):
+        allow_push = False
+    if sk_low in ("幸运", "luck", "理智", "san", "sanity"):
+        allow_luck = False
     sheet = _get_sheet()
     skill_val = (
         int(sheet["vitals"]["san"])

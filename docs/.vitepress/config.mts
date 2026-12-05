@@ -80,7 +80,7 @@ export default defineConfig({
     sidebarMenuLabel: '目录',
     returnToTopLabel: '回到顶部',
     footer: {
-      message: '基于 MIT 许可证开源 · Call of Cthulhu 7th Edition 单人桌面跑团工作室',
+      message: '基于 MIT 许可证开源 · 友情链接：<a href="https://linux.do/" target="_blank" rel="noopener noreferrer">LINUX DO</a>',
       copyright: 'Copyright © 2026 origin652',
     },
   },

@@ -55,6 +55,7 @@ KP 按 CoC 7e 规则协助分配属性、执行年龄教育增强检定与职业
 
 ---
 
-## 开源许可
+## 社区与开源许可
 
-本项目基于 [MIT License](LICENSE) 开源。
+- 感谢并认可 [LINUX DO](https://linux.do/) 社区提供的开源分享与技术交流氛围。
+- 本项目基于 [MIT License](LICENSE) 开源。

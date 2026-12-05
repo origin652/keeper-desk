@@ -858,14 +858,16 @@ def update_investigator_sheet(
     backstory_updates: dict[str, str] | None = None,
     gear_add: list[str] | None = None,
     gear_remove: list[str] | None = None,
+    gear_update: dict[str, str] | None = None,
     stashed_add: list[dict[str, str]] | None = None,
     stashed_remove: list[str] | None = None,
+    stashed_update: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """更新调查员角色卡，并自动公式安全地写入明仓 `investigator.xlsx` 与推送前端实时刷新。
 
-    车卡阶段与跑团过程中（数值变动、拾取/消耗随身物品、或将大件/物资存放在旅店/马车/诊所等他处）均调用此工具：
-    - 随身携带物品用 `gear_add` / `gear_remove`；
-    - 存放在别处的物品用 `stashed_add=[{"item": "物品名", "location": "存放地点", "note": "可选备注"}]` 与 `stashed_remove=["物品名"]`（当玩家把随身物品放去别处或从别处取回时，同步增删两边）。
+    车卡阶段与跑团过程中（数值变动、拾取/消耗随身物品、物品损坏/部分消耗/数量增减，或将物资存放在他处）均调用此工具：
+    - 随身携带物品：新增/移除用 `gear_add` / `gear_remove`；**物品损坏、部分消耗、数量增减或状态改变时，用 `gear_update={"旧名称或唯一关键词": "新描述与数量/状态"}` 原位改写**（避免产生新旧重复条目）；
+    - 存放在别处的物品：新增/移除用 `stashed_add=[{"item": "物品名", "location": "存放地点", "note": "可选备注"}]` 与 `stashed_remove=["物品名"]`；原位改写存放物品的名称/数量/损坏状态或备注用 `stashed_update=[{"old_item": "旧名称或唯一关键词", "item": "新名称（可选）", "location": "新地点（可选）", "note": "新备注（可选）"}]`。
     """
     sheet = _get_sheet()
     if name is not None:
@@ -938,14 +940,85 @@ def update_investigator_sheet(
             else:
                 sheet.setdefault("backstory", []).append({"label": lbl, "value": txt})
 
+    def _find_gear_idx(items: list[str], query: str) -> int | None:
+        q = query.strip()
+        if not q:
+            return None
+        for idx, val in enumerate(items):
+            if val == q:
+                return idx
+        matches = [idx for idx, val in enumerate(items) if q in val]
+        return matches[0] if len(matches) == 1 else None
+
+    def _find_stashed_idx(items: list[dict[str, Any]], query: str) -> int | None:
+        q = query.strip()
+        if not q:
+            return None
+        for idx, obj in enumerate(items):
+            if str(obj.get("item") or "").strip() == q:
+                return idx
+        matches = [idx for idx, obj in enumerate(items) if q in str(obj.get("item") or "")]
+        return matches[0] if len(matches) == 1 else None
+
+    gear_list = list(sheet.get("gear") or [])
+    if gear_update:
+        for old_k, new_v in gear_update.items():
+            old_clean = str(old_k or "").strip()
+            new_clean = str(new_v or "").strip()
+            idx = _find_gear_idx(gear_list, old_clean)
+            if idx is not None:
+                if not new_clean:
+                    gear_list.pop(idx)
+                else:
+                    gear_list[idx] = new_clean
+            elif new_clean and new_clean not in gear_list:
+                gear_list.append(new_clean)
+        # Deduplicate while preserving order
+        seen_gear: set[str] = set()
+        deduped_gear: list[str] = []
+        for g in gear_list:
+            if g and g not in seen_gear:
+                seen_gear.add(g)
+                deduped_gear.append(g)
+        gear_list = deduped_gear
+    if gear_remove:
+        for rm_raw in gear_remove:
+            idx = _find_gear_idx(gear_list, str(rm_raw or ""))
+            if idx is not None:
+                gear_list.pop(idx)
     if gear_add:
         for item in gear_add:
-            if item and item not in sheet["gear"]:
-                sheet["gear"].append(item)
-    if gear_remove:
-        sheet["gear"] = [g for g in sheet["gear"] if g not in set(gear_remove)]
+            clean_item = str(item or "").strip()
+            if clean_item and clean_item not in gear_list:
+                gear_list.append(clean_item)
+    sheet["gear"] = gear_list
 
     stashed = list(sheet.get("stashedGear") or [])
+    if stashed_update:
+        for upd in stashed_update:
+            if not isinstance(upd, dict):
+                continue
+            old_q = str(upd.get("old_item") or upd.get("item") or "").strip()
+            idx = _find_stashed_idx(stashed, old_q)
+            if idx is None:
+                continue
+            target = dict(stashed[idx])
+            if "item" in upd and str(upd.get("item") or "").strip():
+                target["item"] = str(upd["item"]).strip()
+            if "location" in upd and str(upd.get("location") or "").strip():
+                target["location"] = str(upd["location"]).strip()
+            if "note" in upd:
+                note_val = str(upd.get("note") or "").strip()
+                if note_val:
+                    target["note"] = note_val
+                else:
+                    target.pop("note", None)
+            stashed[idx] = target
+    if stashed_remove:
+        for rm_raw in stashed_remove:
+            idx = _find_stashed_idx(stashed, str(rm_raw or ""))
+            if idx is not None:
+                stashed.pop(idx)
     if stashed_add:
         for entry in stashed_add:
             if not isinstance(entry, dict):
@@ -965,9 +1038,6 @@ def update_investigator_sheet(
                 if note:
                     obj["note"] = note
                 stashed.append(obj)
-    if stashed_remove:
-        rm_set = {str(x).strip() for x in stashed_remove if str(x).strip()}
-        stashed = [s for s in stashed if s.get("item") not in rm_set]
     sheet["stashedGear"] = stashed
 
     saved = _save_sheet(sheet, sync_excel=True)

@@ -1340,3 +1340,61 @@ def test_silent_handout_refresh_and_targeted_backfill_adds_zero_stream_entries(
         assert r4.status_code == 409
     finally:
         app_main._active_kp_turns.discard(cid)
+
+
+def test_update_investigator_sheet_in_place_gear_and_stashed_updates(tmp_path: Path):
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="物品原位改写与损耗数量变动测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    cdir = cm.campaign_dir(cid)
+
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        # Seed initial gear & stashed gear
+        mcp_srv.update_investigator_sheet(
+            gear_add=[
+                "厚橡胶防护手套 ×3 副（17:42 消毒拭干收好）",
+                "沉木坑原始黑水样瓶（满瓶）",
+                "煤油灯",
+            ],
+            stashed_add=[
+                {"item": "石炭酸瓶（500ml）", "location": "马车长椅下", "note": "未开封"},
+                {"item": "麻绳（10米）", "location": "马车长椅下"},
+            ],
+        )
+
+        # 1. In-place gear_update via unique substring & exact match preserves order without duplicates
+        res = mcp_srv.update_investigator_sheet(
+            gear_update={
+                "厚橡胶防护手套": "厚橡胶防护手套 ×2 副（1副已破损丢弃）",
+                "沉木坑原始黑水样瓶（满瓶）": "沉木坑原始黑水样瓶（剩余约1/3）",
+            },
+            stashed_update=[
+                {
+                    "old_item": "石炭酸瓶",
+                    "item": "石炭酸瓶（剩约200ml）",
+                    "note": "已用去大半消毒",
+                }
+            ],
+        )
+        inv = res["investigator"]
+        assert inv["gear"] == [
+            "厚橡胶防护手套 ×2 副（1副已破损丢弃）",
+            "沉木坑原始黑水样瓶（剩余约1/3）",
+            "煤油灯",
+        ]
+        assert inv["stashedGear"][0] == {
+            "item": "石炭酸瓶（剩约200ml）",
+            "location": "马车长椅下",
+            "note": "已用去大半消毒",
+        }
+
+        # 2. gear_remove supports unique substring and runs before gear_add (no stale duplicate)
+        res2 = mcp_srv.update_investigator_sheet(
+            gear_remove=["煤油灯"],
+            gear_add=["煤油灯（玻璃罩裂纹，剩半壶油）"],
+        )
+        assert res2["investigator"]["gear"][-1] == "煤油灯（玻璃罩裂纹，剩半壶油）"
+        assert len(res2["investigator"]["gear"]) == 3

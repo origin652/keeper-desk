@@ -80,8 +80,8 @@ export default defineConfig({
     sidebarMenuLabel: '目录',
     returnToTopLabel: '回到顶部',
     footer: {
-      message: 'Call of Cthulhu 7th Edition 单人桌面跑团工作室',
-      copyright: 'Keeper Desk',
+      message: '基于 MIT 许可证开源 · Call of Cthulhu 7th Edition 单人桌面跑团工作室',
+      copyright: 'Copyright © 2026 origin652',
     },
   },
 })

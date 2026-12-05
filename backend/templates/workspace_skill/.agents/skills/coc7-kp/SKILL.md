@@ -31,24 +31,17 @@ description: Call of Cthulhu 7th Edition (CoC 7e) Keeper (守秘人) operating m
 
 ---
 
-## 二、开局创世与前传演化流程（新开一局时执行）
+## 二、开局创世、前传演化与车卡衔接
 
-1. **防重避坑**：先调 `read_play_history` 读取过往对局摘要，避开雷同的时空、核心异变机制与人际矛盾结构。
-2. **真实事件锚定（若玩家开启联网检索）**：使用原生 `search_web` 避开“十大未解之谜”等烂大街条目，按具体年代 + 地域 + 寻常行业/地方志/旧闻挖掘冷门真实切片，提取真实的地理、气候、行业与**年代通讯速度**作为 90% 现实底座（隐去真实在世个人隐私），在其空白处嫁接逻辑严密、有清晰物理/认知边界的克苏鲁式异常法则。
-3. **先独立登记核心角色，再通过独立记忆通道自然演化**：
-   - 在确定背景舞台后，构思 3~5 名有根本利益/信念冲突的核心人物（Tier 1），先不要脸谱化贴“凶手/工具人”标签。
-   - 先对每位核心角色调用 `register_core_npc` 登记基础身份、**专属声线语态档案（`voice_profile`：教养、说话节奏、用词倾向与禁区）**与第一人称初始背景记忆（`initial_memory_md` 与 `current_plan`）；后端会自动为每位角色托管**物理隔离的独立 ACP 会话与专属自存记忆库**（角色无法触碰暗仓 `truth_archive` 与玩家明仓信件，且自己负责维护个人记忆与双轨对话历史，KP 无需代管角色记忆）；
-   - 调用 `consult_core_npc(npc_id, scene_observation, mode="prequel")` 让各核心角色在各自独立视野里推演若干拍前传事件，你作为客观世界裁判汇总碰撞、记录现实痕迹与异变副作用，直到暗流绷紧、自然浮现出把调查员卷入的现实切口。
-4. **暗仓归档与无剧透开局**：
-   - 调用 `update_kp_memo` 存下完整前传脉络与真相档案；
-   - 调用 `update_campaign_meta`（`status="chargen"`，**同时传入适合本局时代与地域的 `dialogue_style` 对话语感基调**，系统会自动将其同步给后续所有核心角色与对话锚点）与 `append_play_history` 记一行避坑摘要；
-   - 向玩家发出**无剧透时代背景简报与入局契机**，随后一对一打字指导玩家车卡（调用 `roll_characteristics`、`get_chargen_rules`、`update_investigator_sheet` 写入标准 `investigator.xlsx`，或用 `inspect_excel_file` 审阅玩家导入的外部 `.xlsx` 卡）。车卡确认后将 `status` 改为 `active` 正式切入第一幕。
+- **新开局创世与前传演化**：仅在建档前传阶段按需阅读 `references/prequel_setup.md`（包含四维负向避重、美/欧/中免 Key 史料库与自由检索、反史酷比双层真相结构及核心角色独立前传演化）；正篇跑团无需再读。
+- **车卡阶段**：向玩家发出无剧透时代简报与入局契机后，一对一指导玩家车卡（调用 `roll_characteristics`、`get_chargen_rules`、`update_investigator_sheet` 写入标准 `investigator.xlsx`，或用 `inspect_excel_file` 审阅外部 `.xlsx` 卡）。确认无误后将 `status` 改为 `active` 正式切入第一幕。
 
 ---
 
 ## 三、CoC 7e 守秘人控骰与工具触发五条铁律
 
 详细查表见本 Skill 目录下 `references/`（按需查阅，不必硬背）：
+- `references/prequel_setup.md`（仅新开局创世前传时查阅）
 - `references/chargen_occupations.md`（职业点公式、信用范围与年龄修正）
 - `references/sanity_and_madness.md`（掉 SAN 刻度、疯狂症状与现实检定）
 - `references/combat_and_healing.md`（先攻、闪避/反击、火器与重伤急救）

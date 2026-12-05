@@ -215,7 +215,9 @@ export const api = {
     useRealEventSearch: boolean,
     kpModel = '',
     kpThoughtLevel = '',
-    npcModelTier = 'inherit'
+    npcModelTier = 'inherit',
+    campaignScope: 'short' | 'standard' | 'long' = 'standard',
+    archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any'
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -225,6 +227,8 @@ export const api = {
         kpModel,
         kpThoughtLevel,
         npcModelTier,
+        campaignScope,
+        archiveRegion,
       }),
     }),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),

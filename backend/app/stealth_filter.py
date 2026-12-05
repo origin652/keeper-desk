@@ -31,6 +31,7 @@ STEALTH_TOOL_TOKENS = (
 
 # Visible non-secret live focus hints (quiet, non-spoiler)
 PUBLIC_FOCUS_MAP = (
+    ("search_historical_archives", "KP 正在检索历史档案库…"),
     ("search_web", "KP 正在检索历史档案…"),
     ("roll_characteristics", "KP 正在掷属性骰…"),
     ("update_investigator_sheet", "KP 正在同步角色卡 (.xlsx)…"),

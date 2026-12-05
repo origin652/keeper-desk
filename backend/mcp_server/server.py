@@ -30,6 +30,12 @@ _BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
+from mcp_server.archives import (
+    append_structured_history,
+    read_structured_history,
+    resolve_archive_proxy,
+    search_historical_archives_live,
+)
 from mcp_server.db import CampaignDB
 from mcp_server.excel_sheet import (
     create_handout_excel,
@@ -1664,22 +1670,56 @@ def read_kp_memo() -> dict[str, Any]:
 
 @mcp.tool()
 def read_play_history() -> dict[str, Any]:
-    """读取全局 `history.txt` 历史跑团避坑清单（开新局创世前必读，用以主动避开以往时空、异变与冲突套路）。"""
-    if not _hfile().exists():
-        return {"history": "", "count": 0}
-    text = _hfile().read_text(encoding="utf-8").strip()
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    return {"history": text, "count": len(lines)}
+    """读取全局历史跑团避坑清单（含 `history.txt` 文本与结构化四维记录：区域/年代/行业舞台/异常机制/矛盾骨架），开新局创世前必读以主动避开重复维度。"""
+    return read_structured_history(_hfile())
 
 
 @mcp.tool()
-def append_play_history(summary_line: str) -> dict[str, Any]:
-    """开局或结团后，往全局 `history.txt` 追加一行极简摘要（时代/地点/核心异变/矛盾结构）供未来开团避重。"""
-    _hfile().parent.mkdir(parents=True, exist_ok=True)
-    clean = summary_line.strip().replace("\n", " ")
-    with _hfile().open("a", encoding="utf-8") as f:
-        f.write(clean + "\n")
-    return {"appended": True, "line": clean}
+def append_play_history(
+    summary_line: str,
+    region: str = "",
+    decade: str = "",
+    setting_type: str = "",
+    anomaly_type: str = "",
+    conflict_structure: str = "",
+) -> dict[str, Any]:
+    """开局或结团后，往全局历史记录追加一行摘要及结构化四维标签（区域/年代/行业舞台/异常机制/矛盾骨架），供未来开团负向避重。"""
+    return append_structured_history(
+        _hfile(),
+        summary_line=summary_line,
+        region=region,
+        decade=decade,
+        setting_type=setting_type,
+        anomaly_type=anomaly_type,
+        conflict_structure=conflict_structure,
+    )
+
+
+@mcp.tool()
+def search_historical_archives(
+    query: str,
+    region: Literal["any", "us", "eu", "cn"] = "any",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """【仅前传创世使用】检索美/欧/中免 Key 公开历史档案库（已做去广告/去乱码/去重清洗），返回干净的一手史料切片供搭建 90% 现实舞台底座。
+
+    - `region="us"`：Internet Archive（旧报与行业报告）+ EN Wikipedia / Wikisource；
+    - `region="eu"`：UK National Archives Discovery（英国国家档案馆卷宗）+ EN Wikipedia / Wikisource + Internet Archive；
+    - `region="cn"`：中文维基文库（一手公报/文献）+ 中文维基百科 + OpenAlex（冷门地方/考古/水文/医学调查）；
+    - `region="any"`：按检索词语言自动匹配。
+    提示：检索词由你完全自由拟定；如需补充地理气候、交通或地方志细节，可随时自由配合原生 `search_web` 使用。
+    """
+    proxy = resolve_archive_proxy(_hfile())
+    return search_historical_archives_live(
+        query=query,
+        region=region,
+        year_from=year_from,
+        year_to=year_to,
+        limit=limit,
+        proxy_url=proxy,
+    )
 
 
 if __name__ == "__main__":

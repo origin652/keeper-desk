@@ -2,9 +2,14 @@ import { useEffect, useState } from 'react'
 import { X, Compass, Globe } from 'lucide-react'
 import type { AcpAuthStatus } from '../services/api'
 
+export type CampaignScope = 'short' | 'standard' | 'long'
+export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
+
 export interface NewCampaignOptions {
   preference: string
   useRealEventSearch: boolean
+  campaignScope: CampaignScope
+  archiveRegion: ArchiveRegion
   kpModel: string
   kpThoughtLevel: string
   npcModelTier: string
@@ -31,6 +36,20 @@ const NPC_TIER_OPTS = [
   { value: 'flash_lite', name: 'Flash Lite（极速轻量）' },
 ]
 
+const SCOPE_OPTS: Array<{ value: CampaignScope; label: string; desc: string }> = [
+  { value: 'short', label: '紧凑短团', desc: '~30-60 轮 · 2-3 NPC' },
+  { value: 'standard', label: '标准中团', desc: '~80-150 轮 · 3-4 NPC' },
+  { value: 'long', label: '长篇沙盒', desc: '200+ 轮 · 5-6 NPC' },
+]
+
+const REGION_OPTS: Array<{ value: ArchiveRegion; label: string }> = [
+  { value: 'any', label: '不限（自由）' },
+  { value: 'random', label: '随机（美/欧/中）' },
+  { value: 'us', label: '美国档案' },
+  { value: 'eu', label: '欧洲档案' },
+  { value: 'cn', label: '中国史料' },
+]
+
 export function NewCampaignModal({
   open,
   acpStatus,
@@ -39,6 +58,8 @@ export function NewCampaignModal({
 }: NewCampaignModalProps) {
   const [preference, setPreference] = useState('')
   const [useRealEventSearch, setUseRealEventSearch] = useState(true)
+  const [campaignScope, setCampaignScope] = useState<CampaignScope>('standard')
+  const [archiveRegion, setArchiveRegion] = useState<ArchiveRegion>('any')
   const [kpModel, setKpModel] = useState('')
   const [kpThoughtLevel, setKpThoughtLevel] = useState('high')
   const [npcModelTier, setNpcModelTier] = useState('inherit')
@@ -88,6 +109,23 @@ export function NewCampaignModal({
             />
           </div>
 
+          <div className="field-group">
+            <label className="field-label">预期体量（软控制舞台与核心角色规模）</label>
+            <div className="scope-grid" role="radiogroup" aria-label="战役体量">
+              {SCOPE_OPTS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`scope-option ${campaignScope === opt.value ? 'active' : ''}`}
+                  onClick={() => setCampaignScope(opt.value)}
+                >
+                  <strong>{opt.label}</strong>
+                  <span>{opt.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div
             className="toggle-row"
             onClick={() => setUseRealEventSearch((v) => !v)}
@@ -98,14 +136,32 @@ export function NewCampaignModal({
             <div>
               <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Globe size={14} style={{ color: 'var(--accent)' }} />
-                基于真实历史 / 地方事件联网检索起步
+                基于真实历史档案检索起步
               </strong>
               <span>
-                KP 调用原生搜索挖掘冷门真实时代切片，再嫁接原创异变与角色演化
+                先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节
               </span>
             </div>
             <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
           </div>
+
+          {useRealEventSearch && (
+            <div className="field-group">
+              <label className="field-label">史料档案库地域倾向</label>
+              <div className="region-chip-row">
+                {REGION_OPTS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`region-chip ${archiveRegion === opt.value ? 'active' : ''}`}
+                    onClick={() => setArchiveRegion(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <div className="field-group">
@@ -157,7 +213,9 @@ export function NewCampaignModal({
               ))}
             </select>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              选「跟随 KP」时角色继承 KP 当前的精确模型与思考等级；也可按官方 Subagent 档位独立指定快慢。
+              {campaignScope === 'long' && npcModelTier === 'inherit'
+                ? '长篇沙盒含 5–6 名独立核心 NPC，如希望节省额度，可将 NPC 档位调为 Flash。'
+                : '选「跟随 KP」时角色继承 KP 当前的精确模型与思考等级；也可按官方档位独立指定快慢。'}
             </span>
           </div>
 
@@ -171,6 +229,8 @@ export function NewCampaignModal({
                 onStart({
                   preference,
                   useRealEventSearch,
+                  campaignScope,
+                  archiveRegion,
                   kpModel,
                   kpThoughtLevel,
                   npcModelTier,

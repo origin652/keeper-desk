@@ -74,6 +74,8 @@ class CampaignManager:
         kp_model: str = "",
         kp_thought_level: str = "",
         npc_model_tier: str = "inherit",
+        campaign_scope: str = "standard",
+        archive_region: str = "any",
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -88,6 +90,9 @@ class CampaignManager:
 
         # Copy standard CoC 7e Excel sheet template into bright vault
         shutil.copy2(self.template_xlsx, cdir / "investigator.xlsx")
+
+        scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
+        region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
 
         db = CampaignDB(cdir)
         title = f"{preference[:16]} · 新档案" if preference.strip() else "新调查团（演化中）"
@@ -105,6 +110,8 @@ class CampaignManager:
                 "investigatorName": "待车卡",
                 "preference": preference.strip(),
                 "useRealEventSearch": bool(use_real_event_search),
+                "campaignScope": scope,
+                "archiveRegion": region,
                 "kpModel": kp_model.strip(),
                 "kpThoughtLevel": kp_thought_level.strip(),
                 "npcModelTier": npc_model_tier or "inherit",

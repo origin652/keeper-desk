@@ -1398,3 +1398,120 @@ def test_update_investigator_sheet_in_place_gear_and_stashed_updates(tmp_path: P
         )
         assert res2["investigator"]["gear"][-1] == "煤油灯（玻璃罩裂纹，剩半壶油）"
         assert len(res2["investigator"]["gear"]) == 3
+
+
+def test_archive_noise_filter_and_structured_4d_anti_repeat(tmp_path: Path):
+    from mcp_server.archives import (
+        append_structured_history,
+        is_noisy_snippet,
+        pick_random_region_avoiding_recent,
+        read_structured_history,
+        reconstruct_openalex_abstract,
+    )
+
+    # Pure technical noise filter rejects classified ads, price lists, garbled OCR
+    assert is_noisy_snippet("Local Classifieds", "For Sale: three mules, apply at office") is True
+    assert is_noisy_snippet("Grain Prices", "Wheat $1.20 Corn $0.85 Oats $0.55 Rye $0.90 Hay $12.00") is True
+    assert is_noisy_snippet("OCR", "###@@@!!!~~~^^^%%%***&&&((( )))===+++___---;;;:::") is True
+    assert is_noisy_snippet("Point Lynas Lighthouse Log", "Thick coastal fog halted the mail packet for 48 hours.") is False
+
+    # OpenAlex inverted-index abstract reconstruction
+    abstract = reconstruct_openalex_abstract({"1931": [0], "flood": [1], "survey": [2], "in": [3], "Hubei": [4]})
+    assert abstract == "1931 flood survey in Hubei"
+
+    # Structured 4D anti-repeat history + region avoidance
+    hfile = tmp_path / "history.txt"
+    append_structured_history(
+        hfile,
+        summary_line="1924 英国乡村排水泵站 · 厌氧卤水寄生 · 审计掩盖",
+        region="eu",
+        decade="1920s",
+        setting_type="乡村水利泵站",
+        anomaly_type="生物寄生",
+        conflict_structure="审计查账 vs 地方掩盖",
+    )
+    append_structured_history(
+        hfile,
+        summary_line="1933 美国矿镇 · 声学共振 · 工会冲突",
+        region="us",
+        decade="1930s",
+        setting_type="煤矿铁路镇",
+        anomaly_type="声学共振",
+        conflict_structure="劳资冲突",
+    )
+    hist = read_structured_history(hfile)
+    assert hist["count"] == 2
+    assert hist["avoid_dimensions"]["recent_decades"] == ["1920s", "1930s"]
+    assert hist["avoid_dimensions"]["recent_anomalies"] == ["生物寄生", "声学共振"]
+    # With eu & us recently used, random picker avoids both and selects cn
+    assert pick_random_region_avoiding_recent(hfile) == "cn"
+
+
+def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(
+        preference="",
+        use_real_event_search=True,
+        campaign_scope="long",
+        archive_region="eu",
+    )
+    cid = meta["id"]
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    # Verify short-campaign soft pacing only activates for short scope at >= 45 turns
+    assert "紧凑短团软收束" not in app_main._build_style_anchor({"campaignScope": "short"}, player_turns=20)
+    assert "紧凑短团软收束" in app_main._build_style_anchor({"campaignScope": "short"}, player_turns=45)
+    assert "紧凑短团软收束" not in app_main._build_style_anchor({"campaignScope": "standard"}, player_turns=120)
+    assert "紧凑短团软收束" not in app_main._build_style_anchor({"campaignScope": "long"}, player_turns=200)
+
+    # Mock ACP sessions to verify disposable prequel session reset before opening briefing
+    session_counter = {"n": 0}
+    prompts: list[tuple[int, str]] = []
+    resets: list[str] = []
+
+    async def _fake_ensure(campaign_id: str):
+        session_counter["n"] += 1
+        return SimpleNamespace(
+            session_id=f"sess-{session_counter['n']}",
+            is_fresh_session=True,
+            available_models=[],
+            current_model_id="",
+        )
+
+    async def _fake_reset(campaign_id: str):
+        resets.append(campaign_id)
+
+    async def _fake_send(handle, prompt: str, suppress_stream: bool = False, timeout: int = 300):
+        prompts.append((session_counter["n"], prompt))
+        if session_counter["n"] == 1:
+            return "前传归档完成"
+        return "1927 年冬，浓雾笼罩着北海岸边的一座旧电报站……请告诉我你想扮演的调查员。"
+
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "reset_campaign_session", _fake_reset)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send)
+
+    asyncio.run(
+        app_main._run_prequel_background(
+            cid,
+            preference="",
+            use_real_event_search=True,
+            campaign_scope="long",
+            archive_region="eu",
+        )
+    )
+
+    assert resets == [cid]
+    assert len(prompts) == 2
+    assert prompts[0][0] == 1  # Session #1: prequel evolution
+    assert "5~6 名" in prompts[0][1]
+    assert "不可归约的克苏鲁超自然核心" in prompts[0][1]
+    assert "search_historical_archives" in prompts[0][1]
+    assert prompts[1][0] == 2  # Session #2: clean fresh session for opening briefing!
+    assert "read_kp_memo" in prompts[1][1]
+    entries = cm.get_db(cid).list_stream_entries()
+    assert any("浓雾笼罩" in str(e.get("content", "")) for e in entries)

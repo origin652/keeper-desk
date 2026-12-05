@@ -1189,7 +1189,9 @@ export function App() {
           opts.useRealEventSearch,
           opts.kpModel,
           opts.kpThoughtLevel,
-          opts.npcModelTier
+          opts.npcModelTier,
+          opts.campaignScope,
+          opts.archiveRegion
         )
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])

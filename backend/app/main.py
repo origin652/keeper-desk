@@ -30,6 +30,7 @@ from app.campaign_manager import CampaignManager, get_standard_data_dir
 from app.mcp_http import handle_keeper_mcp_request, handle_npc_mcp_request
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
+from mcp_server.archives import pick_random_region_avoiding_recent
 from mcp_server.excel_sheet import sync_state_to_excel
 from mcp_server.rules.coc7_dice import (
     calculate_luck_cost,
@@ -235,7 +236,7 @@ async def _ensure_campaign_session(campaign_id: str):
     return handle
 
 
-def _build_style_anchor(meta: dict[str, Any]) -> str:
+def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0) -> str:
     """Build a lightweight per-turn anti-drift speech reminder anchored to this campaign's stage."""
     era = str(meta.get("era") or "").strip()
     loc = str(meta.get("location") or "").strip()
@@ -245,12 +246,18 @@ def _build_style_anchor(meta: dict[str, Any]) -> str:
         tone_hint = f"本局语感基调（KP 开局定调）：{custom}"
     else:
         tone_hint = f"本局舞台：{stage}，请严格贴合当地年代与人物身份的真实口语发声，避开不合该地域/时代的方言俗语、跨年代词或网文套话"
+    pacing_clause = ""
+    if str(meta.get("campaignScope") or "standard") == "short" and player_turns >= 45:
+        pacing_clause = (
+            "5) 紧凑短团软收束：当前已进入短团后程，如调查员已逼近核心真相，不再横生额外支线，顺势推动关键矛盾收束。"
+        )
     return (
         f"[隐性执业锚点 · 勿向玩家提及：{tone_hint}。"
         "1) 去 AI 报告体与人物语感：叙述正文一律用自然段落白描，即使做化验/医学/线索分析也严禁使用 `- ` 项目符号清单与满屏 `**加粗划重点**`，避开反复套用“并不是 A，而是 B”与“摘眼镜揉眉心/嘴角扯动苦笑/低声叹气/顿了顿没把话说满”等 AI 套牌；全体人物严格按本局语感与各自的 `voice_profile` 说话，避开评书茶馆套话或一次打包背诵四要素；"
         "2) 严禁复读与配角总结尾段：未变化的静态姿态或环境道具说过一次即可；严禁借同行配角把已说过的判断换词复读当每轮总结（玩家未新问到他时可安静在旁，不必强行插话）；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
         "3) 积极交骰与规则准确：每轮判断玩家行动是否涉及观察细查、有防备/利益牵扯的社交交涉、体能潜行、专业分析或格斗风险——有不确定性就先停在结果前调 request_player_roll（好扮演给奖励骰而非免检定；常规主动技能保持 allow_push=True，仅战斗/幸运/SC/纯瞬时回忆才关；宣布孤注一掷必传 kind='push_confirm'）；"
-        "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。]"
+        "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。"
+        f"{pacing_clause}]"
     )
 
 
@@ -295,7 +302,10 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
                 )
 
         if meta.get("status") == "active" and not prompt.startswith("[系统内部指令"):
-            effective_prompt = f"{effective_prompt}\n\n{_build_style_anchor(meta)}"
+            player_turns = sum(
+                1 for e in db.list_stream_entries() if e.get("type") == "player_action"
+            )
+            effective_prompt = f"{effective_prompt}\n\n{_build_style_anchor(meta, player_turns=player_turns)}"
 
         await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
         full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
@@ -570,6 +580,8 @@ async def update_runtime_config(req: RuntimeConfigReq):
 class CreateCampaignReq(BaseModel):
     preference: str = ""
     useRealEventSearch: bool = True
+    campaignScope: str = "standard"  # 'short' | 'standard' | 'long'
+    archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
@@ -649,6 +661,8 @@ async def _run_prequel_background(
     kp_model: str = "",
     kp_thought_level: str = "",
     npc_model_tier: str = "inherit",
+    campaign_scope: str = "standard",
+    archive_region: str = "any",
 ) -> None:
     try:
         db = campaign_mgr.get_db(campaign_id)
@@ -666,35 +680,108 @@ async def _run_prequel_background(
             except Exception:
                 pass
 
-        real_clause = (
-            "玩家已开启【基于真实事件联网检索起步】：请务必调用原生 `search_web`，避开烂大街的十大未解之谜，"
-            "检索一个具体年代、具体地方的冷门真实历史/行业/地方志切片作为 90% 的现实底色（注意真实年代的通讯速度与社会细节）。"
-            if use_real_event_search
-            else "本次不强求真实历史事件，请完全原创一个具体、有颗粒感的时代与生活切面。"
-        )
-        pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
-        npc_tier_clause = f"本局核心角色 Subagent 的模型档位已指定为：`{npc_model_tier or 'inherit'}`（调用 `invoke_subagent` 时请务必传入 `Model='{npc_model_tier or 'inherit'}'`）。"
+        scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
+        scope_map = {
+            "short": (
+                "【战役体量：紧凑短团（目标约 30~60 轮 / 1~2 小时一次跑完）】"
+                "构筑 1 处相对封闭的核心舞台（如单栋老宅、夜班列车、孤岛灯塔或单一小站点）、"
+                "登记 **2~3 名** 核心角色、1 层清晰的核心真相、线索链紧凑（不超过 2 跳即可触及核心），"
+                "并设定一个自然的现实时间窗（如次日拂晓首班船/封路解除）以自然聚拢节奏。"
+            ),
+            "standard": (
+                "【战役体量：标准中团（目标约 80~150 轮）】"
+                "构筑 3~4 处互相关联的地点、登记 **3~4 名** 有根本利益/执念冲突的核心角色，"
+                "铺设 1~2 天的自然演化窗口，兼顾实地调查、多方交涉与暗线摩擦。"
+            ),
+            "long": (
+                "【战役体量：长篇沙盒（目标 200+ 轮多日调查）】"
+                "构筑 5 处以上互相关联的地点与外围据点、登记 **5~6 名** 分属不同利益/立场的核心角色，"
+                "支持多日跨天时钟推进、多波次延迟失真情报与更深层的势力暗线交织。"
+            ),
+        }
+        scope_clause = scope_map[scope]
 
+        effective_region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
+        if use_real_event_search and effective_region == "random":
+            effective_region = pick_random_region_avoiding_recent(campaign_mgr.history_file)
+            db.update_meta({"archiveRegion": effective_region})
+
+        region_labels = {
+            "us": "美国（优先调用 `search_historical_archives(query, region='us')` 查 Internet Archive 旧报/报告与 EN Wikipedia/Wikisource）",
+            "eu": "欧洲（优先调用 `search_historical_archives(query, region='eu')` 查英国国家档案馆 Discovery、EN Wikipedia/Wikisource 与 Internet Archive）",
+            "cn": "中国（优先调用 `search_historical_archives(query, region='cn')` 查中文维基文库、中文维基百科与 OpenAlex 地方/考古/水文/医学调查）",
+            "any": "不限地域（可按你构思的年代地域自由调用 `search_historical_archives(query, region='us'|'eu'|'cn'|'any')`）",
+        }
+
+        if use_real_event_search:
+            real_clause = (
+                f"玩家已开启【真实历史档案检索起步】 · 地域倾向：{region_labels[effective_region]}。\n"
+                "  - 检索词完全由你自由拟定（不限定固定题材），可先调用 `search_historical_archives` 拿已去广告/去噪的干净一手史料，如需补充气候、地形、交通或地方志细节，**随时自由调用原生 `search_web` 补全**；\n"
+                "  - 检索请保持克制（合计约 2~4 次精准搜索拿到扎实切片即收手）；\n"
+                "  - **只借舞台与裂隙，严禁照搬真实事件全貌与官方结论**：真实史料只用于构建 90% 的现实底座，底层必须构筑**不可归约的克苏鲁超自然核心**（剥除一切凡人阴谋与人为失误后，超自然本身依然真实存在，且通过细微的常识残差逐步显影，触及核心必伴随真实理智冲击 SC）。"
+            )
+        else:
+            real_clause = (
+                "本次不强求真实历史事件，请完全原创一个具体、有颗粒感的时代与生活切面，"
+                "同样严格遵循双层咬合真相：表层是克制写实的世俗隐瞒与利益摩擦，底层藏着不可归约的克苏鲁超自然核心与理智代价。"
+            )
+
+        pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
+
+        # Session #1 (disposable prequel session): research + worldbuilding + core NPC prequel evolution + archive to SQLite
         prequel_prompt = (
-            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并严格遵守其中的全部守则（特别是克制白描、文档像枯燥原件、角色说人话、严禁给玩家列选项菜单）。\n\n"
-            f"现在开始【新局创世与前传演化】：\n"
+            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+            "现在开始【静默创世与前传演化】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
             f"- {pref_clause}\n"
+            f"- {scope_clause}\n"
             f"- {real_clause}\n"
-            f"- {npc_tier_clause}\n"
-            "请按以下流程静默完成前传准备：\n"
-            "1. 调用 `read_play_history` 读取历史避坑清单，避免与过往对局在时代、异变机制和矛盾结构上雷同。\n"
-            "2. 确立具体舞台、年代通讯条件与逻辑严密的克苏鲁异常法则。\n"
-            "3. 构思 3~4 名有根本利益/执念冲突的核心人物（Tier 1），使用 `define_subagent`（关闭 MCP 与写入权限以保证物理视野隔离）与 `invoke_subagent` 为他们建立独立会话，让各自角色用自然语言推演 3~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
-            "4. 调用 `update_kp_memo` 存下完整前传脉络与真相档案；调用 `register_core_npc` 登记每位核心角色的档案、Subagent ID 与初始独立记忆；调用 `update_campaign_meta` 填好本局标题、时代、地点、起始游戏时间、天气并将 `status` 设为 `chargen`；调用 `append_play_history` 记录一行避坑摘要。\n"
-            "5. 全部归档完成后，**最后输出给玩家的最终回复**只包含：\n"
-            "   - 一份克制、真实、完全无剧透的时代背景与入局契机简报；\n"
-            "   - 温和自然地邀请玩家开始车卡（告诉玩家可以直接聊想法或让你掷属性，也支持导入已有 `.xlsx` 车卡，系统已准备好标准公式表 `investigator.xlsx`）。"
+            "请按以下流程静默完成前传准备并落盘：\n"
+            "1. 调用 `read_play_history()` 检查过往四维避重记录，主动避开最近已用过的时空、行业舞台、异常机制与矛盾骨架。\n"
+            "2. 确定具体舞台、年代通讯条件与严格咬合的双层真相（`truth_archive` 必须显式写清【世俗表象与人类隐瞒】与【不可归约的超自然核心】）。\n"
+            "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
+            "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
+            "全部落盘完成后，只回复“前传归档完成”即可。"
         )
 
         # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
         # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
-        briefing_text = await acp_mgr.send_prompt(
+        await acp_mgr.send_prompt(
             handle, prequel_prompt, suppress_stream=True, timeout=1800
+        )
+
+        # Ensure campaign meta exited prequel state cleanly
+        meta = db.get_meta()
+        if meta.get("status") == "prequel":
+            meta = db.update_meta({"status": "chargen"})
+
+        # DISPOSABLE PREQUEL SESSION: discard prequel session (all search snippets, discarded drafts,
+        # and prequel setup instructions) so the live gameplay KP session starts completely clean!
+        db.set_acp_session_id(None)
+        await acp_mgr.reset_campaign_session(campaign_id)
+
+        # Session #2 (fresh clean KP gameplay session): load slim SKILL.md + read_kp_memo and deliver spoiler-free opening briefing
+        fresh_handle = await _ensure_campaign_session(campaign_id)
+        if kp_model:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "model", kp_model)
+            except Exception:
+                pass
+        if kp_thought_level:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
+            except Exception:
+                pass
+        fresh_handle.is_fresh_session = False
+
+        briefing_prompt = (
+            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并调用 `read_kp_memo` 恢复本局已落盘的前传真相、现场现状与核心角色名册。\n"
+            "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。\n"
+            "现在请直接向刚入局的玩家输出：\n"
+            "1. 一段克制平实、有真实年代质感的无剧透开局背景简报（时代、地点、气候与把外来调查员卷入其中的自然契机）；\n"
+            "2. 温和自然地引导玩家开始车卡（提示可以直接聊想扮演的职业与人物印象、或让你调用工具掷几组 CoC 7e 属性挑选，也支持在右侧角色卡栏直接导入已有 `.xlsx` 车卡，系统已备好标准公式表 `investigator.xlsx`）。"
+        )
+        briefing_text = await acp_mgr.send_prompt(
+            fresh_handle, briefing_prompt, suppress_stream=True, timeout=300
         )
 
         divider = {
@@ -713,8 +800,6 @@ async def _run_prequel_background(
             "content": briefing_text or "世界背景与前传暗流已准备就绪。你可以直接告诉我你想扮演什么样的调查员，或让我为你掷出 CoC 7e 初始属性开始车卡。",
         }
         db.append_stream_entry(brief_entry)
-        if meta.get("status") == "prequel":
-            meta = db.update_meta({"status": "chargen"})
 
         await hub.broadcast(
             campaign_id,
@@ -723,8 +808,8 @@ async def _run_prequel_background(
                 "meta": meta,
                 "entries": [divider, brief_entry],
                 "models": {
-                    "availableModels": handle.available_models,
-                    "currentModelId": handle.current_model_id,
+                    "availableModels": fresh_handle.available_models,
+                    "currentModelId": fresh_handle.current_model_id,
                 },
             },
         )
@@ -742,6 +827,8 @@ async def create_campaign(req: CreateCampaignReq):
         kp_model=req.kpModel,
         kp_thought_level=req.kpThoughtLevel,
         npc_model_tier=req.npcModelTier,
+        campaign_scope=req.campaignScope,
+        archive_region=req.archiveRegion,
     )
     asyncio.create_task(
         _run_prequel_background(
@@ -751,6 +838,8 @@ async def create_campaign(req: CreateCampaignReq):
             req.kpModel,
             req.kpThoughtLevel,
             req.npcModelTier,
+            req.campaignScope,
+            req.archiveRegion,
         )
     )
     return {"campaign": meta}

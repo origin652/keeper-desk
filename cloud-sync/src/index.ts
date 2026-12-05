@@ -108,16 +108,26 @@ function extractBearerToken(request: Request): string | null {
   return token.length >= 16 ? token : null;
 }
 
+// Isolate-level cache of `_vault/lock.json` hash so unauthorized traffic causes 0 R2 reads.
+let _cachedVaultAuthHash: string | null = null;
+
 async function getExpectedAuthHash(env: Env): Promise<string | null> {
   const fromEnv = (env.VAULT_AUTH_HASH ?? "").trim().toLowerCase();
   if (SHA256_RE.test(fromEnv)) {
     return fromEnv;
   }
+  if (_cachedVaultAuthHash) {
+    return _cachedVaultAuthHash;
+  }
   const obj = await env.SYNC_BUCKET.get("_vault/lock.json");
   if (!obj) return null;
   try {
     const lock = (await obj.json()) as VaultLock;
-    return SHA256_RE.test(lock.authHash) ? lock.authHash : null;
+    if (SHA256_RE.test(lock.authHash)) {
+      _cachedVaultAuthHash = lock.authHash;
+      return lock.authHash;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -215,6 +225,7 @@ export default {
             409,
           );
         }
+        _cachedVaultAuthHash = tokenHash;
         return jsonResponse({ ok: true, initialized: true, alreadyBound: false }, 201);
       }
 

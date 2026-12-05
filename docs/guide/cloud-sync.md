@@ -24,6 +24,11 @@ npm run deploy
 
 3. 记下部署成功后获得的 Worker 地址（例如 `https://keeper-desk-sync.<your-subdomain>.workers.dev`）。
 
+::: tip 防刷与隐私小建议
+- 首次初始化绑定你的 `KD1-...` 密钥后，Worker 会将令牌哈希锁进 `_vault/lock.json` 并缓存在内存中，陌生设备即使知道地址也无法绑定或消耗你的 R2 读取额度；
+- 建议在 `cloudflare.config.ts` 中将 Worker `name` 改为带随机后缀的个人名称并避免公开；若你拥有托管在 Cloudflare 的自定义域名，也可以绑自定义子域并开启免费 WAF / Rate Limiting 在边缘层直接拦截异常请求。
+:::
+
 ## 在 Keeper Desk 中启用并配对
 
 ### 第一台设备

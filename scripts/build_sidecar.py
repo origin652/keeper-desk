@@ -162,6 +162,7 @@ def build_sidecar(target_triple: str | None = None) -> Path:
 
     sep = ";" if os.name == "nt" else ":"
     templates_dir = BACKEND / "templates"
+    rules_tables = BACKEND / "mcp_server" / "rules" / "coc7_tables.json"
     dist_dir = BACKEND / "build_sidecar_dist"
     work_dir = BACKEND / "build_sidecar_work"
 
@@ -184,6 +185,8 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         str(BACKEND),
         "--add-data",
         f"{templates_dir}{sep}templates",
+        "--add-data",
+        f"{rules_tables}{sep}mcp_server/rules",
         "--hidden-import",
         "uvicorn.logging",
         "--hidden-import",
@@ -198,6 +201,8 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         "mcp_server.server",
         "--hidden-import",
         "mcp_server.npc_memory_server",
+        "--hidden-import",
+        "mcp_server.archives",
         str(BACKEND / "sidecar_entry.py"),
     ]
     print("[sidecar] Running PyInstaller:", " ".join(cmd))

@@ -1,5 +1,7 @@
-import { Plus, FileSpreadsheet, ChevronRight } from 'lucide-react'
+import { Plus, FileSpreadsheet, ChevronRight, RefreshCw } from 'lucide-react'
 import type { CampaignSummary, InvestigatorSheet } from '../types/trpg'
+import type { AcpQuotaResponse } from '../services/api'
+import { formatBucketTooltip, quotaTone, selectQuotaGroup } from '../utils/quotaFormat'
 
 interface SidebarProps {
   collapsed: boolean
@@ -8,10 +10,14 @@ interface SidebarProps {
   investigator: InvestigatorSheet
   acpConnected: boolean | null
   subscriptionTier?: string | null
+  currentModelId?: string
+  quota?: AcpQuotaResponse | null
+  quotaRefreshing?: boolean
   onSelectCampaign: (id: string) => void
   onOpenNewCampaign: () => void
   onOpenSheet: () => void
   onOpenAcpAuth: () => void
+  onRefreshQuota?: () => void
 }
 
 export function Sidebar({
@@ -21,10 +27,14 @@ export function Sidebar({
   investigator,
   acpConnected,
   subscriptionTier,
+  currentModelId,
+  quota,
+  quotaRefreshing,
   onSelectCampaign,
   onOpenNewCampaign,
   onOpenSheet,
   onOpenAcpAuth,
+  onRefreshQuota,
 }: SidebarProps) {
   const { vitals } = investigator
   const hpLow = vitals.hp <= Math.floor(vitals.hpMax / 2)
@@ -133,30 +143,99 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-footer">
-        <button className="acp-pill" onClick={onOpenAcpAuth}>
-          <span
-            className={`status-dot ${
-              acpConnected === false ? 'disconnected' : ''
-            }`}
-            style={acpConnected === null ? { opacity: 0.45 } : undefined}
-          />
-          <span
-            style={{
-              flex: 1,
-              textAlign: 'left',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={subscriptionTier ? `agy acp · ${subscriptionTier}` : undefined}
-          >
-            {acpConnected === null
-              ? 'agy acp · 检测中…'
-              : acpConnected
-                ? subscriptionTier || 'agy acp · 已连接'
-                : 'agy acp · 未登录'}
-          </span>
-        </button>
+        {(() => {
+          const activeQuotaGroup = acpConnected
+            ? selectQuotaGroup(quota, currentModelId)
+            : null
+          const hasQuota = Boolean(activeQuotaGroup && activeQuotaGroup.buckets.length > 0)
+
+          if (!hasQuota || !activeQuotaGroup) {
+            return (
+              <button className="acp-pill" onClick={onOpenAcpAuth}>
+                <span
+                  className={`status-dot ${
+                    acpConnected === false ? 'disconnected' : ''
+                  }`}
+                  style={acpConnected === null ? { opacity: 0.45 } : undefined}
+                />
+                <span
+                  style={{
+                    flex: 1,
+                    textAlign: 'left',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={subscriptionTier ? `agy acp · ${subscriptionTier}` : undefined}
+                >
+                  {acpConnected === null
+                    ? 'agy acp · 检测中…'
+                    : acpConnected
+                      ? subscriptionTier || 'agy acp · 已连接'
+                      : 'agy acp · 未登录'}
+                </span>
+              </button>
+            )
+          }
+
+          return (
+            <div className="acp-quota-card">
+              <div className="acp-quota-head">
+                <button
+                  type="button"
+                  className="acp-quota-head-btn"
+                  onClick={onOpenAcpAuth}
+                  title="打开 Antigravity ACP 设置与完整额度明细"
+                >
+                  <span className="status-dot" />
+                  <span className="acp-quota-tier">
+                    {subscriptionTier || 'agy acp · 已连接'}
+                  </span>
+                </button>
+                {onRefreshQuota && (
+                  <button
+                    type="button"
+                    className="acp-quota-refresh"
+                    disabled={quotaRefreshing}
+                    onClick={onRefreshQuota}
+                    title="刷新账号额度"
+                  >
+                    <RefreshCw size={11} className={quotaRefreshing ? 'spin' : ''} />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="acp-quota-bars"
+                onClick={onOpenAcpAuth}
+                title="点击查看完整模型额度与重置倒计时"
+              >
+                {activeQuotaGroup.buckets.slice(0, 2).map((b) => {
+                  const tone = quotaTone(b.remainingPercent)
+                  return (
+                    <div
+                      key={b.id}
+                      className="acp-quota-row"
+                      title={formatBucketTooltip(activeQuotaGroup.name, b)}
+                    >
+                      <span className="acp-quota-label">{b.label}</span>
+                      <div className="acp-quota-track">
+                        <div
+                          className={`acp-quota-fill ${tone}`}
+                          style={{ width: `${Math.max(2, b.remainingPercent)}%` }}
+                        />
+                      </div>
+                      <span className={`acp-quota-pct tabular ${tone}`}>
+                        {b.remainingPercent}%
+                      </span>
+                    </div>
+                  )
+                })}
+              </button>
+            </div>
+          )
+        })()}
       </div>
     </aside>
   )

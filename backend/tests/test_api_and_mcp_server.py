@@ -1174,3 +1174,54 @@ def test_inventory_transfer_routes_to_kp_without_silent_mutation(tmp_path: Path,
         json={"direction": "stash", "items": ["手电筒"], "location": "桌上"},
     )
     assert r_locked.status_code == 409
+
+
+def test_parse_agy_usage_json_and_graceful_fallback():
+    import json
+    from app.acp_client import parse_agy_usage_json
+
+    sample = json.dumps(
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Weekly and 5-hour limits.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Hydrogen",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.6149,
+                                    "reset_time": "2026-12-09T08:53:33Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.8642,
+                                    "reset_time": "2026-12-05T09:00:17Z",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            },
+        }
+    )
+    parsed = parse_agy_usage_json(sample)
+    assert parsed["supported"] is True
+    assert len(parsed["groups"]) == 1
+    buckets = parsed["groups"][0]["buckets"]
+    # 5h sorted first, weekly second
+    assert [b["label"] for b in buckets] == ["5h", "周"]
+    assert [b["remainingPercent"] for b in buckets] == [86, 61]
+
+    # Unsupported / error / garbage outputs gracefully hide quota UI
+    assert parse_agy_usage_json("")["supported"] is False
+    assert parse_agy_usage_json("unknown command: usage")["supported"] is False
+    assert parse_agy_usage_json('{"status":"ERROR","command":{"data":{"groups":[]}}}')["supported"] is False

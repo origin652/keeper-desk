@@ -141,14 +141,13 @@ def _proxy_env_args(proxy_url: str) -> list[str]:
     ]
 
 
-def build_acp_spawn_cmd(
+def build_agy_cli_cmd(
     acp_target: str,
     wsl_distro: str,
     proxy_url: str,
-    extra_agy_flags: list[str] | None = None,
+    subcommand_args: list[str],
 ) -> tuple[list[str], dict[str, str] | None, str]:
-    """Return (argv, windows_env, binary_label) for launching `agy acp`."""
-    flags = extra_agy_flags or []
+    """Return (argv, windows_env, binary_label) for running an official `agy <subcommand>`."""
     if acp_target == "wsl":
         wsl_bin = find_wsl_agy_binary(wsl_distro)
         if not wsl_bin:
@@ -157,7 +156,7 @@ def build_acp_spawn_cmd(
         cmd = ["wsl.exe", "-d", wsl_distro, "--"]
         if env_vars:
             cmd.extend(["env", *env_vars])
-        cmd.extend([wsl_bin, "acp", *flags])
+        cmd.extend([wsl_bin, *subcommand_args])
         return cmd, None, wsl_bin
 
     win_bin = find_agy_binary()
@@ -170,7 +169,125 @@ def build_acp_spawn_cmd(
         env["HTTPS_PROXY"] = p
         env["ALL_PROXY"] = p
         env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    return [win_bin, "acp", *flags], env, win_bin
+    return [win_bin, *subcommand_args], env, win_bin
+
+
+def build_acp_spawn_cmd(
+    acp_target: str,
+    wsl_distro: str,
+    proxy_url: str,
+    extra_agy_flags: list[str] | None = None,
+) -> tuple[list[str], dict[str, str] | None, str]:
+    """Return (argv, windows_env, binary_label) for launching `agy acp`."""
+    return build_agy_cli_cmd(
+        acp_target=acp_target,
+        wsl_distro=wsl_distro,
+        proxy_url=proxy_url,
+        subcommand_args=["acp", *(extra_agy_flags or [])],
+    )
+
+
+def parse_agy_usage_json(raw_stdout: str) -> dict[str, Any]:
+    """Parse official `agy usage --json` stdout into normalized quota payload.
+
+    Returns `{"supported": False, "groups": [], ...}` whenever quota output is absent or unsupported.
+    """
+    now = time.time()
+    text = (raw_stdout or "").strip()
+    if not text:
+        return {"supported": False, "groups": [], "fetchedAt": now}
+
+    data_obj: dict[str, Any] | None = None
+    # Handle possible trailing/leading non-JSON lines cleanly
+    for candidate in (text, *reversed(text.splitlines())):
+        c = candidate.strip()
+        if not c.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(c)
+            if isinstance(parsed, dict):
+                data_obj = parsed
+                break
+        except Exception:
+            continue
+
+    if not data_obj:
+        return {"supported": False, "groups": [], "fetchedAt": now}
+
+    if str(data_obj.get("status") or "").upper() not in ("", "SUCCESS", "OK"):
+        return {"supported": False, "groups": [], "fetchedAt": now}
+
+    cmd_block = data_obj.get("command")
+    usage_data = cmd_block.get("data") if isinstance(cmd_block, dict) else data_obj
+    raw_groups = usage_data.get("groups") if isinstance(usage_data, dict) else None
+    if not isinstance(raw_groups, list) or not raw_groups:
+        return {"supported": False, "groups": [], "fetchedAt": now}
+
+    def _window_meta(raw_window: str, raw_name: str) -> tuple[str, str, int]:
+        w = (raw_window or "").strip().lower()
+        n = (raw_name or "").strip().lower()
+        if w in ("5h", "5hour", "5-hour") or "five hour" in n or "5h" in n:
+            return "5h", "5h", 0
+        if w in ("weekly", "week", "7d") or "weekly" in n:
+            return "weekly", "周", 1
+        if w in ("daily", "day", "24h") or "daily" in n:
+            return "daily", "日", 2
+        return (w or "other"), (raw_window or raw_name or "额度")[:6], 9
+
+    groups_out: list[dict[str, Any]] = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        raw_buckets = g.get("buckets")
+        if not isinstance(raw_buckets, list) or not raw_buckets:
+            continue
+        buckets_out: list[tuple[int, dict[str, Any]]] = []
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                continue
+            try:
+                frac_f = max(0.0, min(1.0, float(frac)))
+            except Exception:
+                continue
+            win_norm, label, order = _window_meta(str(b.get("window") or ""), str(b.get("name") or ""))
+            buckets_out.append(
+                (
+                    order,
+                    {
+                        "id": str(b.get("id") or f"{g.get('name', 'group')}-{win_norm}"),
+                        "window": win_norm,
+                        "label": label,
+                        "name": str(b.get("name") or ""),
+                        "remainingFraction": frac_f,
+                        "remainingPercent": int(round(frac_f * 100)),
+                        "resetTime": str(b.get("reset_time") or ""),
+                        "description": str(b.get("description") or ""),
+                    },
+                )
+            )
+        if not buckets_out:
+            continue
+        buckets_out.sort(key=lambda pair: pair[0])
+        groups_out.append(
+            {
+                "name": str(g.get("name") or "Models"),
+                "description": str(g.get("description") or ""),
+                "buckets": [item for _, item in buckets_out],
+            }
+        )
+
+    if not groups_out:
+        return {"supported": False, "groups": [], "fetchedAt": now}
+
+    return {
+        "supported": True,
+        "description": str((usage_data or {}).get("description") or ""),
+        "groups": groups_out,
+        "fetchedAt": now,
+    }
 
 
 def launch_official_login(
@@ -260,6 +377,9 @@ class AcpSessionManager:
         self.map_sessions: dict[str, AcpSessionHandle] = {}
         self.npc_hosts: dict[str, AcpSessionHandle] = {}
         self._cached_init_info: dict[str, Any] | None = None
+        self._cached_quota: dict[str, Any] | None = None
+        self._cached_quota_at: float = 0.0
+        self._quota_lock = asyncio.Lock()
 
     def _http_base_url(self) -> str:
         raw = (self.bridge_url or "").strip()
@@ -292,8 +412,69 @@ class AcpSessionManager:
         self.wsl_distro = wsl_distro
         self.proxy_url = proxy_url
         self._cached_init_info = None
+        self._cached_quota = None
+        self._cached_quota_at = 0.0
         if changed:
             await self.close_all()
+
+    async def fetch_quota_usage(
+        self,
+        force: bool = False,
+        ttl_seconds: float = 60.0,
+    ) -> dict[str, Any]:
+        """Query official `agy usage --json` with caching; gracefully returns supported=False if unavailable."""
+        now = time.time()
+        if (
+            not force
+            and self._cached_quota is not None
+            and (now - self._cached_quota_at) < ttl_seconds
+        ):
+            return self._cached_quota
+
+        async with self._quota_lock:
+            now = time.time()
+            if (
+                not force
+                and self._cached_quota is not None
+                and (now - self._cached_quota_at) < ttl_seconds
+            ):
+                return self._cached_quota
+
+            try:
+                cmd, env, _ = build_agy_cli_cmd(
+                    acp_target=self.acp_target,
+                    wsl_distro=self.wsl_distro,
+                    proxy_url=self.proxy_url,
+                    subcommand_args=["usage", "--json"],
+                )
+            except Exception:
+                res = {"supported": False, "groups": [], "fetchedAt": time.time()}
+                self._cached_quota = res
+                self._cached_quota_at = time.time()
+                return res
+
+            create_kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.DEVNULL,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "env": env,
+            }
+            if os.name == "nt":
+                create_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, **create_kwargs)
+                stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+                if proc.returncode == 0:
+                    res = parse_agy_usage_json(stdout_b.decode("utf-8", errors="replace"))
+                else:
+                    res = {"supported": False, "groups": [], "fetchedAt": time.time()}
+            except Exception:
+                res = {"supported": False, "groups": [], "fetchedAt": time.time()}
+
+            self._cached_quota = res
+            self._cached_quota_at = time.time()
+            return res
 
     def _build_mcp_servers(self, campaign_dir: Path) -> tuple[str, list[dict[str, Any]]]:
         cwd = to_wsl_path(campaign_dir) if self.acp_target == "wsl" else str(campaign_dir)

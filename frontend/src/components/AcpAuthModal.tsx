@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react'
 import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw } from 'lucide-react'
-import type { AcpAuthStatus } from '../services/api'
+import type { AcpAuthStatus, AcpQuotaResponse } from '../services/api'
+import { formatResetCountdown, quotaTone } from '../utils/quotaFormat'
 
 interface AcpAuthModalProps {
   open: boolean
   status: AcpAuthStatus | null
+  quota?: AcpQuotaResponse | null
+  quotaRefreshing?: boolean
   backendOnline: boolean
   npcModelTier: string
   showDemoCampaigns: boolean
   onClose: () => void
   onTriggerLogin: () => void
   onRefresh: () => void
+  onRefreshQuota?: () => void
   onToggleShowDemo: (next: boolean) => void
   onUpdateConfig: (cfg: {
     kpModel?: string
@@ -34,12 +38,15 @@ const NPC_TIER_OPTS = [
 export function AcpAuthModal({
   open,
   status,
+  quota,
+  quotaRefreshing,
   backendOnline,
   npcModelTier,
   showDemoCampaigns,
   onClose,
   onTriggerLogin,
   onRefresh,
+  onRefreshQuota,
   onToggleShowDemo,
   onUpdateConfig,
   onSaveRuntime,
@@ -154,6 +161,70 @@ export function AcpAuthModal({
               </div>
             )}
           </div>
+
+          {connected && quota?.supported && quota.groups.length > 0 && (
+            <div className="modal-quota-box">
+              <div className="modal-quota-head">
+                <span>账号额度剩余（agy usage）</span>
+                {onRefreshQuota && (
+                  <button
+                    type="button"
+                    className="modal-quota-refresh"
+                    disabled={quotaRefreshing}
+                    onClick={onRefreshQuota}
+                  >
+                    <RefreshCw size={11} className={quotaRefreshing ? 'spin' : ''} />
+                    {quotaRefreshing ? '刷新中…' : '刷新'}
+                  </button>
+                )}
+              </div>
+              {quota.groups.map((grp) => (
+                <div key={grp.name} className="modal-quota-group">
+                  <div className="modal-quota-group-title">
+                    <strong>{grp.name}</strong>
+                    {grp.description && (
+                      <span className="modal-quota-group-desc">
+                        {grp.description.replace(/^Models within this group:\s*/i, '')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="modal-quota-buckets">
+                    {grp.buckets.map((b) => {
+                      const tone = quotaTone(b.remainingPercent)
+                      const resetLabel = formatResetCountdown(b.resetTime)
+                      return (
+                        <div key={b.id} className="modal-quota-bucket">
+                          <div className="modal-quota-bucket-row">
+                            <span className="modal-quota-bucket-name">
+                              {b.window === '5h'
+                                ? '5 小时额度'
+                                : b.window === 'weekly'
+                                  ? '每周额度'
+                                  : b.name || b.label}
+                            </span>
+                            <span className="modal-quota-bucket-meta tabular">
+                              {resetLabel && (
+                                <span className="modal-quota-reset">{resetLabel}</span>
+                              )}
+                              <strong className={`acp-quota-pct ${tone}`}>
+                                {b.remainingPercent}%
+                              </strong>
+                            </span>
+                          </div>
+                          <div className="acp-quota-track modal">
+                            <div
+                              className={`acp-quota-fill ${tone}`}
+                              style={{ width: `${Math.max(2, b.remainingPercent)}%` }}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <div className="field-group">

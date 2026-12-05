@@ -40,10 +40,12 @@ import {
 import {
   api,
   type AcpAuthStatus,
+  type AcpQuotaResponse,
   type CampaignSnapshot,
   type SyncRemoteUpdate,
   type SyncStatusResponse,
 } from './services/api'
+import { formatBucketTooltip, quotaTone, selectQuotaGroup } from './utils/quotaFormat'
 import type {
   CampaignSummary,
   CharacterBoard,
@@ -119,6 +121,8 @@ export function App() {
 
   const [backendOnline, setBackendOnline] = useState(false)
   const [acpStatus, setAcpStatus] = useState<AcpAuthStatus | null>(null)
+  const [quota, setQuota] = useState<AcpQuotaResponse | null>(null)
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false)
   const [campaigns, setCampaigns] = useState<CampaignSummary[]>([])
   const [activeCampaignId, setActiveCampaignId] = useState<string>('')
   const [investigator, setInvestigator] = useState<InvestigatorSheet>(DEMO_INVESTIGATOR)
@@ -199,15 +203,32 @@ export function App() {
     }, 2800)
   }, [])
 
+  const refreshQuota = useCallback(async (force = false) => {
+    setQuotaRefreshing(true)
+    try {
+      const q = await api.getQuotaUsage(force)
+      setQuota(q.supported ? q : null)
+    } catch {
+      // Silently ignore quota errors so unsupported environments stay clean
+    } finally {
+      setQuotaRefreshing(false)
+    }
+  }, [])
+
   const refreshAuth = useCallback(async () => {
     try {
       const st = await api.getAuthStatus()
       setAcpStatus(st)
       setBackendOnline(true)
+      if (st.connected) {
+        void refreshQuota(true)
+      } else {
+        setQuota(null)
+      }
     } catch {
       setBackendOnline(false)
     }
-  }, [])
+  }, [refreshQuota])
 
   const loadLiveCampaign = useCallback(async (cid: string) => {
     try {
@@ -268,6 +289,9 @@ export function App() {
         ])
         if (cancelled) return
         setAcpStatus(authSt)
+        if (authSt.connected) {
+          void refreshQuota(false)
+        }
         if (syncSt) setSyncStatus(syncSt)
         if (listRes.campaigns.length > 0) {
           setCampaigns(listRes.campaigns)
@@ -432,6 +456,9 @@ export function App() {
           const used = Number(payload.used ?? 0)
           const size = Number(payload.size ?? 1048576)
           setContextUsage({ used, size })
+        } else if (type === 'quota_updated') {
+          const q = payload.quota as AcpQuotaResponse | undefined
+          if (q?.supported) setQuota(q)
         } else if (type === 'compaction_done') {
           setCompacting(false)
           const reason = payload.reason === 'auto' ? '已自动' : '已完成'
@@ -1588,6 +1615,10 @@ export function App() {
   const formatTokens = (n: number) =>
     n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : `${Math.round(n / 1000)}k`
 
+  const activeQuotaGroup = acpStatus?.connected
+    ? selectQuotaGroup(quota, acpStatus.currentModelId || acpStatus.currentModel)
+    : null
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -1597,10 +1628,14 @@ export function App() {
         investigator={investigator}
         acpConnected={acpStatus === null ? null : Boolean(acpStatus.connected)}
         subscriptionTier={acpStatus?.subscriptionTier}
+        currentModelId={acpStatus?.currentModelId || acpStatus?.currentModel}
+        quota={quota}
+        quotaRefreshing={quotaRefreshing}
         onSelectCampaign={handleSelectCampaign}
         onOpenNewCampaign={() => setNewCampaignOpen(true)}
         onOpenSheet={openSheet}
         onOpenAcpAuth={() => setAcpModalOpen(true)}
+        onRefreshQuota={() => void refreshQuota(true)}
       />
 
       <main className="main-pane">
@@ -2007,6 +2042,27 @@ export function App() {
                       <Minimize2 size={11} />
                       {compacting ? '整理中…' : '整理记忆'}
                     </button>
+                    {activeQuotaGroup && activeQuotaGroup.buckets.length > 0 && (
+                      <button
+                        type="button"
+                        className="composer-quota-pill tabular"
+                        onClick={() => setAcpModalOpen(true)}
+                        title={activeQuotaGroup.buckets
+                          .map((b) => formatBucketTooltip(activeQuotaGroup.name, b))
+                          .join('\n')}
+                      >
+                        <span className="composer-quota-sep">·</span>
+                        {activeQuotaGroup.buckets.slice(0, 2).map((b, i) => (
+                          <span
+                            key={b.id}
+                            className={`composer-quota-item ${quotaTone(b.remainingPercent)}`}
+                          >
+                            {i > 0 && <span className="composer-quota-slash">/</span>}
+                            {b.label} {b.remainingPercent}%
+                          </span>
+                        ))}
+                      </button>
+                    )}
                   </>
                 ) : (
                   '演示存档 · 点击「新开一局」启动真实 ACP'
@@ -2092,10 +2148,13 @@ export function App() {
       <AcpAuthModal
         open={acpModalOpen}
         status={acpStatus}
+        quota={quota}
+        quotaRefreshing={quotaRefreshing}
         backendOnline={backendOnline}
         npcModelTier={npcModelTier}
         showDemoCampaigns={showDemoCampaigns}
         onClose={() => setAcpModalOpen(false)}
+        onRefreshQuota={() => void refreshQuota(true)}
         onToggleShowDemo={(next) => {
           setShowDemoCampaigns(next)
           if (!next && DEMO_IDS.has(activeCampaignId)) {
@@ -2130,6 +2189,11 @@ export function App() {
           try {
             const st = await api.updateRuntimeConfig(cfg)
             setAcpStatus(st)
+            if (st.connected) {
+              void refreshQuota(true)
+            } else {
+              setQuota(null)
+            }
             showToast(
               st.connected
                 ? `已切换至 ${cfg.acpTarget === 'wsl' ? `WSL (${cfg.wslDistro})` : '本机 Windows'}`

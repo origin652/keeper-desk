@@ -389,6 +389,7 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
 
     # Tier-B automatic incremental sync right after KP turn persists
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    asyncio.create_task(_refresh_quota_background(campaign_id))
     await hub.broadcast(
         campaign_id,
         "undo_status_updated",
@@ -396,6 +397,16 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
     )
 
     return {"entry": entry}
+
+
+async def _refresh_quota_background(campaign_id: str) -> None:
+    """Silently refresh official `agy usage` (60s cached) and push to UI when supported."""
+    try:
+        quota = await acp_mgr.fetch_quota_usage(force=False, ttl_seconds=60.0)
+        if quota.get("supported"):
+            await hub.broadcast(campaign_id, "quota_updated", {"quota": quota})
+    except Exception:
+        pass
 
 
 async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> dict[str, Any]:
@@ -508,6 +519,12 @@ async def health():
 async def auth_status():
     status = await acp_mgr.probe_status()
     return status
+
+
+@app.get("/api/auth/quota")
+async def auth_quota(force: bool = False):
+    """Query official `agy usage --json`; returns supported=False cleanly if unavailable."""
+    return await acp_mgr.fetch_quota_usage(force=force)
 
 
 @app.post("/api/auth/login")

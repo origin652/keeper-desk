@@ -36,6 +36,30 @@ export interface AcpAuthStatus {
   error?: string
 }
 
+export interface AcpQuotaBucket {
+  id: string
+  window: string
+  label: string
+  name: string
+  remainingFraction: number
+  remainingPercent: number
+  resetTime: string
+  description: string
+}
+
+export interface AcpQuotaGroup {
+  name: string
+  description: string
+  buckets: AcpQuotaBucket[]
+}
+
+export interface AcpQuotaResponse {
+  supported: boolean
+  description?: string
+  groups: AcpQuotaGroup[]
+  fetchedAt?: number
+}
+
 export interface CampaignSnapshot {
   meta: CampaignSummary
   investigator: InvestigatorSheet
@@ -169,6 +193,8 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   checkHealth: () => apiJson<{ ok: boolean }>('/api/health'),
   getAuthStatus: () => apiJson<AcpAuthStatus>('/api/auth/status'),
+  getQuotaUsage: (force = false) =>
+    apiJson<AcpQuotaResponse>(`/api/auth/quota${force ? '?force=true' : ''}`),
   triggerLogin: () =>
     apiJson<{ launched: boolean; message: string }>('/api/auth/login', {
       method: 'POST',

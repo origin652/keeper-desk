@@ -2883,6 +2883,16 @@ async def undo_last_turn(campaign_id: str):
         meta_updated = db.update_meta({"acts": kept_acts})
         meta_updated["currentAct"] = kept_acts[-1] if kept_acts else None
         db.set_kv("campaign_meta", meta_updated)
+        prev_act = kept_acts[-1] if kept_acts else None
+        if prev_act:
+            db.set_act_reminder_state(
+                {
+                    "baseTurns": int(prev_act.get("turnIndex") or 0),
+                    "baseDay": int(prev_act.get("day") or 1),
+                    "lastActTurns": int(prev_act.get("turnIndex") or 0),
+                    "resetCount": 0,
+                }
+            )
         await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta_updated})
     db.set_kv("last_turn_guard", None)
 

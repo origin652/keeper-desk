@@ -183,7 +183,7 @@ class CampaignManager:
 
     def get_campaign_snapshot(self, campaign_id: str) -> dict[str, Any]:
         db = self.get_db(campaign_id)
-        meta = db.get_meta()
+        meta = db.ensure_legacy_act_backfilled()
         sheet = db.get_kv("investigator_sheet")
         if sheet is None:
             xlsx = self.campaign_dir(campaign_id) / "investigator.xlsx"

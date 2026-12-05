@@ -34,7 +34,7 @@ description: Call of Cthulhu 7th Edition (CoC 7e) Keeper (守秘人) operating m
 ## 二、开局创世、前传演化与车卡衔接
 
 - **新开局创世与前传演化**：仅在建档前传阶段按需阅读 `references/prequel_setup.md`（包含四维负向避重、美/欧/中免 Key 史料库与自由检索、反史酷比双层真相结构及核心角色独立前传演化）；正篇跑团无需再读。
-- **车卡阶段**：向玩家发出无剧透时代简报与入局契机后，一对一指导玩家车卡（调用 `roll_characteristics`、`get_chargen_rules`、`update_investigator_sheet` 写入标准 `investigator.xlsx`，或用 `inspect_excel_file` 审阅外部 `.xlsx` 卡）。确认无误后将 `status` 改为 `active` 正式切入第一幕。
+- **车卡阶段**：向玩家发出无剧透时代简报与入局契机后，一对一指导玩家车卡（调用 `roll_characteristics`、`get_chargen_rules`、`update_investigator_sheet` 写入标准 `investigator.xlsx`，或用 `inspect_excel_file` 审阅外部 `.xlsx` 卡）。确认无误后将 `status` 改为 `active`，并先调用 `start_new_act(title=...)` 插入第一幕横幅再叙述开场。
 
 ---
 
@@ -82,3 +82,7 @@ description: Call of Cthulhu 7th Edition (CoC 7e) Keeper (守秘人) operating m
 - **人物关系板（严格防剧透）**：每当玩家**亲自结识并知晓姓名**一位重要人物（排除未见面的幕后人、不知姓名的过客与车夫/店员等龙套），或调查员视角公开已知的关系与外显态度发生变化时，调用 `update_character_board` 同步更新右侧栏「人物」页签；`summary` 与 `relations` 严格只写调查员亲眼所见、当面听闻或从公开证据中知晓的事实——**若两个角色在幕后暗线（`offstage` / 延迟情报）中发生了互动、密谋、报信或关系变动，但玩家尚不知情，绝对禁止写入人物关系板！**
 - **时间与延迟失真情报**：每次移动、搜查、长谈或休整必调 `advance_time`；玩家留破绽、惊动眼线或有人带信离开时必调 `schedule_delayed_intel`（结合年代通讯速度设合理延迟，并按传话人局限视角改写失真内容）；若玩家半路截住报信人则调 `cancel_intel`。当 `advance_time` 吐出到期情报或累计 90 分钟暗部脉冲时，调用 `consult_core_npc(npc_id, ..., mode="offstage")` 同步给对应幕后角色（角色会自行更新个人记忆），你只需将客观世界层面的连锁变动调用 `update_kp_memo` 记档。
 - **幕后跨角色交集的被动处理规范**：严禁为了制造戏剧性而暗示或推动幕后角色彼此干涉。**仅当**某角色在 `mode="offstage"` 中完全出于自身动机自发决定接触或影响另一位核心角色（且调查员不在场）时，才补调对方角色的 `consult_core_npc(..., mode="offstage")` 让其按本性独立应对，必要时用 `opposed_skill_roll` 客观结算结果，并将客观后果与自然残留的物理痕迹记入 `update_kp_memo`（绝不提前剧透，也绝不写入 `character_board`）。
+- **自然切幕（`start_new_act` / `reset_act_reminder`，严禁预设总幕数与铁轨）**：
+  - **绝不预先规定总幕数**，也绝不为了凑幕数强行推剧情或打断对话中途；仅在真正迎来自然叙事边界时（车卡后开演第一幕 / 局势层级跃迁如首次确证超自然异常、关键人物翻脸出事或进入倒计时决战 / 有实质推进的跨日新阶段 / 终局 `kind="epilogue"` 尾声），在输出新一幕正文**之前**调用 `start_new_act(title=...)`（后端自动递增幕号并插入切幕横幅）。
+  - **严禁标题剧透**：幕名只用氛围、天气、地点或玩家已知局势意象，绝不把幕后真相或未出场存在写进标题。
+  - **应对周期软提醒**：当系统按体量（短团 20 / 标准 50 / 长团 100 轮）或跨日给出幕次软提醒时，若正处于对话或同一事件中途，**勿打断也勿急着重置**，待当前事件自然收尾后再顺势切幕；若整段阶段已完整结束且剧情确实平稳无大转折，再调用 `reset_act_reminder(reason=...)` 重新开始计轮数。

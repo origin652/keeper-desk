@@ -1594,3 +1594,96 @@ def test_scifi_sparks_opt_in_custom_count_and_one_shot_lock(tmp_path: Path, monk
         )
         hist = mcp_srv.read_play_history()
         assert "Obscure Story 1" in hist["avoid_dimensions"]["used_spark_titles"]
+
+
+def test_start_new_act_numbering_cooldown_and_epilogue(tmp_path: Path):
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    meta = cm.create_campaign(preference="测试切幕", campaign_scope="standard")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "inGameTime": "1924-11-15 09:00", "location": "伊利车站", "weather": "冷雨"})
+
+    with mcp_srv.use_campaign_context(db, cm.campaign_dir(cid), cm.history_file, bridge_url=""):
+        r1 = mcp_srv.start_new_act("伊利站台的冷雨")
+        assert r1["created"] is True
+        assert r1["act"]["number"] == 1
+        assert r1["act"]["label"] == "第一幕"
+        assert r1["cooldownNote"] is None
+
+        # Calling again immediately (<8 turns) still succeeds but returns soft cooldownNote
+        r2 = mcp_srv.start_new_act("泥炭下的暗潮")
+        assert r2["act"]["number"] == 2
+        assert r2["act"]["label"] == "第二幕"
+        assert r2["cooldownNote"] is not None
+
+        # Epilogue does not increment act label and suppresses future act reminders
+        rep = mcp_srv.start_new_act("冷雨初歇", kind="epilogue")
+        assert rep["act"]["label"] == "尾声"
+        assert rep["act"]["kind"] == "epilogue"
+        assert db.build_act_reminder_note(current_turns=200) == ""
+
+        entries = db.list_stream_entries()
+        dividers = [e for e in entries if e.get("type") == "act_divider"]
+        assert [d["label"] for d in dividers] == ["第一幕", "第二幕", "尾声"]
+        assert db.get_meta()["currentAct"]["label"] == "尾声"
+
+
+def test_legacy_act_backfill_and_scope_thresholds_20_50_100_with_reset(tmp_path: Path):
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+
+    # 1. Verify legacy active campaign backfill picks up Act 1 from markdown & increments to Act 2
+    meta = cm.create_campaign(preference="老存档兼容", campaign_scope="standard")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "day": 1})
+    db.append_stream_entry({"id": "p-1", "type": "player_action", "content": "开始"})
+    db.append_stream_entry(
+        {
+            "id": "kp-legacy-act1",
+            "type": "kp_narration",
+            "timestamp": "1924-11-15 09:00",
+            "content": "### 第一幕：伊利站台的冷雨\n\n冷雨拍打着石板……",
+        }
+    )
+    snap = cm.get_campaign_snapshot(cid)
+    assert snap["meta"]["currentAct"]["id"] == "kp-legacy-act1"
+    assert snap["meta"]["currentAct"]["label"] == "第一幕"
+    assert snap["meta"]["currentAct"]["title"] == "伊利站台的冷雨"
+
+    # Standard threshold = 50: 49 turns since Act 1 -> no reminder; 50 turns -> reminder fires!
+    assert db.build_act_reminder_note(current_turns=50) == ""  # baseTurns=1, diff=49
+    note_50 = db.build_act_reminder_note(current_turns=51)     # diff=50
+    assert "50" in note_50 and "reset_act_reminder" in note_50 and "对话或同一事件中途" in note_50
+
+    with mcp_srv.use_campaign_context(db, cm.campaign_dir(cid), cm.history_file, bridge_url=""):
+        # Calling reset_act_reminder clears reminder until another 50 turns pass
+        for i in range(51):
+            db.append_stream_entry({"id": f"pt-{i}", "type": "player_action", "content": f"turn {i}"})
+        res = mcp_srv.reset_act_reminder(reason="当前调查平稳推进，暂无大转折")
+        assert res["reset"] is True
+        assert res["nextThresholdTurns"] == 50
+        assert db.build_act_reminder_note() == ""
+        assert db.build_act_reminder_note(current_turns=res["baseTurns"] + 49) == ""
+        assert db.build_act_reminder_note(current_turns=res["baseTurns"] + 50) != ""
+
+        # Next start_new_act cleanly becomes 第二幕 (NOT 第一幕!)
+        r2 = mcp_srv.start_new_act("周日清晨的薄雾")
+        assert r2["act"]["number"] == 2
+        assert r2["act"]["label"] == "第二幕"
+        assert len(db.get_meta()["acts"]) == 2
+
+    # 2. Verify short=20 and long=100 thresholds explicitly
+    for scope, expected_thresh in (("short", 20), ("long", 100)):
+        m = cm.create_campaign(preference=f"scope-{scope}", campaign_scope=scope)
+        sdb = cm.get_db(m["id"])
+        sdb.update_meta({"status": "active", "day": 1})
+        with mcp_srv.use_campaign_context(sdb, cm.campaign_dir(m["id"]), cm.history_file, bridge_url=""):
+            mcp_srv.start_new_act("启幕")
+        assert sdb.build_act_reminder_note(current_turns=expected_thresh - 1) == ""
+        note = sdb.build_act_reminder_note(current_turns=expected_thresh)
+        assert f"{expected_thresh}" in note
+

@@ -32,6 +32,7 @@ interface ChatStreamProps {
   undoStatus?: UndoStatus | null
   undoing?: boolean
   kpBusy?: boolean
+  jumpToEntry?: { id: string; nonce: number } | null
   onOpenHandout: (handoutId: string) => void
   onDiceComplete: (requestId: string, record: DiceRollRecord) => void
   onRequestPush: (request: PendingDiceRequest, failedRoll: number) => void
@@ -63,25 +64,67 @@ export function ChatStream({
   undoStatus,
   undoing,
   kpBusy,
+  jumpToEntry,
   onOpenHandout,
   onDiceComplete,
   onRequestPush,
   onUndoLastTurn,
 }: ChatStreamProps) {
+  const scrollRef = useRef<HTMLDivElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [entries.length, streamingKp?.text])
 
+  useEffect(() => {
+    if (!jumpToEntry?.id || !scrollRef.current) return
+    const escaped = jumpToEntry.id.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    const target = scrollRef.current.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`)
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    target.classList.remove('act-jump-flash')
+    void target.offsetWidth
+    target.classList.add('act-jump-flash')
+    const timer = window.setTimeout(() => {
+      target.classList.remove('act-jump-flash')
+    }, 1600)
+    return () => window.clearTimeout(timer)
+  }, [jumpToEntry])
+
   return (
-    <div className="chat-scroll">
+    <div className="chat-scroll" ref={scrollRef}>
       <div className="chat-measure">
         {entries.map((entry) => {
           if (entry.type === 'system_divider') {
             return (
-              <div key={entry.id} className="stream-divider animate-entry">
+              <div key={entry.id} data-entry-id={entry.id} className="stream-divider animate-entry">
                 <span>{entry.label}</span>
+              </div>
+            )
+          }
+
+          if (entry.type === 'act_divider') {
+            const metaBits = [entry.inGameTime, entry.location, entry.weather].filter(
+              (v) => v && v.trim() && v !== '—'
+            )
+            return (
+              <div
+                key={entry.id}
+                data-entry-id={entry.id}
+                className={`act-banner animate-entry ${entry.kind === 'epilogue' ? 'is-epilogue' : ''}`}
+              >
+                <div className="act-banner-rule" aria-hidden="true">
+                  <span className="act-banner-diamond" />
+                </div>
+                <div className="act-banner-kicker">{entry.label}</div>
+                <h2 className="act-banner-title">{entry.title}</h2>
+                {metaBits.length > 0 && (
+                  <div className="act-banner-meta tabular">{metaBits.join(' · ')}</div>
+                )}
+                <div className="act-banner-rule" aria-hidden="true">
+                  <span className="act-banner-diamond" />
+                </div>
               </div>
             )
           }
@@ -90,6 +133,7 @@ export function ChatStream({
             return (
               <article
                 key={entry.id}
+                data-entry-id={entry.id}
                 className="kp-block animate-entry"
                 data-notable-source={
                   entry.sceneTag ? `KP · ${entry.sceneTag}` : `KP 叙述 · ${entry.timestamp}`

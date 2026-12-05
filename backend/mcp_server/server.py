@@ -37,7 +37,7 @@ from mcp_server.archives import (
     sample_scifi_sparks_live,
     search_historical_archives_live,
 )
-from mcp_server.db import CampaignDB
+from mcp_server.db import ACT_REMINDER_THRESHOLDS, CampaignDB, format_act_label
 from mcp_server.excel_sheet import (
     create_handout_excel,
     inspect_any_excel,
@@ -1116,6 +1116,125 @@ def update_campaign_meta(
 
 
 @mcp.tool()
+def start_new_act(
+    title: str,
+    kind: Literal["act", "epilogue"] = "act",
+) -> dict[str, Any]:
+    """在叙事迎来自然大转折、正式开演或落幕尾声时，向事件流插入精致的切幕横幅并自动递增幕次。
+
+    使用原则：
+    - 绝不预设总幕数，也绝不为了切幕而打断对话中途或强推剧情；
+    - 务必在输出新一幕正文**之前**调用本工具，横幅会自动排在你的叙述正文正上方；
+    - `title` 严禁剧透未揭露的真相或幕后实体，只用氛围、天气、地点或玩家已知局势意象命名（例如「伊利站台的冷雨」「周日清晨的薄雾」）；
+    - `kind="act"` 由后端自动递增编号（第一幕、第二幕…，老存档自动补录第一幕并从第二幕续编）；`kind="epilogue"` 用于终局收束「尾声」。
+    """
+    clean_title = str(title or "").strip().strip("《》「」\"' ")
+    if not clean_title:
+        return {"error": "title 不能为空，请提供一个简短且不含剧透的幕名。"}
+
+    db = _db()
+    meta = db.ensure_legacy_act_backfilled()
+    acts: list[dict[str, Any]] = list(meta.get("acts") or [])
+    current_turns = db.count_player_turns()
+    cur_day = int(meta.get("day") or 1)
+    reminder_state = db.get_act_reminder_state()
+    last_act_turns = int(reminder_state.get("lastActTurns") or 0)
+
+    cooldown_note: str | None = None
+    if acts and kind != "epilogue" and (current_turns - last_act_turns) < 8:
+        cooldown_note = (
+            f"提示：距离上一幕仅间隔 {max(0, current_turns - last_act_turns)} 轮对话，"
+            "非剧烈剧情拐点建议保持克制，避免过于频繁切幕。"
+        )
+
+    existing_act_nums = [int(a.get("number") or 0) for a in acts if a.get("kind") != "epilogue"]
+    next_number = (max(existing_act_nums) if existing_act_nums else 0) + 1
+    label = format_act_label(next_number, kind)
+
+    entry_id = f"act-{uuid.uuid4().hex[:8]}"
+    in_game_time = str(meta.get("inGameTime") or "")
+    location = str(meta.get("location") or "")
+    weather = str(meta.get("weather") or "")
+
+    act_record: dict[str, Any] = {
+        "id": entry_id,
+        "number": next_number,
+        "kind": kind,
+        "label": label,
+        "title": clean_title,
+        "inGameTime": in_game_time,
+        "location": location,
+        "weather": weather,
+        "day": cur_day,
+        "turnIndex": current_turns,
+    }
+    stream_entry: dict[str, Any] = {
+        "id": entry_id,
+        "type": "act_divider",
+        "actNumber": next_number,
+        "kind": kind,
+        "label": label,
+        "title": clean_title,
+        "inGameTime": in_game_time,
+        "location": location,
+        "weather": weather,
+        "timestamp": in_game_time,
+    }
+
+    db.append_stream_entry(stream_entry)
+    acts.append(act_record)
+    meta = db.update_meta({"acts": acts, "currentAct": act_record})
+    db.set_act_reminder_state(
+        {
+            "baseTurns": current_turns,
+            "baseDay": cur_day,
+            "lastActTurns": current_turns,
+            "resetCount": 0,
+        }
+    )
+
+    _push_ui_event("stream_entry", {"entry": stream_entry})
+    _push_ui_event("campaign_meta_updated", {"meta": meta})
+    return {
+        "created": True,
+        "act": act_record,
+        "totalActs": len(acts),
+        "cooldownNote": cooldown_note,
+    }
+
+
+@mcp.tool()
+def reset_act_reminder(reason: str = "") -> dict[str, Any]:
+    """当幕次软提醒触发、且当前一段事件已经完整结束但确实没有迎来叙事大转折时，静默重置幕次计轮进度。
+
+    注意：如果正处于对话或同一事件中途，请先演完当前事件再决定是否切幕，不必急着重置；
+    仅当整段阶段已平稳收束、确认暂无切幕必要时再调用本工具，重新开始累计本档轮数（短团 20 / 标准 50 / 长团 100）。
+    """
+    db = _db()
+    meta = db.ensure_legacy_act_backfilled()
+    current_turns = db.count_player_turns()
+    cur_day = int(meta.get("day") or 1)
+    prev = db.get_act_reminder_state()
+    scope = str(meta.get("campaignScope") or "standard").strip().lower()
+    threshold = ACT_REMINDER_THRESHOLDS.get(scope, 50)
+    next_state = {
+        "baseTurns": current_turns,
+        "baseDay": cur_day,
+        "lastActTurns": int(prev.get("lastActTurns") or 0),
+        "resetCount": int(prev.get("resetCount") or 0) + 1,
+        "lastResetReason": str(reason or "").strip()[:200],
+    }
+    db.set_act_reminder_state(next_state)
+    return {
+        "reset": True,
+        "baseTurns": current_turns,
+        "baseDay": cur_day,
+        "nextThresholdTurns": threshold,
+        "resetCount": next_state["resetCount"],
+    }
+
+
+@mcp.tool()
 def register_core_npc(
     npc_id: str,
     name: str,
@@ -1459,6 +1578,9 @@ def advance_time(minutes: int, weather: str | None = None) -> dict[str, Any]:
             f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
             "请对相关幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
         )
+    act_note = _db().build_act_reminder_note()
+    if act_note:
+        action_parts.append(act_note)
 
     next_action = "\n".join(action_parts) if action_parts else None
 

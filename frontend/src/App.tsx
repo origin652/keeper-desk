@@ -16,6 +16,8 @@ import {
   MoreHorizontal,
   Minimize2,
   BookMarked,
+  BookOpen,
+  ChevronDown,
   X,
   Cloud,
   CloudOff,
@@ -155,9 +157,12 @@ export function App() {
     useRealEventSearch: boolean
   }>({ running: false, preference: '', useRealEventSearch: true })
   const [toast, setToast] = useState<string | null>(null)
+  const [actMenuOpen, setActMenuOpen] = useState(false)
+  const [jumpToEntry, setJumpToEntry] = useState<{ id: string; nonce: number } | null>(null)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const actMenuRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<WebSocket | null>(null)
 
   const visibleCampaigns = showDemoCampaigns
@@ -235,6 +240,12 @@ export function App() {
     try {
       const snap = await api.getCampaign(cid)
       setActiveCampaignId(cid)
+      if (snap.meta) {
+        setCampaigns((prev) =>
+          prev.map((c) => (c.id === cid ? { ...c, ...snap.meta } : c))
+        )
+      }
+      setActMenuOpen(false)
       if (snap.investigator) setInvestigator(snap.investigator)
       setHandouts(snap.handouts ?? [])
       setSelectedHandoutId(snap.handouts?.[0]?.id ?? null)
@@ -1678,6 +1689,27 @@ export function App() {
     ? selectQuotaGroup(quota, acpStatus.currentModelId || acpStatus.currentModel)
     : null
 
+  const campaignActs = activeCampaign.acts ?? []
+  const currentAct =
+    activeCampaign.currentAct ??
+    (campaignActs.length > 0 ? campaignActs[campaignActs.length - 1] : null)
+
+  useEffect(() => {
+    if (!actMenuOpen) return
+    const onDocClick = (e: MouseEvent) => {
+      if (actMenuRef.current && !actMenuRef.current.contains(e.target as Node)) {
+        setActMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [actMenuOpen])
+
+  const handleJumpToAct = (entryId: string) => {
+    setActMenuOpen(false)
+    setJumpToEntry({ id: entryId, nonce: Date.now() })
+  }
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -1719,6 +1751,53 @@ export function App() {
                 </span>
               </span>
             </div>
+
+            {currentAct && (
+              <div className="act-nav-wrap" ref={actMenuRef}>
+                <button
+                  type="button"
+                  className={`act-nav-btn ${actMenuOpen ? 'active' : ''}`}
+                  onClick={() => setActMenuOpen((v) => !v)}
+                  title={`${currentAct.label} · ${currentAct.title}（点击展开幕次目录跳转）`}
+                >
+                  <BookOpen size={12} />
+                  <span className="act-nav-label">{currentAct.label}</span>
+                  <span className="act-nav-title">{currentAct.title}</span>
+                  <ChevronDown size={11} className="act-nav-caret" />
+                </button>
+                {actMenuOpen && (
+                  <div className="act-popover animate-entry">
+                    <div className="act-popover-head">
+                      <span>幕次目录</span>
+                      <span className="tabular">{campaignActs.length || 1} 幕</span>
+                    </div>
+                    <div className="act-popover-list">
+                      {(campaignActs.length > 0 ? campaignActs : [currentAct]).map((act) => {
+                        const isCur = act.id === currentAct.id
+                        return (
+                          <button
+                            key={act.id}
+                            type="button"
+                            className={`act-popover-item ${isCur ? 'current' : ''}`}
+                            onClick={() => handleJumpToAct(act.id)}
+                          >
+                            <div className="act-popover-row">
+                              <span className="act-popover-badge">{act.label}</span>
+                              <span className="act-popover-name">{act.title}</span>
+                            </div>
+                            {(act.inGameTime || act.location) && (
+                              <div className="act-popover-sub tabular">
+                                {[act.inGameTime, act.location].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="topbar-right" ref={menuRef}>
@@ -1876,6 +1955,7 @@ export function App() {
           undoStatus={undoStatus}
           undoing={undoing}
           kpBusy={Boolean(focusStatus) || Boolean(streamingKp)}
+          jumpToEntry={jumpToEntry}
           onOpenHandout={openHandout}
           onDiceComplete={handleDiceComplete}
           onRequestPush={handleRequestPush}

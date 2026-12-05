@@ -175,6 +175,32 @@ export type StreamEntry =
       type: 'system_divider'
       label: string
     }
+  | {
+      id: string
+      type: 'act_divider'
+      actNumber: number
+      kind: 'act' | 'epilogue'
+      label: string
+      title: string
+      inGameTime?: string
+      location?: string
+      weather?: string
+      timestamp?: string
+    }
+
+export interface ActRecord {
+  id: string
+  number: number
+  kind: 'act' | 'epilogue'
+  label: string
+  title: string
+  inGameTime?: string
+  location?: string
+  weather?: string
+  day?: number
+  turnIndex?: number
+  legacy?: boolean
+}
 
 export interface InvestigatorSkill {
   name: string
@@ -299,4 +325,6 @@ export interface CampaignSummary {
   realEventSeed?: string
   status: 'prequel' | 'active' | 'chargen' | 'archived'
   investigatorName: string
+  currentAct?: ActRecord | null
+  acts?: ActRecord[]
 }

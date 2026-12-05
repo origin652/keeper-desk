@@ -6,10 +6,34 @@ Strictly isolated from player-visible handouts/ and from Core NPC Subagents.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+
+
+ACT_REMINDER_THRESHOLDS: dict[str, int] = {
+    "short": 20,
+    "standard": 50,
+    "long": 100,
+}
+
+_CN_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+_LEGACY_ACT1_RE = re.compile(r"第\s*[一1]\s*幕\s*[：:·\-—\s]+\s*([^\n#*`]{1,40})")
+
+
+def format_act_label(number: int, kind: str = "act") -> str:
+    if kind == "epilogue":
+        return "尾声"
+    n = max(1, int(number))
+    if n < 10:
+        return f"第{_CN_DIGITS[n]}幕"
+    if n == 10:
+        return "第十幕"
+    if n < 20:
+        return f"第十{_CN_DIGITS[n - 10]}幕"
+    return f"第{n}幕"
 
 
 class CampaignDB:
@@ -880,3 +904,132 @@ class CampaignDB:
             for rid in ids:
                 conn.execute("DELETE FROM kv_state WHERE key = ?", (f"roll_preview:{rid}",))
             return int(cur.rowcount or 0)
+
+    # --- Narrative Acts / Chapters & Soft Reminder State ---
+    def count_player_turns(self) -> int:
+        entries = self.list_stream_entries()
+        return sum(1 for e in entries if e.get("type") == "player_action")
+
+    def get_act_reminder_state(self) -> dict[str, Any]:
+        return self.get_kv(
+            "act_reminder_state",
+            {
+                "baseTurns": 0,
+                "baseDay": 1,
+                "lastActTurns": 0,
+                "resetCount": 0,
+            },
+        )
+
+    def set_act_reminder_state(self, state: dict[str, Any]) -> None:
+        self.set_kv("act_reminder_state", state)
+
+    def ensure_legacy_act_backfilled(self) -> dict[str, Any]:
+        """For older active campaigns created before `start_new_act`, backfill Act 1 non-destructively."""
+        meta = self.get_meta()
+        existing_acts = meta.get("acts")
+        if isinstance(existing_acts, list) and len(existing_acts) > 0:
+            if not meta.get("currentAct"):
+                meta = self.update_meta({"currentAct": existing_acts[-1]})
+            return meta
+        if meta.get("status") != "active":
+            return meta
+
+        entries = self.list_stream_entries()
+        act1_entry: dict[str, Any] | None = None
+        act1_title = ""
+        act1_turn_idx = 0
+        player_turns_seen = 0
+
+        for e in entries:
+            etype = e.get("type")
+            if etype == "player_action":
+                player_turns_seen += 1
+                continue
+            if etype == "kp_narration":
+                content = str(e.get("content") or "")
+                m = _LEGACY_ACT1_RE.search(content)
+                if m:
+                    act1_entry = e
+                    act1_title = m.group(1).strip().strip("《》「」\"' ")
+                    act1_turn_idx = player_turns_seen
+                    break
+
+        if act1_entry is None:
+            player_turns_seen = 0
+            for e in entries:
+                if e.get("type") == "player_action":
+                    player_turns_seen += 1
+                elif e.get("type") == "kp_narration" and player_turns_seen >= 1:
+                    act1_entry = e
+                    act1_title = str(meta.get("location") or meta.get("title") or "开篇")
+                    act1_turn_idx = player_turns_seen
+                    break
+
+        if act1_entry is None:
+            return meta
+
+        act1 = {
+            "id": str(act1_entry.get("id") or "act-legacy-1"),
+            "number": 1,
+            "kind": "act",
+            "label": "第一幕",
+            "title": act1_title or "序章启幕",
+            "inGameTime": str(act1_entry.get("timestamp") or meta.get("inGameTime") or ""),
+            "location": str(meta.get("location") or ""),
+            "weather": str(meta.get("weather") or ""),
+            "day": 1,
+            "turnIndex": act1_turn_idx,
+            "legacy": True,
+        }
+        meta = self.update_meta({"acts": [act1], "currentAct": act1})
+        if self.get_kv("act_reminder_state") is None:
+            self.set_act_reminder_state(
+                {
+                    "baseTurns": act1_turn_idx,
+                    "baseDay": 1,
+                    "lastActTurns": act1_turn_idx,
+                    "resetCount": 0,
+                }
+            )
+        return meta
+
+    def build_act_reminder_note(self, current_turns: int | None = None) -> str:
+        """Return a soft, scope-aware act-transition reminder only when thresholds or a new day are reached."""
+        meta = self.ensure_legacy_act_backfilled()
+        if meta.get("status") != "active":
+            return ""
+        cur_act = meta.get("currentAct") if isinstance(meta.get("currentAct"), dict) else None
+        if cur_act and cur_act.get("kind") == "epilogue":
+            return ""
+
+        scope = str(meta.get("campaignScope") or "standard").strip().lower()
+        threshold = ACT_REMINDER_THRESHOLDS.get(scope, 50)
+        turns = self.count_player_turns() if current_turns is None else int(current_turns)
+        cur_day = int(meta.get("day") or 1)
+        state = self.get_act_reminder_state()
+        base_turns = int(state.get("baseTurns") or 0)
+        base_day = int(state.get("baseDay") or 1)
+
+        turns_since = max(0, turns - base_turns)
+        crossed_day = cur_day > base_day
+
+        if turns_since < threshold and not crossed_day:
+            return ""
+
+        reasons: list[str] = []
+        if turns_since >= threshold:
+            reasons.append(f"距上次切幕/重置已过 {turns_since} 轮（本档参考阈值 {threshold} 轮）")
+        if crossed_day:
+            reasons.append(f"游戏内已跨入第 {cur_day} 日")
+        cur_desc = (
+            f"「{cur_act.get('label', '第一幕')} · {cur_act.get('title', '')}」"
+            if cur_act
+            else "尚未正式登记第一幕"
+        )
+        return (
+            f"【幕次节奏软提醒 · 仅作参考，严禁硬切】当前处于{cur_desc}，{'，且'.join(reasons)}。"
+            "若本轮正处于对话或同一事件中途，切勿打断，也暂不必急着重置，待这段场景/事件自然收尾并迎来明显叙事拐点时，"
+            "在正文前调用 `start_new_act(title=...)` 顺势切入下一幕（标题严禁剧透未揭露真相）；"
+            "若当前阶段已完整结束且剧情确实平稳无大转折，可调用 `reset_act_reminder(reason=...)` 重新开始计轮数。"
+        )

@@ -237,7 +237,7 @@ async def _ensure_campaign_session(campaign_id: str):
     return handle
 
 
-def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0) -> str:
+def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0, act_note: str = "") -> str:
     """Build a lightweight per-turn anti-drift speech reminder anchored to this campaign's stage."""
     era = str(meta.get("era") or "").strip()
     loc = str(meta.get("location") or "").strip()
@@ -247,18 +247,21 @@ def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0) -> str:
         tone_hint = f"本局语感基调（KP 开局定调）：{custom}"
     else:
         tone_hint = f"本局舞台：{stage}，请严格贴合当地年代与人物身份的真实口语发声，避开不合该地域/时代的方言俗语、跨年代词或网文套话"
-    pacing_clause = ""
+    extra_clauses: list[str] = []
     if str(meta.get("campaignScope") or "standard") == "short" and player_turns >= 45:
-        pacing_clause = (
+        extra_clauses.append(
             "5) 紧凑短团软收束：当前已进入短团后程，如调查员已逼近核心真相，不再横生额外支线，顺势推动关键矛盾收束。"
         )
+    if act_note:
+        extra_clauses.append(act_note)
+    extra_str = (" " + " ".join(extra_clauses)) if extra_clauses else ""
     return (
         f"[隐性执业锚点 · 勿向玩家提及：{tone_hint}。"
         "1) 去 AI 报告体与人物语感：叙述正文一律用自然段落白描，即使做化验/医学/线索分析也严禁使用 `- ` 项目符号清单与满屏 `**加粗划重点**`，避开反复套用“并不是 A，而是 B”与“摘眼镜揉眉心/嘴角扯动苦笑/低声叹气/顿了顿没把话说满”等 AI 套牌；全体人物严格按本局语感与各自的 `voice_profile` 说话，避开评书茶馆套话或一次打包背诵四要素；"
         "2) 严禁复读与配角总结尾段：未变化的静态姿态或环境道具说过一次即可；严禁借同行配角把已说过的判断换词复读当每轮总结（玩家未新问到他时可安静在旁，不必强行插话）；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
         "3) 积极交骰与规则准确：每轮判断玩家行动是否涉及观察细查、有防备/利益牵扯的社交交涉、体能潜行、专业分析或格斗风险——有不确定性就先停在结果前调 request_player_roll（好扮演给奖励骰而非免检定；常规主动技能保持 allow_push=True，仅战斗/幸运/SC/纯瞬时回忆才关；宣布孤注一掷必传 kind='push_confirm'）；"
         "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。"
-        f"{pacing_clause}]"
+        f"{extra_str}]"
     )
 
 
@@ -306,7 +309,11 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
             player_turns = sum(
                 1 for e in db.list_stream_entries() if e.get("type") == "player_action"
             )
-            effective_prompt = f"{effective_prompt}\n\n{_build_style_anchor(meta, player_turns=player_turns)}"
+            act_note = db.build_act_reminder_note(current_turns=player_turns)
+            effective_prompt = (
+                f"{effective_prompt}\n\n"
+                f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note)}"
+            )
 
         await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
         full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
@@ -474,19 +481,36 @@ async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> 
                 verbatim_lines.append(
                     f"[下发资料 {ts}] {e.get('title', '')}（{e.get('fileName', '')}）"
                 )
+            elif t == "act_divider":
+                verbatim_lines.append(
+                    f"[切幕横幅 {ts}] {e.get('label', '')} · {e.get('title', '')}"
+                )
         recent_block = (
             "\n\n【压缩前最近几轮完整原文（供无缝衔接现场语气、站位与未说完的话头）】\n"
             + "\n".join(verbatim_lines)
             if verbatim_lines
             else ""
         )
+        meta_now = db.ensure_legacy_act_backfilled()
+        acts_list = meta_now.get("acts") if isinstance(meta_now.get("acts"), list) else []
+        act_summary_block = ""
+        if acts_list:
+            cur_act = meta_now.get("currentAct") or acts_list[-1]
+            chain = " → ".join(
+                f"{a.get('label', '')}《{a.get('title', '')}》" for a in acts_list if isinstance(a, dict)
+            )
+            act_summary_block = (
+                f"\n\n【当前幕次进度】当前处于 {cur_act.get('label', '')}《{cur_act.get('title', '')}》"
+                f"（过往幕次：{chain}）。后续遇到自然叙事大转折或终局尾声时可调用 `start_new_act`；"
+                "若提醒触发但当前阶段平稳无转折，可调用 `reset_act_reminder`。"
+            )
         encounters_md = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
         encounters_block = f"\n\n{encounters_md}" if encounters_md else ""
         reanchor_prompt = (
             "[系统内部指令 · 上下文压缩已完成，切勿向玩家输出剧情]\n"
             "请立刻阅读 `.agents/skills/coc7-kp/SKILL.md`，并调用 `read_kp_memo`、`get_investigator_sheet` 与 `list_handouts`，"
             "将精确的真相档案、延迟情报队列、角色卡、明仓纸质资料以及已见面关键人物交谈脉络重新载入当前视野。"
-            f"{encounters_block}{recent_block}\n\n完成后只回复“真值已回捞”。"
+            f"{act_summary_block}{encounters_block}{recent_block}\n\n完成后只回复“真值已回捞”。"
         )
         await acp_mgr.send_prompt(handle, reanchor_prompt, suppress_stream=True, timeout=180)
 
@@ -2618,6 +2642,16 @@ async def undo_last_turn(campaign_id: str):
     db.delete_stream_entries(ev["turnEntryIds"])
     if ev["pendingRollIds"]:
         db.delete_pending_rolls(ev["pendingRollIds"])
+    # If the undone turn inserted an act_divider, cleanly roll back meta["acts"] & currentAct
+    removed_set = set(ev["turnEntryIds"])
+    meta_cur = db.get_meta()
+    acts_cur = meta_cur.get("acts")
+    if isinstance(acts_cur, list) and any(str(a.get("id")) in removed_set for a in acts_cur if isinstance(a, dict)):
+        kept_acts = [a for a in acts_cur if isinstance(a, dict) and str(a.get("id")) not in removed_set]
+        meta_updated = db.update_meta({"acts": kept_acts})
+        meta_updated["currentAct"] = kept_acts[-1] if kept_acts else None
+        db.set_kv("campaign_meta", meta_updated)
+        await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta_updated})
     db.set_kv("last_turn_guard", None)
 
     # Reset KP ACP session so the LLM conversation history also forgets the undone turn cleanly

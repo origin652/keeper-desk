@@ -71,6 +71,13 @@ interface CaseFileDrawerProps {
   onSendMapMessage: (text: string) => void
   onClearMapChat: () => void
   onUpdateInventory: (gear: string[], stashedGear: StashedItem[]) => void
+  onRequestInventoryTransfer: (
+    direction: 'stash' | 'retrieve',
+    items: string[],
+    location?: string
+  ) => void
+  inventoryTransferLocked?: boolean
+  inventoryTransferLockReason?: string
   onUpdateCharacterNote: (charId: string, note: string) => void
   onRefreshCharacterBoard?: () => void
 }
@@ -275,6 +282,9 @@ export function CaseFileDrawer({
   onSendMapMessage,
   onClearMapChat,
   onUpdateInventory,
+  onRequestInventoryTransfer,
+  inventoryTransferLocked,
+  inventoryTransferLockReason,
   onUpdateCharacterNote,
   onRefreshCharacterBoard,
 }: CaseFileDrawerProps) {
@@ -291,6 +301,9 @@ export function CaseFileDrawer({
   const [inventoryOpen, setInventoryOpen] = useState(true)
   const [stashingIdx, setStashingIdx] = useState<number | null>(null)
   const [stashLocInput, setStashLocInput] = useState('')
+  const [selectedGearItems, setSelectedGearItems] = useState<string[]>([])
+  const [selectedStashItems, setSelectedStashItems] = useState<string[]>([])
+  const [batchStashLoc, setBatchStashLoc] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const mapBottomRef = useRef<HTMLDivElement>(null)
   const mapTextareaRef = useRef<HTMLTextAreaElement>(null)
@@ -1117,135 +1130,323 @@ export function CaseFileDrawer({
             {inventoryOpen && (
               <div className="inventory-body">
                 <div className="inventory-section">
-                  <div className="inventory-subhead">随身携带</div>
-                  {(investigator.gear ?? []).length === 0 ? (
-                    <div className="inventory-empty">暂无随身记录</div>
-                  ) : (
-                    <div className="inventory-list">
-                      {(investigator.gear ?? []).map((item, idx) => (
-                        <div key={`${item}-${idx}`} className="inventory-item-wrap">
-                          <div className="inventory-row">
-                            <span className="inventory-item-name">{item}</span>
-                            <div className="inventory-row-actions">
+                  <div className="inventory-subhead-row">
+                    <span className="inventory-subhead">随身携带</span>
+                    <span className="inventory-subhead-hint">可多选 · 由 KP 判定并扮演</span>
+                  </div>
+                  {(() => {
+                    const currentGear = investigator.gear ?? []
+                    const activeSelectedGear = selectedGearItems.filter((g) =>
+                      currentGear.includes(g)
+                    )
+                    return (
+                      <>
+                        {activeSelectedGear.length > 0 && (
+                          <form
+                            className="inventory-batch-bar animate-entry"
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              if (inventoryTransferLocked) return
+                              onRequestInventoryTransfer(
+                                'stash',
+                                activeSelectedGear,
+                                batchStashLoc.trim()
+                              )
+                              setSelectedGearItems([])
+                              setBatchStashLoc('')
+                              setStashingIdx(null)
+                            }}
+                          >
+                            <div className="inventory-batch-top">
+                              <span className="notebook-select-count">
+                                已勾 {activeSelectedGear.length} 件随身物品
+                              </span>
                               <button
                                 type="button"
-                                className="inventory-action-btn"
+                                className="notebook-select-clear"
                                 onClick={() => {
-                                  if (stashingIdx === idx) {
-                                    setStashingIdx(null)
-                                  } else {
-                                    setStashingIdx(idx)
-                                    setStashLocInput('')
-                                  }
+                                  setSelectedGearItems([])
+                                  setBatchStashLoc('')
                                 }}
-                                title="移至存放他处并标注地点"
+                              >
+                                清空
+                              </button>
+                            </div>
+                            <div className="inventory-batch-form-row">
+                              <input
+                                className="field-input"
+                                placeholder="放在哪儿？（留空则放手边/此处）"
+                                value={batchStashLoc}
+                                onChange={(e) => setBatchStashLoc(e.target.value)}
+                                disabled={inventoryTransferLocked}
+                              />
+                              <button
+                                type="submit"
+                                className="notebook-select-go"
+                                disabled={inventoryTransferLocked}
+                                title={
+                                  inventoryTransferLocked
+                                    ? inventoryTransferLockReason || '当前状态暂不可整理物品'
+                                    : '向主对话提交，由 KP 判断此刻能否放下并扮演'
+                                }
                               >
                                 放他处
                               </button>
-                              <button
-                                type="button"
-                                className="inventory-action-btn danger"
-                                onClick={() => {
-                                  const nextGear = (investigator.gear ?? []).filter(
-                                    (_, i) => i !== idx
-                                  )
-                                  onUpdateInventory(nextGear, investigator.stashedGear ?? [])
-                                }}
-                                title="移除（已消耗/已转交）"
-                              >
-                                <X size={11} />
-                              </button>
                             </div>
+                          </form>
+                        )}
+                        {currentGear.length === 0 ? (
+                          <div className="inventory-empty">暂无随身记录</div>
+                        ) : (
+                          <div className="inventory-list">
+                            {currentGear.map((item, idx) => {
+                              const isChecked = activeSelectedGear.includes(item)
+                              return (
+                                <div key={`${item}-${idx}`} className="inventory-item-wrap">
+                                  <div
+                                    className={`inventory-row ${isChecked ? 'selected' : ''}`}
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`inventory-check-btn ${
+                                        isChecked ? 'checked' : ''
+                                      }`}
+                                      onClick={() =>
+                                        setSelectedGearItems((prev) =>
+                                          prev.includes(item)
+                                            ? prev.filter((x) => x !== item)
+                                            : [...prev, item]
+                                        )
+                                      }
+                                      title={isChecked ? '取消勾选' : '勾选后批量放他处'}
+                                    >
+                                      {isChecked && <Check size={10} />}
+                                    </button>
+                                    <span className="inventory-item-name">{item}</span>
+                                    <div className="inventory-row-actions">
+                                      <button
+                                        type="button"
+                                        className="inventory-action-btn"
+                                        disabled={inventoryTransferLocked}
+                                        onClick={() => {
+                                          if (stashingIdx === idx) {
+                                            setStashingIdx(null)
+                                          } else {
+                                            setStashingIdx(idx)
+                                            setStashLocInput('')
+                                          }
+                                        }}
+                                        title={
+                                          inventoryTransferLocked
+                                            ? inventoryTransferLockReason || '当前状态暂不可切换'
+                                            : '请求 KP 判定能否放到他处并扮演'
+                                        }
+                                      >
+                                        放他处
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="inventory-action-btn danger"
+                                        onClick={() => {
+                                          const nextGear = currentGear.filter(
+                                            (_, i) => i !== idx
+                                          )
+                                          setSelectedGearItems((prev) =>
+                                            prev.filter((x) => x !== item)
+                                          )
+                                          onUpdateInventory(
+                                            nextGear,
+                                            investigator.stashedGear ?? []
+                                          )
+                                        }}
+                                        title="移除（已消耗/已转交）"
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {stashingIdx === idx && (
+                                    <form
+                                      className="inventory-stash-form"
+                                      onSubmit={(e) => {
+                                        e.preventDefault()
+                                        if (inventoryTransferLocked) return
+                                        onRequestInventoryTransfer(
+                                          'stash',
+                                          [item],
+                                          stashLocInput.trim()
+                                        )
+                                        setSelectedGearItems((prev) =>
+                                          prev.filter((x) => x !== item)
+                                        )
+                                        setStashingIdx(null)
+                                        setStashLocInput('')
+                                      }}
+                                    >
+                                      <input
+                                        className="field-input"
+                                        autoFocus
+                                        placeholder="放在哪儿？（留空则放手边/此处）"
+                                        value={stashLocInput}
+                                        onChange={(e) => setStashLocInput(e.target.value)}
+                                        disabled={inventoryTransferLocked}
+                                      />
+                                      <button
+                                        type="submit"
+                                        className="btn-secondary btn-sm"
+                                        style={{ flex: 'none' }}
+                                        disabled={inventoryTransferLocked}
+                                      >
+                                        提交 KP
+                                      </button>
+                                    </form>
+                                  )}
+                                </div>
+                              )
+                            })}
                           </div>
-                          {stashingIdx === idx && (
-                            <form
-                              className="inventory-stash-form"
-                              onSubmit={(e) => {
-                                e.preventDefault()
-                                const loc = stashLocInput.trim() || '暂存他处'
-                                const nextGear = (investigator.gear ?? []).filter(
-                                  (_, i) => i !== idx
-                                )
-                                const nextStash: StashedItem[] = [
-                                  ...(investigator.stashedGear ?? []),
-                                  { item, location: loc },
-                                ]
-                                onUpdateInventory(nextGear, nextStash)
-                                setStashingIdx(null)
-                                setStashLocInput('')
-                              }}
-                            >
-                              <input
-                                className="field-input"
-                                autoFocus
-                                placeholder="放在哪儿？（如：马车车厢 / 旅店房间）"
-                                value={stashLocInput}
-                                onChange={(e) => setStashLocInput(e.target.value)}
-                              />
-                              <button type="submit" className="btn-secondary btn-sm" style={{ flex: 'none' }}>
-                                确定
-                              </button>
-                            </form>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        )}
+                      </>
+                    )
+                  })()}
                 </div>
 
                 <div className="inventory-section">
-                  <div className="inventory-subhead">存放他处（非随身）</div>
-                  {(investigator.stashedGear ?? []).length === 0 ? (
-                    <div className="inventory-empty">暂无寄放他处的物品</div>
-                  ) : (
-                    <div className="inventory-list">
-                      {(investigator.stashedGear ?? []).map((entry, idx) => (
-                        <div key={`${entry.item}-${idx}`} className="inventory-row stashed">
-                          <div className="inventory-stashed-main">
-                            <span className="inventory-item-name">{entry.item}</span>
-                            <div className="inventory-stashed-meta">
-                              <span className="inventory-loc-pill">
-                                <MapPin size={10} />
-                                {entry.location}
+                  <div className="inventory-subhead-row">
+                    <span className="inventory-subhead">存放他处（非随身）</span>
+                  </div>
+                  {(() => {
+                    const currentStash = investigator.stashedGear ?? []
+                    const stashNames = new Set(currentStash.map((s) => s.item))
+                    const activeSelectedStash = selectedStashItems.filter((s) =>
+                      stashNames.has(s)
+                    )
+                    return (
+                      <>
+                        {activeSelectedStash.length > 0 && (
+                          <div className="inventory-batch-bar animate-entry">
+                            <div className="inventory-batch-top">
+                              <span className="notebook-select-count">
+                                已勾 {activeSelectedStash.length} 件存放物品
                               </span>
-                              {entry.note && (
-                                <span className="inventory-note-text">{entry.note}</span>
-                              )}
+                              <div className="inventory-batch-btns">
+                                <button
+                                  type="button"
+                                  className="notebook-select-go"
+                                  disabled={inventoryTransferLocked}
+                                  onClick={() => {
+                                    if (inventoryTransferLocked) return
+                                    onRequestInventoryTransfer('retrieve', activeSelectedStash)
+                                    setSelectedStashItems([])
+                                  }}
+                                  title={
+                                    inventoryTransferLocked
+                                      ? inventoryTransferLockReason || '当前状态暂不可整理物品'
+                                      : '向主对话提交，由 KP 判断此刻能否取回带在身上并扮演'
+                                  }
+                                >
+                                  带回身上
+                                </button>
+                                <button
+                                  type="button"
+                                  className="notebook-select-clear"
+                                  onClick={() => setSelectedStashItems([])}
+                                >
+                                  清空
+                                </button>
+                              </div>
                             </div>
                           </div>
-                          <div className="inventory-row-actions">
-                            <button
-                              type="button"
-                              className="inventory-action-btn"
-                              onClick={() => {
-                                const nextStash = (investigator.stashedGear ?? []).filter(
-                                  (_, i) => i !== idx
-                                )
-                                const nextGear = [...(investigator.gear ?? []), entry.item]
-                                onUpdateInventory(nextGear, nextStash)
-                              }}
-                              title="取回并放回随身携带"
-                            >
-                              带身上
-                            </button>
-                            <button
-                              type="button"
-                              className="inventory-action-btn danger"
-                              onClick={() => {
-                                const nextStash = (investigator.stashedGear ?? []).filter(
-                                  (_, i) => i !== idx
-                                )
-                                onUpdateInventory(investigator.gear ?? [], nextStash)
-                              }}
-                              title="移除（已消耗/已转交）"
-                            >
-                              <X size={11} />
-                            </button>
+                        )}
+                        {currentStash.length === 0 ? (
+                          <div className="inventory-empty">暂无寄放他处的物品</div>
+                        ) : (
+                          <div className="inventory-list">
+                            {currentStash.map((entry, idx) => {
+                              const isChecked = activeSelectedStash.includes(entry.item)
+                              return (
+                                <div
+                                  key={`${entry.item}-${idx}`}
+                                  className={`inventory-row stashed ${
+                                    isChecked ? 'selected' : ''
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`inventory-check-btn ${
+                                      isChecked ? 'checked' : ''
+                                    }`}
+                                    style={{ marginTop: 2 }}
+                                    onClick={() =>
+                                      setSelectedStashItems((prev) =>
+                                        prev.includes(entry.item)
+                                          ? prev.filter((x) => x !== entry.item)
+                                          : [...prev, entry.item]
+                                      )
+                                    }
+                                    title={isChecked ? '取消勾选' : '勾选后批量带回身上'}
+                                  >
+                                    {isChecked && <Check size={10} />}
+                                  </button>
+                                  <div className="inventory-stashed-main">
+                                    <span className="inventory-item-name">{entry.item}</span>
+                                    <div className="inventory-stashed-meta">
+                                      <span className="inventory-loc-pill">
+                                        <MapPin size={10} />
+                                        {entry.location}
+                                      </span>
+                                      {entry.note && (
+                                        <span className="inventory-note-text">
+                                          {entry.note}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="inventory-row-actions">
+                                    <button
+                                      type="button"
+                                      className="inventory-action-btn"
+                                      disabled={inventoryTransferLocked}
+                                      onClick={() => {
+                                        if (inventoryTransferLocked) return
+                                        onRequestInventoryTransfer('retrieve', [entry.item])
+                                        setSelectedStashItems((prev) =>
+                                          prev.filter((x) => x !== entry.item)
+                                        )
+                                      }}
+                                      title={
+                                        inventoryTransferLocked
+                                          ? inventoryTransferLockReason || '当前状态暂不可切换'
+                                          : '请求 KP 判定能否取回带身上并扮演'
+                                      }
+                                    >
+                                      带身上
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="inventory-action-btn danger"
+                                      onClick={() => {
+                                        const nextStash = currentStash.filter(
+                                          (_, i) => i !== idx
+                                        )
+                                        setSelectedStashItems((prev) =>
+                                          prev.filter((x) => x !== entry.item)
+                                        )
+                                        onUpdateInventory(investigator.gear ?? [], nextStash)
+                                      }}
+                                      title="移除（已消耗/已转交）"
+                                    >
+                                      <X size={11} />
+                                    </button>
+                                  </div>
+                                </div>
+                              )
+                            })}
                           </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        )}
+                      </>
+                    )
+                  })()}
                 </div>
               </div>
             )}

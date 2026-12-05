@@ -326,6 +326,20 @@ export const api = {
       }
     ),
 
+  requestInventoryTransfer: (
+    id: string,
+    direction: 'stash' | 'retrieve',
+    items: string[],
+    location = ''
+  ) =>
+    apiJson<{ accepted: boolean; playerEntry: StreamEntry }>(
+      `/api/campaigns/${id}/inventory/transfer`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ direction, items, location }),
+      }
+    ),
+
   saveCharacterBoard: (id: string, board: CharacterBoard) =>
     apiJson<{ saved: boolean; characterBoard: CharacterBoard }>(
       `/api/campaigns/${id}/characters`,

@@ -1432,6 +1432,146 @@ async def update_campaign_inventory(campaign_id: str, req: UpdateInventoryReq):
     return {"saved": True, "investigator": sheet}
 
 
+class InventoryTransferReq(BaseModel):
+    direction: str  # "stash" | "retrieve"
+    items: list[str]
+    location: str = ""
+
+
+@app.post("/api/campaigns/{campaign_id}/inventory/transfer")
+async def request_inventory_transfer(campaign_id: str, req: InventoryTransferReq):
+    """Submit a multi-item stash/retrieve request to the main stream for KP feasibility judgment & roleplay."""
+    direction = str(req.direction or "").strip().lower()
+    if direction not in ("stash", "retrieve"):
+        raise HTTPException(status_code=400, detail="无效的物品切换方向，必须为 stash 或 retrieve")
+
+    raw_items = [str(x).strip() for x in (req.items or []) if str(x).strip()]
+    # Preserve order while deduplicating
+    seen: set[str] = set()
+    req_items: list[str] = []
+    for it in raw_items:
+        if it not in seen:
+            seen.add(it)
+            req_items.append(it)
+    if not req_items:
+        raise HTTPException(status_code=400, detail="请至少勾选一件物品")
+
+    if campaign_id in _active_kp_turns:
+        raise HTTPException(status_code=409, detail="KP 正在推演当前回合，请等待完成后再整理物品。")
+
+    db = campaign_mgr.get_db(campaign_id)
+    bout = db.get_kv("madness_bout", None)
+    if bout and bout.get("active"):
+        raise HTTPException(
+            status_code=409,
+            detail="当前处于疯狂发作期，无法自由整理物品，请先完成冲动选择。",
+        )
+
+    entries = db.list_stream_entries()
+    for entry in entries:
+        if entry.get("type") == "dice_card" and entry.get("status") == "pending":
+            kind = str((entry.get("request") or {}).get("kind") or "skill")
+            if kind in ("sanity", "combat_defense"):
+                label = "理智检定（SC）" if kind == "sanity" else "近战受击应对"
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"当前存在必须结算的{label}，无法整理物品，请先完成掷骰卡片。",
+                )
+
+    sheet = db.get_kv("investigator_sheet")
+    if not sheet:
+        raise HTTPException(status_code=404, detail="未找到调查员角色卡")
+
+    meta = db.get_meta()
+    curr_location = str(meta.get("location") or "当前所在处").strip()
+    target_loc = req.location.strip()
+
+    if direction == "stash":
+        carried = [str(g).strip() for g in (sheet.get("gear") or []) if str(g).strip()]
+        valid_items = [it for it in req_items if it in carried]
+        if not valid_items:
+            raise HTTPException(status_code=400, detail="勾选的物品当前不在随身携带清单中")
+        items_joined = "、".join(valid_items)
+        dest_label = target_loc or f"当前所在处（{curr_location}）"
+        display_text = (
+            f"（整理物品：尝试将随身携带的「{items_joined}」暂放到「{target_loc}」）"
+            if target_loc
+            else f"（整理物品：尝试将随身携带的「{items_joined}」暂放在手边/此处）"
+        )
+        kp_prompt = (
+            f"调查员行动：{display_text}\n\n"
+            f"【系统提示 · 物品切换裁定（随身 → 存放他处）】\n"
+            f"- 调查员当前所在位置：{curr_location}（时间：{meta.get('inGameTime', '')}）\n"
+            f"- 申请暂放的物品（共 {len(valid_items)} 件）：{items_joined}\n"
+            f"- 玩家指定的暂放地点：{dest_label}\n"
+            "请先基于当前空间距离、现场局势、在场人物目光与现实逻辑，逐项判断此刻能否顺利放下这些物品：\n"
+            "1. 仅对**此刻能够顺利放下**的物品，调用 `update_investigator_sheet`（使用 `gear_remove` + `stashed_add` 并写明准确存放地点；若确需花费明显时间可顺手 `advance_time`）；\n"
+            "2. 若某件物品因地点不在附近、现场不允许或正处紧张对峙而**无法直接放下**，切勿修改该物品的清单状态；\n"
+            "3. **无论能否切换（全部成功、部分成功或无法做到），都必须在主对话中用 1~3 句克制平实的白描自然扮演出来**（切勿说“系统已更新/拒绝切换”等出戏表述）。"
+        )
+    else:
+        stashed = [s for s in (sheet.get("stashedGear") or []) if isinstance(s, dict)]
+        stashed_map = {str(s.get("item") or "").strip(): s for s in stashed if str(s.get("item") or "").strip()}
+        matched_objs = [stashed_map[it] for it in req_items if it in stashed_map]
+        if not matched_objs:
+            raise HTTPException(status_code=400, detail="勾选的物品当前不在存放他处清单中")
+        detail_lines = [
+            f"- 「{o['item']}」（当前存放在：{o.get('location') or '他处'}"
+            + (f"；备注：{o['note']}" if o.get("note") else "")
+            + "）"
+            for o in matched_objs
+        ]
+        items_joined = "、".join(str(o["item"]) for o in matched_objs)
+        locs_unique: list[str] = []
+        for o in matched_objs:
+            loc = str(o.get("location") or "他处").strip()
+            if loc not in locs_unique:
+                locs_unique.append(loc)
+        display_text = (
+            f"（整理物品：尝试将存放在「{' / '.join(locs_unique)}」的「{items_joined}」带回身上）"
+        )
+        kp_prompt = (
+            f"调查员行动：{display_text}\n\n"
+            f"【系统提示 · 物品切换裁定（存放他处 → 带回身上）】\n"
+            f"- 调查员当前所在位置：{curr_location}（时间：{meta.get('inGameTime', '')}）\n"
+            f"- 申请取回带在身上的物品（共 {len(matched_objs)} 件）：\n"
+            + "\n".join(detail_lines)
+            + "\n请先基于现实空间距离、物品存放处是否触手可及、是否上锁/被他人看管、以及随身负重合理性，逐项判断此刻能否立刻带回身上：\n"
+            "1. 仅对**此刻能够顺利取回并随身携带**的物品，调用 `update_investigator_sheet`（使用 `stashed_remove` + `gear_add`；若确需花费明显时间可顺手 `advance_time`）；\n"
+            "2. 若某件物品存放在较远的别处、当前够不着、被锁住或体积过重无法随身塞进口袋，切勿调用工具将其移回随身清单；\n"
+            "3. **无论能否切换（全部取回、部分取回或眼下够不着），都必须在主对话中用 1~3 句克制平实的白描自然扮演出来**（切勿说“系统已更新/拒绝切换”等出戏表述）。"
+        )
+
+    player_entry: dict[str, Any] = {
+        "id": f"player-{uuid.uuid4().hex[:8]}",
+        "type": "player_action",
+        "timestamp": _current_time_str(campaign_id),
+        "content": display_text,
+    }
+    db.append_stream_entry(player_entry)
+    db.set_kv(
+        "last_turn_guard",
+        {
+            "playerEntryId": player_entry["id"],
+            "rawText": "",
+            "day": int(meta.get("day", 1)),
+            "clockMinutes": int(meta.get("clockMinutes", 0)),
+            "vitals": dict(sheet.get("vitals") or {}),
+            "madnessState": str(sheet.get("madnessState", "清醒")),
+            "npcTurnCount": db.count_npc_turns(),
+            "secretRollSeq": db.get_secret_roll_seq(),
+        },
+    )
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+    await hub.broadcast(
+        campaign_id,
+        "undo_status_updated",
+        {"undoStatus": _public_undo_status(campaign_id, db)},
+    )
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_prompt))
+    return {"accepted": True, "playerEntry": player_entry}
+
+
 class SaveCharacterBoardReq(BaseModel):
     characters: list[dict[str, Any]] = []
     relations: list[dict[str, Any]] = []

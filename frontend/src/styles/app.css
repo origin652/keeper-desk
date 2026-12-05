@@ -3589,3 +3589,93 @@
   opacity: 0.62;
   user-select: none;
 }
+
+/* ---------- Multi-Select Inventory Transfer ---------- */
+.inventory-subhead-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inventory-subhead-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.inventory-check-btn {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--accent-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+  margin-top: 2px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.inventory-check-btn:hover {
+  border-color: var(--accent);
+}
+
+.inventory-check-btn.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.inventory-row.selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.inventory-row .inventory-item-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.inventory-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.inventory-batch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.inventory-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inventory-batch-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inventory-batch-form-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inventory-batch-form-row .field-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}

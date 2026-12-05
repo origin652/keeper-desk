@@ -1439,6 +1439,105 @@ export function App() {
     [isLiveCampaign, activeCampaignId, showToast]
   )
 
+  const handleRequestInventoryTransfer = useCallback(
+    async (direction: 'stash' | 'retrieve', items: string[], location = '') => {
+      if (!items.length) return
+      if (madnessBout?.active) {
+        showToast('当前处于疯狂发作期，无法自由整理物品')
+        return
+      }
+      if (mandatoryPendingDice) {
+        showToast('当前有强制理智检定或受击应对未结算，无法整理物品')
+        return
+      }
+      if (focusStatus) {
+        showToast('KP 正在推演当前回合，请稍候再整理物品')
+        return
+      }
+
+      if (isLiveCampaign) {
+        try {
+          const res = await api.requestInventoryTransfer(
+            activeCampaignId,
+            direction,
+            items,
+            location
+          )
+          if (res.playerEntry) {
+            setEntries((prev) =>
+              prev.some((e) => e.id === res.playerEntry.id)
+                ? prev
+                : [...prev, res.playerEntry]
+            )
+          }
+          setFocusStatus('KP 正在判定物品切换…')
+        } catch (err) {
+          showToast(`提交物品切换失败：${String(err)}`)
+        }
+        return
+      }
+
+      // Offline preview fallback
+      const joined = items.join('、')
+      if (direction === 'stash') {
+        const loc = location.trim() || '手边暂存'
+        setInvestigator((prev) => ({
+          ...prev,
+          gear: (prev.gear ?? []).filter((g) => !items.includes(g)),
+          stashedGear: [
+            ...(prev.stashedGear ?? []),
+            ...items.map((item) => ({ item, location: loc })),
+          ],
+        }))
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `player-inv-${Date.now()}`,
+            type: 'player_action',
+            timestamp: activeCampaign.inGameTime,
+            content: `（整理物品：尝试将「${joined}」暂放到「${loc}」）`,
+          },
+          {
+            id: `kp-inv-${Date.now() + 1}`,
+            type: 'kp_narration',
+            timestamp: activeCampaign.inGameTime,
+            content: `你将${joined}拢在一起妥善放到了${loc}，腾出了口袋里的空当。`,
+          },
+        ])
+      } else {
+        setInvestigator((prev) => ({
+          ...prev,
+          stashedGear: (prev.stashedGear ?? []).filter((s) => !items.includes(s.item)),
+          gear: [...(prev.gear ?? []), ...items],
+        }))
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `player-inv-${Date.now()}`,
+            type: 'player_action',
+            timestamp: activeCampaign.inGameTime,
+            content: `（整理物品：尝试将「${joined}」带回身上）`,
+          },
+          {
+            id: `kp-inv-${Date.now() + 1}`,
+            type: 'kp_narration',
+            timestamp: activeCampaign.inGameTime,
+            content: `你把${joined}从存放处取回，重新收进大衣口袋与随身挎包里。`,
+          },
+        ])
+      }
+    },
+    [
+      isLiveCampaign,
+      activeCampaignId,
+      activeCampaign.inGameTime,
+      madnessBout?.active,
+      mandatoryPendingDice,
+      focusStatus,
+      showToast,
+    ]
+  )
+
   const handleUpdateCharacterNote = useCallback(
     (charId: string, note: string) => {
       const nextBoard: CharacterBoard = {
@@ -1961,6 +2060,22 @@ export function App() {
         onSendMapMessage={(text) => void handleSendMapMessage(text)}
         onClearMapChat={() => void handleClearMapChat()}
         onUpdateInventory={handleUpdateInventory}
+        onRequestInventoryTransfer={(dir, items, loc) =>
+          void handleRequestInventoryTransfer(dir, items, loc)
+        }
+        inventoryTransferLocked={
+          Boolean(focusStatus) ||
+          Boolean(streamingKp) ||
+          Boolean(madnessBout?.active) ||
+          Boolean(mandatoryPendingDice)
+        }
+        inventoryTransferLockReason={
+          madnessBout?.active
+            ? '疯狂发作期无法整理物品'
+            : mandatoryPendingDice
+              ? '请先完成强制检定卡片'
+              : 'KP 正在推演本轮，请稍候'
+        }
         onUpdateCharacterNote={handleUpdateCharacterNote}
         onRefreshCharacterBoard={() => void handleRefreshCharacterBoard()}
       />

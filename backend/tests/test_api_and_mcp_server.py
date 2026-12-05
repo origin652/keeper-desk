@@ -1105,3 +1105,72 @@ def test_anti_cheat_undo_guards_and_safe_rollback(tmp_path: Path, monkeypatch):
     r_vol_undo = client.post(f"/api/campaigns/{cid}/undo-last-turn")
     assert r_vol_undo.status_code == 200
     assert db.get_pending_roll("r-vol") is None
+
+
+def test_inventory_transfer_routes_to_kp_without_silent_mutation(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="物品多选切换由KP裁定测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    sheet = db.get_kv("investigator_sheet")
+    sheet["gear"] = ["手电筒", "医学出诊包", "玻璃样本瓶"]
+    sheet["stashedGear"] = [
+        {"item": "沉重皮箱", "location": "哈德威克纹章旅店二楼房间"},
+        {"item": "备用煤油灯", "location": "默里迪斯诊所候诊室"},
+    ]
+    db.set_kv("investigator_sheet", sheet)
+    db.update_meta({"location": "默里迪斯诊所化验室"})
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    captured: list[str] = []
+
+    async def _capture_kp(campaign_id: str, prompt: str, *args, **kwargs):
+        captured.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _capture_kp)
+    client = TestClient(app_main.app)
+
+    # 1. Multi-item stash -> routes to KP with both items & target location, does NOT silently mutate sheet!
+    r_stash = client.post(
+        f"/api/campaigns/{cid}/inventory/transfer",
+        json={"direction": "stash", "items": ["手电筒", "玻璃样本瓶"], "location": "诊所实验台抽屉"},
+    )
+    assert r_stash.status_code == 200
+    assert "手电筒、玻璃样本瓶" in r_stash.json()["playerEntry"]["content"]
+    assert len(captured) == 1
+    assert "诊所实验台抽屉" in captured[0]
+    assert "update_investigator_sheet" in captured[0]
+    assert "无论能否切换" in captured[0]
+    # Must NOT have mutated gear before KP judges!
+    assert db.get_kv("investigator_sheet")["gear"] == ["手电筒", "医学出诊包", "玻璃样本瓶"]
+
+    # 2. Multi-item retrieve -> includes exact stored locations of each item for KP judgment
+    r_ret = client.post(
+        f"/api/campaigns/{cid}/inventory/transfer",
+        json={"direction": "retrieve", "items": ["沉重皮箱", "备用煤油灯"]},
+    )
+    assert r_ret.status_code == 200
+    assert len(captured) == 2
+    assert "哈德威克纹章旅店二楼房间" in captured[1]
+    assert "默里迪斯诊所候诊室" in captured[1]
+    assert len(db.get_kv("investigator_sheet")["stashedGear"]) == 2
+
+    # 3. Blocked during mandatory sanity check (409)
+    db.append_stream_entry(
+        {
+            "id": "card-sc-inv",
+            "type": "dice_card",
+            "timestamp": "16:45",
+            "status": "pending",
+            "request": {"id": "sc-inv", "kind": "sanity", "title": "理智检定"},
+        }
+    )
+    r_locked = client.post(
+        f"/api/campaigns/{cid}/inventory/transfer",
+        json={"direction": "stash", "items": ["手电筒"], "location": "桌上"},
+    )
+    assert r_locked.status_code == 409

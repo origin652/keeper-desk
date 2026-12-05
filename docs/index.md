@@ -6,7 +6,7 @@ hero:
   text: CoC 7e 单人桌面跑团工作室
   tagline: 官方 ACP 驱动守秘人 · 本地真随机 CoC 7e 规则引擎 · 物理隔离的核心角色记忆与明暗双仓档案
   image:
-    src: /logo.png
+    src: /logo.svg
     alt: Keeper Desk
   actions:
     - theme: brand

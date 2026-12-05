@@ -190,6 +190,48 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+export interface NovelRecord {
+  id: string
+  title: string
+  fileName: string
+  relativePath: string
+  povMode: 'investigator_first' | 'investigator_third' | 'omniscient' | 'npc' | 'custom'
+  povLabel: string
+  lengthMode: 'short' | 'chapters'
+  includeTruth: boolean
+  npcId?: string
+  npcName?: string
+  customStyle?: string
+  wordCount: number
+  chapterCount: number
+  createdAt: string
+}
+
+export interface NovelProgress {
+  stage: string
+  message: string
+  currentChapter: number
+  totalChapters: number
+}
+
+export interface NovelListResponse {
+  status: string
+  canGenerate: boolean
+  generating: boolean
+  progress?: NovelProgress | null
+  novels: NovelRecord[]
+  coreNpcs: Array<{ id: string; name: string; role: string }>
+}
+
+export interface NovelGenerateOptions {
+  povMode: 'investigator_first' | 'investigator_third' | 'omniscient' | 'npc' | 'custom'
+  npcId?: string
+  customPov?: string
+  lengthMode: 'short' | 'chapters'
+  includeTruth: boolean
+  styleNote?: string
+}
+
 export const api = {
   checkHealth: () => apiJson<{ ok: boolean }>('/api/health'),
   getAuthStatus: () => apiJson<AcpAuthStatus>('/api/auth/status'),
@@ -418,6 +460,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ relativePath }),
     }),
+
+  listNovels: (id: string) =>
+    apiJson<NovelListResponse>(`/api/campaigns/${id}/novels`),
+
+  getNovel: (id: string, novelId: string) =>
+    apiJson<{ novel: NovelRecord; content: string }>(
+      `/api/campaigns/${id}/novels/${encodeURIComponent(novelId)}`
+    ),
+
+  generateNovel: (id: string, opts: NovelGenerateOptions) =>
+    apiJson<{ started: boolean }>(`/api/campaigns/${id}/novels/generate`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
+  deleteNovel: (id: string, novelId: string) =>
+    apiJson<{ deleted: boolean; id: string }>(
+      `/api/campaigns/${id}/novels/${encodeURIComponent(novelId)}`,
+      { method: 'DELETE' }
+    ),
 
   importExcel: async (id: string, file: File) => {
     const fd = new FormData()

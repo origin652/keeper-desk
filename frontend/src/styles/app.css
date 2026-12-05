@@ -4394,3 +4394,445 @@
   color: var(--accent);
   font-weight: 500;
 }
+
+
+/* =========================================================
+   Post-Campaign Literary Novel Modal & Editorial Reader
+   ========================================================= */
+.novel-top-btn {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.novel-top-btn:hover,
+.novel-top-btn.active {
+  background: var(--warn-soft);
+  color: var(--text-primary);
+  border-color: var(--warn);
+}
+
+.novel-modal {
+  width: min(980px, 94vw);
+  height: min(760px, 88vh);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.novel-modal .modal-head {
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.novel-modal-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.novel-shelf {
+  width: 240px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-rail);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.novel-new-btn {
+  width: 100%;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-default);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.novel-new-btn:hover,
+.novel-new-btn.active {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  border-style: solid;
+  color: var(--text-primary);
+}
+
+.novel-shelf-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 4px 0;
+}
+
+.novel-shelf-empty {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  padding: 8px 6px;
+}
+
+.novel-shelf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.novel-shelf-item {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.novel-shelf-item:hover {
+  background: var(--bg-surface-hover);
+}
+
+.novel-shelf-item.active {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.novel-shelf-title {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-shelf-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-shelf-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.novel-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.novel-del-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.novel-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.novel-creator {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.novel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.novel-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.novel-pov-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+
+.novel-pov-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.novel-pov-card strong {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.novel-pov-card span {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.novel-pov-card:hover {
+  border-color: var(--border-default);
+  background: var(--bg-surface-hover);
+}
+
+.novel-pov-card.active {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.novel-sub-field {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.novel-sub-field label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.novel-select,
+.novel-input {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  width: 100%;
+}
+
+.novel-length-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.novel-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.novel-checkbox input {
+  margin-top: 3px;
+}
+
+.novel-checkbox strong {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+
+.novel-checkbox span {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.novel-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.novel-creator-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.novel-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 18px;
+  height: 38px;
+  font-size: 13px;
+}
+
+.novel-progress-box {
+  flex: 1;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+}
+
+.novel-progress-box h3 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  color: var(--text-primary);
+}
+
+.novel-progress-box p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.novel-progress-bar {
+  width: min(320px, 80%);
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-surface-hover);
+  overflow: hidden;
+}
+
+.novel-progress-fill {
+  height: 100%;
+  background: var(--warn);
+  transition: width 0.35s var(--ease-expo);
+}
+
+.novel-progress-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.novel-reader-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.novel-reader-bar {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+}
+
+.novel-reader-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.novel-reader-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.novel-reader-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 28px 36px 48px;
+}
+
+.novel-prose {
+  max-width: 68ch;
+  margin: 0 auto;
+  font-family: var(--font-serif);
+  font-size: 15.5px;
+  line-height: 1.95;
+  color: var(--text-primary);
+}
+
+.novel-prose h1 {
+  font-size: 24px;
+  text-align: center;
+  margin: 0 0 12px;
+  letter-spacing: 0.05em;
+}
+
+.novel-prose h2 {
+  font-size: 18px;
+  margin: 28px 0 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.novel-prose p {
+  margin: 0 0 14px;
+  text-indent: 2em;
+}
+
+.novel-prose blockquote p {
+  text-indent: 0;
+}
+
+@media (max-width: 720px) {
+  .novel-modal-body {
+    flex-direction: column;
+  }
+  .novel-shelf {
+    width: 100%;
+    max-height: 160px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .novel-length-row {
+    grid-template-columns: 1fr;
+  }
+  .novel-reader-scroll {
+    padding: 18px 18px 32px;
+  }
+}

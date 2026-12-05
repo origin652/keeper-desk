@@ -18,6 +18,7 @@ import {
   BookMarked,
   BookOpen,
   ChevronDown,
+  Feather,
   X,
   Cloud,
   CloudOff,
@@ -31,6 +32,7 @@ import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampa
 import { PrequelLoader } from './components/PrequelLoader'
 import { AcpAuthModal } from './components/AcpAuthModal'
 import { SyncModal } from './components/SyncModal'
+import { NovelModal } from './components/NovelModal'
 import { SelectionNotePopover } from './components/SelectionNotePopover'
 import {
   DEMO_CAMPAIGNS,
@@ -44,6 +46,8 @@ import {
   type AcpAuthStatus,
   type AcpQuotaResponse,
   type CampaignSnapshot,
+  type NovelProgress,
+  type NovelRecord,
   type SyncRemoteUpdate,
   type SyncStatusResponse,
 } from './services/api'
@@ -159,6 +163,10 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null)
   const [actMenuOpen, setActMenuOpen] = useState(false)
   const [jumpToEntry, setJumpToEntry] = useState<{ id: string; nonce: number } | null>(null)
+  const [novelModalOpen, setNovelModalOpen] = useState(false)
+  const [novelGenerating, setNovelGenerating] = useState(false)
+  const [novelProgress, setNovelProgress] = useState<NovelProgress | null>(null)
+  const [lastReadyNovelId, setLastReadyNovelId] = useState<string | null>(null)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -246,6 +254,10 @@ export function App() {
         )
       }
       setActMenuOpen(false)
+      setNovelModalOpen(false)
+      setNovelGenerating(false)
+      setNovelProgress(null)
+      setLastReadyNovelId(null)
       if (snap.investigator) setInvestigator(snap.investigator)
       setHandouts(snap.handouts ?? [])
       setSelectedHandoutId(snap.handouts?.[0]?.id ?? null)
@@ -522,6 +534,21 @@ export function App() {
           setStreamingMapMsg(null)
           setMapLoading(false)
           showToast(`地图整理出错：${String(payload.message ?? '未知错误')}`)
+        } else if (type === 'novel_progress') {
+          setNovelGenerating(true)
+          setNovelProgress(payload as unknown as NovelProgress)
+        } else if (type === 'novel_ready') {
+          const novel = payload.novel as NovelRecord | undefined
+          setNovelGenerating(false)
+          setNovelProgress(null)
+          if (novel?.id) {
+            setLastReadyNovelId(novel.id)
+            showToast(`结团小说《${novel.title}》已生成！`)
+          }
+        } else if (type === 'novel_error') {
+          setNovelGenerating(false)
+          setNovelProgress(null)
+          showToast(`结团小说生成失败：${String(payload.message ?? '未知错误')}`)
         } else if (type === 'sync_pulled') {
           const snap = payload.snapshot as CampaignSnapshot | undefined
           if (snap) {
@@ -1854,6 +1881,17 @@ export function App() {
               </>
             )}
 
+            {isLiveCampaign && activeCampaign.status === 'archived' && (
+              <button
+                className={`ghost-top-btn novel-top-btn ${novelModalOpen ? 'active' : ''}`}
+                onClick={() => setNovelModalOpen(true)}
+                title="结团后可选：按任意视角一键将本局跑团改编为小说"
+              >
+                <Feather size={14} />
+                <span>{novelGenerating ? '小说生成中…' : '结团小说'}</span>
+              </button>
+            )}
+
             <button
               className={`ghost-top-btn sync-top-btn ${
                 syncStatus?.state === 'conflict'
@@ -2359,6 +2397,26 @@ export function App() {
             const exists = listRes.campaigns.some((c) => c.id === activeCampaignId)
             await loadLiveCampaign(exists ? activeCampaignId : listRes.campaigns[0].id)
           }
+        }}
+        onToast={showToast}
+      />
+
+      <NovelModal
+        open={novelModalOpen}
+        campaignId={activeCampaignId}
+        campaignTitle={activeCampaign.title}
+        generating={novelGenerating}
+        progress={novelProgress}
+        lastReadyNovelId={lastReadyNovelId}
+        onClose={() => setNovelModalOpen(false)}
+        onStartGenerating={() => {
+          setNovelGenerating(true)
+          setNovelProgress({
+            stage: 'compiling',
+            message: '正在汇总本局跑团实录、幕次脉络与档案素材…',
+            currentChapter: 0,
+            totalChapters: 1,
+          })
         }}
         onToast={showToast}
       />

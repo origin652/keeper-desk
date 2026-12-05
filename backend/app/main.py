@@ -28,6 +28,19 @@ if str(_BACKEND_ROOT) not in sys.path:
 from app.acp_client import AcpSessionManager, detect_default_proxy, launch_official_login
 from app.campaign_manager import CampaignManager, get_standard_data_dir
 from app.mcp_http import handle_keeper_mcp_request, handle_npc_mcp_request
+from app.novel_generator import (
+    _pov_instruction,
+    build_chapter_outline_prompt,
+    build_short_novel_prompt,
+    build_single_chapter_prompt,
+    compile_campaign_novel_dossier,
+    delete_generated_novel,
+    extract_markdown_title,
+    list_generated_novels,
+    parse_outline_json,
+    read_generated_novel,
+    save_generated_novel,
+)
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
 from mcp_server.archives import pick_random_region_avoiding_recent
@@ -134,6 +147,8 @@ _prequel_inflight: set[str] = set()
 _briefing_inflight: set[str] = set()
 _compact_inflight: set[str] = set()
 _npc_compact_inflight: set[tuple[str, str]] = set()
+_novel_inflight: set[str] = set()
+_novel_progress: dict[str, dict[str, Any]] = {}
 _char_refresh_inflight: set[str] = set()
 _handout_refresh_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
@@ -2048,6 +2063,223 @@ async def open_local_file(campaign_id: str, req: OpenFileReq):
         raise HTTPException(status_code=403, detail=str(e))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="明仓中未找到该文件")
+
+
+# =========================================================================
+# Post-Campaign Literary Novel Generator (Archived Campaigns ONLY)
+# =========================================================================
+
+class NovelGenerateReq(BaseModel):
+    povMode: str = "investigator_first"  # investigator_first | investigator_third | omniscient | npc | custom
+    npcId: str = ""
+    customPov: str = ""
+    lengthMode: str = "short"  # short | chapters
+    includeTruth: bool = True
+    styleNote: str = ""
+
+
+async def _run_novel_generation_background(campaign_id: str, req: NovelGenerateReq) -> None:
+    _novel_inflight.add(campaign_id)
+    writer_handle = None
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+        cdir = campaign_mgr.campaign_dir(campaign_id)
+        meta = db.get_meta()
+
+        async def _emit_progress(stage: str, message: str, current: int = 0, total: int = 1) -> None:
+            prog = {
+                "stage": stage,
+                "message": message,
+                "currentChapter": current,
+                "totalChapters": total,
+            }
+            _novel_progress[campaign_id] = prog
+            await hub.broadcast(campaign_id, "novel_progress", prog)
+
+        await _emit_progress("compiling", "正在汇总本局跑团实录、幕次脉络与档案素材…", 0, 1)
+        dossier = compile_campaign_novel_dossier(
+            db,
+            include_truth=bool(req.includeTruth),
+            focus_npc_id=req.npcId.strip() if req.povMode == "npc" else "",
+        )
+        focus_npc = dossier.get("focusNpc")
+        npc_name = str(focus_npc.get("name") or "") if isinstance(focus_npc, dict) else ""
+
+        await _emit_progress("spawning", "正在启动独立文学创作会话（不污染原跑团记忆）…", 0, 1)
+        writer_handle = await acp_mgr.create_disposable_session(
+            campaign_id=campaign_id,
+            campaign_dir=cdir,
+            model_id=str(meta.get("kpModel") or ""),
+            thought_level=str(meta.get("kpThoughtLevel") or "high"),
+            role_label="keeper-desk-novel",
+        )
+
+        if req.lengthMode == "chapters":
+            await _emit_progress("outlining", "正在依据本局实际幕次与高光事件拟定分章提纲…", 0, 1)
+            pov_label, outline_prompt = build_chapter_outline_prompt(
+                dossier,
+                pov_mode=req.povMode,
+                custom_pov=req.customPov,
+                style_note=req.styleNote,
+                include_truth=bool(req.includeTruth),
+            )
+            outline_raw = await acp_mgr.prompt_disposable_session(
+                writer_handle, outline_prompt, timeout=240
+            )
+            outline = parse_outline_json(
+                outline_raw,
+                fallback_title=dossier["campaignTitle"],
+                acts=dossier.get("acts") or [],
+            )
+            book_title = str(outline.get("bookTitle") or dossier["campaignTitle"])
+            epigraph = str(outline.get("epigraph") or "").strip()
+            chapters = list(outline.get("chapters") or [])
+            total_ch = max(1, len(chapters))
+            _, pov_inst = _pov_instruction(
+                req.povMode, dossier["investigatorName"], focus_npc, req.customPov
+            )
+
+            parts: list[str] = [f"# {book_title}"]
+            subtitle_bits = [dossier.get("era"), pov_label]
+            subtitle = " · ".join(b for b in subtitle_bits if b)
+            if subtitle:
+                parts.append(f"*{subtitle}*")
+            if epigraph:
+                parts.append(f"> {epigraph}")
+
+            for ch in chapters:
+                idx = int(ch.get("index") or 1)
+                ctitle = str(ch.get("title") or f"第{idx}章")
+                await _emit_progress(
+                    "writing",
+                    f"正在撰写第 {idx}/{total_ch} 章：《{ctitle}》…",
+                    idx,
+                    total_ch,
+                )
+                ch_prompt = build_single_chapter_prompt(
+                    ch,
+                    total_ch,
+                    book_title,
+                    pov_inst=pov_inst,
+                    style_note=req.styleNote,
+                )
+                ch_text = await acp_mgr.prompt_disposable_session(
+                    writer_handle, ch_prompt, timeout=300
+                )
+                if ch_text:
+                    parts.append(ch_text.strip())
+
+            final_md = "\n\n---\n\n".join(parts)
+            chapter_count = total_ch
+            final_title = book_title
+        else:
+            await _emit_progress("writing", "正在将跑团实录改编为完整中短篇小说…", 1, 1)
+            pov_label, short_prompt = build_short_novel_prompt(
+                dossier,
+                pov_mode=req.povMode,
+                custom_pov=req.customPov,
+                style_note=req.styleNote,
+                include_truth=bool(req.includeTruth),
+            )
+            final_md = await acp_mgr.prompt_disposable_session(
+                writer_handle, short_prompt, timeout=360
+            )
+            if not final_md:
+                raise RuntimeError("模型未返回有效小说内容，请重试。")
+            final_title = extract_markdown_title(final_md, fallback=dossier["campaignTitle"])
+            chapter_count = 1
+
+        record = save_generated_novel(
+            db,
+            cdir,
+            title=final_title,
+            markdown_content=final_md,
+            pov_mode=req.povMode,
+            pov_label=pov_label,
+            length_mode=req.lengthMode,
+            include_truth=bool(req.includeTruth),
+            npc_id=req.npcId.strip() if req.povMode == "npc" else "",
+            npc_name=npc_name,
+            custom_style=req.styleNote.strip(),
+            chapter_count=chapter_count,
+        )
+        await hub.broadcast(campaign_id, "novel_ready", {"novel": record})
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        await hub.broadcast(campaign_id, "novel_error", {"message": err_msg})
+    finally:
+        await acp_mgr.close_disposable_session(writer_handle)
+        _novel_inflight.discard(campaign_id)
+        _novel_progress.pop(campaign_id, None)
+
+
+@app.get("/api/campaigns/{campaign_id}/novels")
+async def get_campaign_novels(campaign_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    meta = db.get_meta()
+    is_archived = meta.get("status") == "archived"
+    # Strictly withhold full Core NPC roster until archived so unencountered NPCs never leak!
+    core_npcs = (
+        [
+            {
+                "id": str(n.get("npc_id") or n.get("id") or ""),
+                "name": str(n.get("name") or ""),
+                "role": str(n.get("role") or ""),
+            }
+            for n in db.list_core_npcs()
+        ]
+        if is_archived
+        else []
+    )
+    return {
+        "status": meta.get("status"),
+        "canGenerate": is_archived,
+        "generating": campaign_id in _novel_inflight,
+        "progress": _novel_progress.get(campaign_id),
+        "novels": list_generated_novels(db, cdir),
+        "coreNpcs": core_npcs,
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/novels/{novel_id}")
+async def get_single_campaign_novel(campaign_id: str, novel_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    try:
+        record, content = read_generated_novel(db, cdir, novel_id)
+        return {"novel": record, "content": content}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/campaigns/{campaign_id}/novels/generate")
+async def start_novel_generation(campaign_id: str, req: NovelGenerateReq):
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    if meta.get("status") != "archived":
+        raise HTTPException(
+            status_code=409,
+            detail="为防止提前剧透，结团小说仅在当前跑团正式结团（archived）后开放生成。",
+        )
+    if campaign_id in _novel_inflight:
+        raise HTTPException(status_code=409, detail="当前跑团正在生成结团小说，请稍候完成。")
+    if req.povMode == "npc" and not req.npcId.strip():
+        raise HTTPException(status_code=400, detail="选择「核心人物视角」时请指定一位人物。")
+    if req.povMode == "custom" and not req.customPov.strip():
+        raise HTTPException(status_code=400, detail="选择「自定义视角」时请填写视角说明。")
+    asyncio.create_task(_run_novel_generation_background(campaign_id, req))
+    return {"started": True}
+
+
+@app.delete("/api/campaigns/{campaign_id}/novels/{novel_id}")
+async def remove_campaign_novel(campaign_id: str, novel_id: str):
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    removed = delete_generated_novel(db, cdir, novel_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="未找到该小说版本")
+    return {"deleted": True, "id": novel_id}
 
 
 @app.post("/api/campaigns/{campaign_id}/import-excel")

@@ -938,6 +938,126 @@ class AcpSessionManager:
             finally:
                 handle.turn_active = False
 
+    async def create_disposable_session(
+        self,
+        campaign_id: str,
+        campaign_dir: Path,
+        model_id: str = "",
+        thought_level: str = "high",
+        role_label: str = "keeper-desk-novel",
+    ) -> AcpSessionHandle:
+        """Spawn a standalone, zero-MCP ACP writer session that never contaminates KP state."""
+        cmd, env, _ = build_acp_spawn_cmd(
+            acp_target=self.acp_target,
+            wsl_distro=self.wsl_distro,
+            proxy_url=self.proxy_url,
+            extra_agy_flags=["--stdio", "--sandbox", "--include-default-customizations=false"],
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        async def _noop_cb(_t: str, _p: dict[str, Any]) -> None:
+            return None
+
+        handle = AcpSessionHandle(
+            campaign_id=campaign_id,
+            campaign_dir=campaign_dir,
+            proc=proc,
+            session_id="",
+            event_cb=_noop_cb,
+            role_kind="novel",
+        )
+        handle.reader_task = asyncio.create_task(self._read_loop(handle))
+        try:
+            await self._rpc(
+                handle,
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": role_label, "version": "0.1.0"},
+                },
+                timeout=25,
+            )
+            cwd = "/tmp" if self.acp_target == "wsl" else tempfile.gettempdir()
+            sess_result = await self._rpc(
+                handle,
+                "session/new",
+                {"cwd": cwd, "mcpServers": []},
+                timeout=30,
+            )
+            handle.session_id = str(sess_result.get("sessionId", ""))
+            handle.is_fresh_session = True
+            if model_id.strip():
+                try:
+                    await self._rpc(
+                        handle,
+                        "session/set_model",
+                        {"sessionId": handle.session_id, "modelId": model_id.strip()},
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+            if thought_level.strip():
+                try:
+                    await self._rpc(
+                        handle,
+                        "session/set_config_option",
+                        {
+                            "sessionId": handle.session_id,
+                            "configId": "thought_level",
+                            "value": thought_level.strip(),
+                        },
+                        timeout=12,
+                    )
+                except Exception:
+                    pass
+            return handle
+        except Exception:
+            await self.close_disposable_session(handle)
+            raise
+
+    async def prompt_disposable_session(
+        self,
+        handle: AcpSessionHandle,
+        prompt_text: str,
+        timeout: float = 300,
+    ) -> str:
+        async with handle.lock:
+            handle.stream_buffer = []
+            handle.turn_active = True
+            handle.suppress_stream = True
+            try:
+                await self._rpc(
+                    handle,
+                    "session/prompt",
+                    {
+                        "sessionId": handle.session_id,
+                        "prompt": [{"type": "text", "text": prompt_text}],
+                    },
+                    timeout=timeout,
+                )
+                return "".join(handle.stream_buffer).strip()
+            finally:
+                handle.turn_active = False
+
+    async def close_disposable_session(self, handle: AcpSessionHandle | None) -> None:
+        if not handle:
+            return
+        if handle.reader_task:
+            handle.reader_task.cancel()
+        if handle.proc.returncode is None:
+            handle.proc.terminate()
+            try:
+                await asyncio.wait_for(handle.proc.wait(), timeout=3)
+            except Exception:
+                handle.proc.kill()
+
     async def ensure_npc_session(
         self,
         campaign_id: str,

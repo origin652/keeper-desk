@@ -1687,3 +1687,100 @@ def test_legacy_act_backfill_and_scope_thresholds_20_50_100_with_reset(tmp_path:
         note = sdb.build_act_reminder_note(current_turns=expected_thresh)
         assert f"{expected_thresh}" in note
 
+
+def test_post_campaign_novel_generator_anti_spoiler_and_storage(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+    from app.novel_generator import (
+        build_short_novel_prompt,
+        compile_campaign_novel_dossier,
+        parse_outline_json,
+        save_generated_novel,
+    )
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    meta = cm.create_campaign(preference="结团小说测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "title": "雾夜灯塔", "era": "1927年 · 缅因海岸"})
+    db.set_kv("truth_archive", "绝密核心真相：灯塔透镜下埋藏着非欧共鸣晶石。")
+    db.upsert_core_npc(
+        "npc-keeper",
+        "老哈伦",
+        "守塔人",
+        memory_md="我十年前在礁石洞里藏了那块发光石片。",
+        current_plan="绝不让外人上灯室",
+    )
+    db.append_stream_entry({"id": "p-1", "type": "player_action", "timestamp": "21:00", "content": "我冒雨敲响了灯塔铁门。"})
+    db.append_stream_entry({"id": "k-1", "type": "kp_narration", "timestamp": "21:05", "content": "门缝里透出一股咸腥与臭氧味。"})
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    with TestClient(app_main.app) as client:
+        # While active, generating MUST be rejected (409) and coreNpcs MUST stay hidden
+        list_active = client.get(f"/api/campaigns/{cid}/novels")
+        assert list_active.status_code == 200
+        d_active = list_active.json()
+        assert d_active["canGenerate"] is False
+        assert d_active["coreNpcs"] == []
+
+        blocked = client.post(
+            f"/api/campaigns/{cid}/novels/generate",
+            json={"povMode": "omniscient", "lengthMode": "short", "includeTruth": True},
+        )
+        assert blocked.status_code == 409
+
+        # Once archived, novels unlock and coreNpcs become selectable
+        db.update_meta({"status": "archived"})
+        list_arch = client.get(f"/api/campaigns/{cid}/novels")
+        assert list_arch.status_code == 200
+        d_arch = list_arch.json()
+        assert d_arch["canGenerate"] is True
+        assert len(d_arch["coreNpcs"]) == 1
+        assert d_arch["coreNpcs"][0]["id"] == "npc-keeper"
+
+        # Dossier respects include_truth flag cleanly
+        dossier_no_truth = compile_campaign_novel_dossier(db, include_truth=False)
+        assert "非欧共鸣晶石" not in dossier_no_truth["dossierText"]
+        assert "发光石片" not in dossier_no_truth["dossierText"]
+
+        dossier_with_truth = compile_campaign_novel_dossier(db, include_truth=True, focus_npc_id="npc-keeper")
+        assert "非欧共鸣晶石" in dossier_with_truth["dossierText"]
+        assert "发光石片" in dossier_with_truth["dossierText"]
+        pov_label, prompt = build_short_novel_prompt(dossier_with_truth, pov_mode="npc", include_truth=True)
+        assert "老哈伦" in pov_label and "老哈伦" in prompt
+
+        # Outline parser handles both JSON and fallback
+        parsed = parse_outline_json(
+            '```json\n{"bookTitle":"雾夜灯塔","chapters":[{"index":1,"title":"铁门","timeframe":"初夜","beats":"敲门"},{"index":2,"title":"晶石","timeframe":"终夜","beats":"真相"}]}\n```',
+            "默认名",
+            [],
+        )
+        assert len(parsed["chapters"]) == 2
+        assert parsed["bookTitle"] == "雾夜灯塔"
+
+        # Save -> List -> Read -> Delete end-to-end
+        rec = save_generated_novel(
+            db,
+            cm.campaign_dir(cid),
+            title="雾夜灯塔",
+            markdown_content="# 雾夜灯塔\n\n海风卷着咸腥拍打铁门。",
+            pov_mode="npc",
+            pov_label="人物视角（老哈伦）",
+            length_mode="short",
+            include_truth=True,
+            npc_id="npc-keeper",
+            npc_name="老哈伦",
+        )
+        assert (cm.campaign_dir(cid) / rec["relativePath"]).is_file()
+
+        got = client.get(f"/api/campaigns/{cid}/novels/{rec['id']}")
+        assert got.status_code == 200
+        assert "海风卷着咸腥" in got.json()["content"]
+
+        deleted = client.delete(f"/api/campaigns/{cid}/novels/{rec['id']}")
+        assert deleted.status_code == 200
+        assert not (cm.campaign_dir(cid) / rec["relativePath"]).exists()
+
+

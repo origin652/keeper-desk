@@ -76,6 +76,7 @@ class CampaignManager:
         npc_model_tier: str = "inherit",
         campaign_scope: str = "standard",
         archive_region: str = "any",
+        use_scifi_sparks: bool = False,
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -110,6 +111,7 @@ class CampaignManager:
                 "investigatorName": "待车卡",
                 "preference": preference.strip(),
                 "useRealEventSearch": bool(use_real_event_search),
+                "useScifiSparks": bool(use_scifi_sparks),
                 "campaignScope": scope,
                 "archiveRegion": region,
                 "kpModel": kp_model.strip(),

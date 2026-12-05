@@ -1191,7 +1191,8 @@ export function App() {
           opts.kpThoughtLevel,
           opts.npcModelTier,
           opts.campaignScope,
-          opts.archiveRegion
+          opts.archiveRegion,
+          opts.useScifiSparks
         )
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])

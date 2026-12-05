@@ -217,7 +217,8 @@ export const api = {
     kpThoughtLevel = '',
     npcModelTier = 'inherit',
     campaignScope: 'short' | 'standard' | 'long' = 'standard',
-    archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any'
+    archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any',
+    useScifiSparks = false
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -229,6 +230,7 @@ export const api = {
         npcModelTier,
         campaignScope,
         archiveRegion,
+        useScifiSparks,
       }),
     }),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),

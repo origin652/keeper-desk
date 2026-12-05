@@ -34,6 +34,7 @@ from mcp_server.archives import (
     append_structured_history,
     read_structured_history,
     resolve_archive_proxy,
+    sample_scifi_sparks_live,
     search_historical_archives_live,
 )
 from mcp_server.db import CampaignDB
@@ -1682,8 +1683,16 @@ def append_play_history(
     setting_type: str = "",
     anomaly_type: str = "",
     conflict_structure: str = "",
+    spark_titles: list[str] | None = None,
 ) -> dict[str, Any]:
-    """开局或结团后，往全局历史记录追加一行摘要及结构化四维标签（区域/年代/行业舞台/异常机制/矛盾骨架），供未来开团负向避重。"""
+    """开局或结团后，往全局历史记录追加一行摘要及结构化四维标签（区域/年代/行业舞台/异常机制/矛盾骨架，以及可选采纳的科幻点子原题），供未来开团负向避重。"""
+    drawn = _db().get_kv("scifi_sparks_used")
+    merged_sparks = list(spark_titles or [])
+    if isinstance(drawn, dict):
+        for s in drawn.get("sparks") or []:
+            t = str(s.get("title") or "").strip()
+            if t and t not in merged_sparks:
+                merged_sparks.append(t)
     return append_structured_history(
         _hfile(),
         summary_line=summary_line,
@@ -1692,6 +1701,7 @@ def append_play_history(
         setting_type=setting_type,
         anomaly_type=anomaly_type,
         conflict_structure=conflict_structure,
+        spark_titles=merged_sparks,
     )
 
 
@@ -1720,6 +1730,55 @@ def search_historical_archives(
         limit=limit,
         proxy_url=proxy,
     )
+
+
+@mcp.tool()
+def sample_scifi_sparks(
+    count: int = 3,
+    topic_hint: str = "",
+) -> dict[str, Any]:
+    """【仅前传创世 · 每局硬限制最多调用 1 次】从公开科幻/奇诡短篇条目库中随机抽取 `count`（1~6 个，由你自定义数量）份故事剧情梗概作为脑洞盲盒。
+
+    规则：
+    - 仅当玩家本局开启了「掺入科幻脑洞盲盒」开关时允许调用；
+    - **每局严格只能调用一次**，不可反复重抽；
+    - 严禁照抄原故事的未来/太空外壳或人名，仅可挑 1~2 个诡异机制“去科幻壳”降维缝合进真实历史切片（若不契合也可舍弃不用）。
+    """
+    meta = _db().get_meta()
+    if not bool(meta.get("useScifiSparks", False)):
+        return {
+            "allowed": False,
+            "reason": "玩家本局未开启「科幻脑洞盲盒」开关，请勿调用本工具，直接按纯经典克苏鲁思路构思即可。",
+            "sparks": [],
+        }
+
+    previous = _db().get_kv("scifi_sparks_used")
+    if isinstance(previous, dict) and previous.get("called"):
+        return {
+            "allowed": False,
+            "already_drawn": True,
+            "reason": "本局科幻脑洞盲盒已抽取过一次（每局硬限制仅可调用 1 次）。请直接基于已抽出的结果挑选缝合，或放弃掺入。",
+            "previous_sparks": previous.get("sparks") or [],
+        }
+
+    hist = read_structured_history(_hfile())
+    exclude_titles = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
+    proxy = resolve_archive_proxy(_hfile())
+    res = sample_scifi_sparks_live(
+        count=count,
+        topic_hint=topic_hint,
+        exclude_titles=exclude_titles,
+        proxy_url=proxy,
+    )
+    _db().set_kv(
+        "scifi_sparks_used",
+        {
+            "called": True,
+            "requestedCount": res.get("requestedCount"),
+            "sparks": res.get("sparks") or [],
+        },
+    )
+    return res
 
 
 if __name__ == "__main__":

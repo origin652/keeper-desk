@@ -580,6 +580,7 @@ async def update_runtime_config(req: RuntimeConfigReq):
 class CreateCampaignReq(BaseModel):
     preference: str = ""
     useRealEventSearch: bool = True
+    useScifiSparks: bool = False
     campaignScope: str = "standard"  # 'short' | 'standard' | 'long'
     archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
     kpModel: str = ""
@@ -663,6 +664,7 @@ async def _run_prequel_background(
     npc_model_tier: str = "inherit",
     campaign_scope: str = "standard",
     archive_region: str = "any",
+    use_scifi_sparks: bool = False,
 ) -> None:
     try:
         db = campaign_mgr.get_db(campaign_id)
@@ -727,6 +729,12 @@ async def _run_prequel_background(
             )
 
         pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
+        spark_clause = (
+            "玩家已开启【掺入科幻脑洞盲盒】：请调用 `sample_scifi_sparks(count=..., topic_hint=...)`（`count` 1~6 由你自由决定，**但本局仅可调用 1 次**），"
+            "从随机抽出的冷门科幻短篇简介中挑选 1~2 个最诡异的核心机制“去科幻壳”降维缝合进本局的不可归约超自然核心（严禁照抄原故事人名或未来太空外壳；若全都不契合亦可舍弃）。"
+            if use_scifi_sparks
+            else "玩家本局未开启科幻脑洞盲盒，请勿调用 `sample_scifi_sparks`，直接独立构思克苏鲁超自然核心即可。"
+        )
 
         # Session #1 (disposable prequel session): research + worldbuilding + core NPC prequel evolution + archive to SQLite
         prequel_prompt = (
@@ -735,6 +743,7 @@ async def _run_prequel_background(
             f"- {pref_clause}\n"
             f"- {scope_clause}\n"
             f"- {real_clause}\n"
+            f"- {spark_clause}\n"
             "请按以下流程静默完成前传准备并落盘：\n"
             "1. 调用 `read_play_history()` 检查过往四维避重记录，主动避开最近已用过的时空、行业舞台、异常机制与矛盾骨架。\n"
             "2. 确定具体舞台、年代通讯条件与严格咬合的双层真相（`truth_archive` 必须显式写清【世俗表象与人类隐瞒】与【不可归约的超自然核心】）。\n"
@@ -829,6 +838,7 @@ async def create_campaign(req: CreateCampaignReq):
         npc_model_tier=req.npcModelTier,
         campaign_scope=req.campaignScope,
         archive_region=req.archiveRegion,
+        use_scifi_sparks=req.useScifiSparks,
     )
     asyncio.create_task(
         _run_prequel_background(
@@ -840,6 +850,7 @@ async def create_campaign(req: CreateCampaignReq):
             req.npcModelTier,
             req.campaignScope,
             req.archiveRegion,
+            req.useScifiSparks,
         )
     )
     return {"campaign": meta}

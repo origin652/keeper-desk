@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { X, Compass, Globe } from 'lucide-react'
+import { X, Compass, Globe, Sparkles } from 'lucide-react'
 import type { AcpAuthStatus } from '../services/api'
 
 export type CampaignScope = 'short' | 'standard' | 'long'
@@ -8,6 +8,7 @@ export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
 export interface NewCampaignOptions {
   preference: string
   useRealEventSearch: boolean
+  useScifiSparks: boolean
   campaignScope: CampaignScope
   archiveRegion: ArchiveRegion
   kpModel: string
@@ -58,6 +59,7 @@ export function NewCampaignModal({
 }: NewCampaignModalProps) {
   const [preference, setPreference] = useState('')
   const [useRealEventSearch, setUseRealEventSearch] = useState(true)
+  const [useScifiSparks, setUseScifiSparks] = useState(false)
   const [campaignScope, setCampaignScope] = useState<CampaignScope>('standard')
   const [archiveRegion, setArchiveRegion] = useState<ArchiveRegion>('any')
   const [kpModel, setKpModel] = useState('')
@@ -163,6 +165,25 @@ export function NewCampaignModal({
             </div>
           )}
 
+          <div
+            className="toggle-row"
+            onClick={() => setUseScifiSparks((v) => !v)}
+            role="switch"
+            aria-checked={useScifiSparks}
+            tabIndex={0}
+          >
+            <div>
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                掺入科幻短篇脑洞盲盒（每局限抽 1 次）
+              </strong>
+              <span>
+                前传可自定数量盲抽 1–6 篇冷门科幻梗概，去科幻壳后缝合进现实历史底座
+              </span>
+            </div>
+            <div className={`switch-pill ${useScifiSparks ? 'on' : ''}`} />
+          </div>
+
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <div className="field-group">
               <label className="field-label">KP 模型</label>
@@ -229,6 +250,7 @@ export function NewCampaignModal({
                 onStart({
                   preference,
                   useRealEventSearch,
+                  useScifiSparks,
                   campaignScope,
                   archiveRegion,
                   kpModel,

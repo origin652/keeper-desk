@@ -388,6 +388,161 @@ def search_historical_archives_live(
     }
 
 
+def _extract_plot_section(full_text: str, max_len: int = 420) -> str:
+    """Prefer the Plot / Plot summary / Synopsis / 剧情 section over bibliographic intro."""
+    text = str(full_text or "").strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"(?:^|\n)\s*(?:Plot\s+summary|Plot|Synopsis|Storyline|剧情简介|剧情|故事梗概|內容簡介|内容简介)\s*\n+(.+)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m:
+        body = m.group(1)
+        # Stop before next major heading like Reception / Themes / Adaptations / See also
+        stop = re.search(
+            r"\n\s*(?:Reception|Themes|Analysis|Publication|Adaptations|References|See also|External links|"
+            r"评价|反响|出版|改编|参考|外部链接)\s*\n",
+            body,
+            flags=re.IGNORECASE,
+        )
+        if stop:
+            body = body[: stop.start()]
+        cleaned = clean_text(body, max_len=max_len)
+        if len(cleaned) >= 40:
+            return cleaned
+    return clean_text(text, max_len=max_len)
+
+
+def sample_scifi_sparks_live(
+    count: int = 3,
+    topic_hint: str = "",
+    exclude_titles: set[str] | None = None,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Draw `count` (1..6) random obscure sci-fi / weird short-story plot summaries from Wikipedia (no API key)."""
+    target_n = max(1, min(6, int(count)))
+    hint = str(topic_hint or "").strip()
+    excluded = {_norm_title(t) for t in (exclude_titles or set()) if t}
+    use_zh = bool(hint and _CJK_RE.search(hint))
+    host = "zh.wikipedia.org" if use_zh else "en.wikipedia.org"
+
+    if use_zh:
+        search_q = f'"科幻" {hint} -列表 -电影'
+        offset = random.randint(0, 60)
+    else:
+        base_q = '"is a science fiction short story" OR "is a science fiction novella" "Plot" -list'
+        search_q = f"{base_q} {hint}" if hint else base_q
+        offset = random.randint(0, 80) if hint else random.randint(15, 1400)
+
+    def _run(client: httpx.Client) -> list[dict[str, str]]:
+        # Step 1: search for candidate pages
+        sr_limit = min(20, max(8, target_n * 3))
+        r = client.get(
+            f"https://{host}/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": search_q,
+                "srlimit": sr_limit,
+                "sroffset": offset,
+                "format": "json",
+            },
+        )
+        r.raise_for_status()
+        hits = (r.json().get("query") or {}).get("search") or []
+        if not hits and offset > 0:
+            # Fallback to offset 0 if topic_hint narrowed the pool
+            r = client.get(
+                f"https://{host}/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": search_q,
+                    "srlimit": sr_limit,
+                    "sroffset": 0,
+                    "format": "json",
+                },
+            )
+            r.raise_for_status()
+            hits = (r.json().get("query") or {}).get("search") or []
+
+        candidates: list[dict[str, Any]] = []
+        for h in hits:
+            title = str(h.get("title") or "").strip()
+            low_t = title.lower()
+            if not title or "(film)" in low_t or "list of " in low_t or "列表" in title:
+                continue
+            if _norm_title(title) in excluded:
+                continue
+            candidates.append(h)
+
+        random.shuffle(candidates)
+        chosen = candidates[:target_n]
+        results: list[dict[str, str]] = []
+        for h in chosen:
+            pid = str(h["pageid"])
+            r2 = client.get(
+                f"https://{host}/w/api.php",
+                params={
+                    "action": "query",
+                    "pageids": pid,
+                    "prop": "extracts",
+                    "explaintext": 1,
+                    "exsectionformat": "plain",
+                    "exchars": 1600,
+                    "format": "json",
+                },
+            )
+            r2.raise_for_status()
+            pages = (r2.json().get("query") or {}).get("pages") or {}
+            page = next(iter(pages.values()), {})
+            title = clean_text(page.get("title") or h.get("title"), max_len=120)
+            plot = _extract_plot_section(page.get("extract") or "", max_len=420)
+            if not plot:
+                plot = clean_text(h.get("snippet"), max_len=280)
+            if not title or not plot:
+                continue
+            results.append(
+                {
+                    "title": title,
+                    "source": "ZH Wikipedia 科幻库" if use_zh else "EN Wikipedia Sci-Fi Short Stories",
+                    "url": f"https://{host}/wiki/{title.replace(' ', '_')}",
+                    "plot": plot,
+                }
+            )
+        return results
+
+    sparks: list[dict[str, str]] = []
+    err_msg = ""
+    try:
+        with _make_client(proxy_url, timeout=10.0) as client:
+            sparks = _run(client)
+    except Exception as exc:
+        if proxy_url:
+            try:
+                with _make_client(None, timeout=8.0) as client:
+                    sparks = _run(client)
+            except Exception as exc2:
+                err_msg = f"{type(exc2).__name__}"
+        else:
+            err_msg = f"{type(exc).__name__}"
+
+    return {
+        "allowed": True,
+        "requestedCount": target_n,
+        "count": len(sparks),
+        "topicHint": hint,
+        "sparks": sparks,
+        "error": err_msg,
+        "guidance": (
+            "本局科幻脑洞盲盒已抽取完毕（限 1 次）。严禁照抄原故事的未来/太空外壳或人名；"
+            "仅在合适时从中挑选 1~2 个核心反常机制“去科幻壳”降维缝合进 90% 真实历史切片中，若均不契合也可直接舍弃。"
+        ),
+    }
+
+
 # =========================================================================
 # Structured 4-Dimensional Anti-Repeat Play History (`history.json` + `history.txt`)
 # =========================================================================
@@ -419,6 +574,7 @@ def read_structured_history(history_file: Path, max_recent: int = 8) -> dict[str
         "recent_settings": [r["settingType"] for r in recent if r.get("settingType")],
         "recent_anomalies": [r["anomalyType"] for r in recent if r.get("anomalyType")],
         "recent_conflicts": [r["conflictStructure"] for r in recent if r.get("conflictStructure")],
+        "used_spark_titles": [t for r in records for t in (r.get("sparkTitles") or []) if t],
     }
     return {
         "history": legacy_text,
@@ -436,6 +592,7 @@ def append_structured_history(
     setting_type: str = "",
     anomaly_type: str = "",
     conflict_structure: str = "",
+    spark_titles: list[str] | None = None,
 ) -> dict[str, Any]:
     history_file.parent.mkdir(parents=True, exist_ok=True)
     clean_line = summary_line.strip().replace("\n", " ")
@@ -460,6 +617,7 @@ def append_structured_history(
         "settingType": setting_type.strip(),
         "anomalyType": anomaly_type.strip(),
         "conflictStructure": conflict_structure.strip(),
+        "sparkTitles": [str(t).strip() for t in (spark_titles or []) if str(t).strip()],
     }
     records.append(entry)
     json_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")

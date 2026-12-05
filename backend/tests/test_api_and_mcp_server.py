@@ -1515,3 +1515,76 @@ def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, 
     assert "read_kp_memo" in prompts[1][1]
     entries = cm.get_db(cid).list_stream_entries()
     assert any("浓雾笼罩" in str(e.get("content", "")) for e in entries)
+
+
+def test_scifi_sparks_opt_in_custom_count_and_one_shot_lock(tmp_path: Path, monkeypatch):
+    from mcp_server import server as mcp_srv
+    from mcp_server.archives import _extract_plot_section
+
+    # 1. Plot section extraction strips bibliographic intro
+    sample_page = (
+        "\"The GM Effect\" is a 1965 short story published in Analog.\n\n"
+        "Plot summary\n\n"
+        "A group of doctors testing a metabolic hormone accidentally unlock ancestral memory in patients.\n\n"
+        "Reception\n\n"
+        "Critics praised the premise."
+    )
+    plot = _extract_plot_section(sample_page)
+    assert "ancestral memory" in plot
+    assert "Critics praised" not in plot
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+
+    # 2. Disabled by default -> tool refuses cleanly without calling network
+    m_off = cm.create_campaign(preference="纯经典团", use_scifi_sparks=False)
+    db_off = cm.get_db(m_off["id"])
+    with mcp_srv.use_campaign_context(db_off, cm.campaign_dir(m_off["id"]), cm.history_file, bridge_url=""):
+        r_off = mcp_srv.sample_scifi_sparks(count=4)
+        assert r_off["allowed"] is False
+        assert r_off["sparks"] == []
+
+    # 3. Enabled -> AI chooses custom count, allowed ONCE, second call hard-blocked!
+    live_calls: list[int] = []
+
+    def _fake_live(count=3, topic_hint="", exclude_titles=None, proxy_url=None):
+        n = max(1, min(6, int(count)))
+        live_calls.append(n)
+        return {
+            "allowed": True,
+            "requestedCount": n,
+            "count": n,
+            "topicHint": topic_hint,
+            "sparks": [
+                {"title": f"Obscure Story {i+1}", "source": "EN Wikipedia", "url": "", "plot": f"Plot {i+1}"}
+                for i in range(n)
+            ],
+            "error": "",
+        }
+
+    monkeypatch.setattr(mcp_srv, "sample_scifi_sparks_live", _fake_live)
+    m_on = cm.create_campaign(preference="科幻缝合测试", use_scifi_sparks=True)
+    db_on = cm.get_db(m_on["id"])
+    with mcp_srv.use_campaign_context(db_on, cm.campaign_dir(m_on["id"]), cm.history_file, bridge_url=""):
+        first = mcp_srv.sample_scifi_sparks(count=5, topic_hint="memory")
+        assert first["allowed"] is True
+        assert first["count"] == 5
+        assert live_calls == [5]
+
+        # Second draw in same campaign MUST be blocked (one-shot lock!)
+        second = mcp_srv.sample_scifi_sparks(count=2)
+        assert second["allowed"] is False
+        assert second["already_drawn"] is True
+        assert len(second["previous_sparks"]) == 5
+        assert live_calls == [5]  # Never hit network a second time!
+
+        # append_play_history automatically records drawn spark titles for future anti-repeat
+        mcp_srv.append_play_history(
+            summary_line="测试局",
+            region="eu",
+            decade="1930s",
+            setting_type="诊所",
+            anomaly_type="记忆唤醒",
+            conflict_structure="隐瞒副作用",
+        )
+        hist = mcp_srv.read_play_history()
+        assert "Obscure Story 1" in hist["avoid_dimensions"]["used_spark_titles"]

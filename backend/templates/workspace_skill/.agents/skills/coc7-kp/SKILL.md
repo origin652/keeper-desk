@@ -52,6 +52,7 @@ description: Call of Cthulhu 7th Edition (CoC 7e) Keeper (守秘人) operating m
 - `references/chargen_occupations.md`（职业点公式、信用范围与年龄修正）
 - `references/sanity_and_madness.md`（掉 SAN 刻度、疯狂症状与现实检定）
 - `references/combat_and_healing.md`（先攻、闪避/反击、火器与重伤急救）
+- `references/epilogue_and_growth.md`（剧情收官结团时再读：理智奖励、`development_phase` 技能成长、回写 `investigator.xlsx` 与归档复盘）
 
 ### 铁律 1：积极交骰——五大类主动行动与「失败推演」
 - 跑团的核心乐趣在于用角色技能直面不确定性与代价。**只要玩家的主动行动存在隐藏细节、人为阻力、专业门槛、动作风险或对抗，就先停在结果之前调用 `request_player_roll` 交由玩家掷骰，绝不替玩家顺手演完结果**：

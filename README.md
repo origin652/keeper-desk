@@ -1,5 +1,8 @@
 # Keeper Desk · CoC 7e 单人桌面跑团工作室
 
+> 📖 **在线入门指南网站**：[https://origin652.github.io/keeper-desk/](https://origin652.github.io/keeper-desk/)  
+> 📦 **桌面端下载（Windows / macOS）**：[GitHub Releases](https://github.com/origin652/keeper-desk/releases)
+
 ---
 
 ## 一、介绍

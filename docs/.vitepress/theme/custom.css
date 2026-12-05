@@ -1,0 +1,37 @@
+/* Calm archival matte palette aligned with Keeper Desk */
+:root {
+  --vp-c-brand-1: #9a743a;
+  --vp-c-brand-2: #86632f;
+  --vp-c-brand-3: #b0884a;
+  --vp-c-brand-soft: rgba(154, 116, 58, 0.14);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(125deg, #b8945a 10%, #7d5d2b 88%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle at center,
+    rgba(216, 195, 158, 0.28) 0%,
+    rgba(216, 195, 158, 0) 70%
+  );
+  --vp-home-hero-image-filter: blur(42px);
+}
+
+.dark {
+  --vp-c-bg: #131518;
+  --vp-c-bg-alt: #181a1f;
+  --vp-c-bg-elv: #1e2127;
+  --vp-c-bg-soft: #1b1e24;
+  --vp-c-brand-1: #d8c39e;
+  --vp-c-brand-2: #c6ae84;
+  --vp-c-brand-3: #e3d1b0;
+  --vp-c-brand-soft: rgba(216, 195, 158, 0.14);
+  --vp-home-hero-name-background: linear-gradient(125deg, #efe1c5 15%, #bfa270 90%);
+}
+
+.VPHero .image-src {
+  border-radius: 26px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.32);
+}
+
+.vp-doc blockquote {
+  border-left-color: var(--vp-c-brand-1);
+}

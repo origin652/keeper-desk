@@ -26,9 +26,11 @@ backend/build_sidecar_dist/
 backend/build_sidecar_work/
 *.spec
 
-# Node / Frontend / Cloudflare Build Artifacts
+# Node / Frontend / Docs / Cloudflare Build Artifacts
 node_modules/
 frontend/dist/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
 cloud-sync/dist/
 cloud-sync/.wrangler/
 .wrangler/

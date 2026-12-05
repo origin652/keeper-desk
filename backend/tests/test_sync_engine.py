@@ -49,7 +49,7 @@ def test_crypto_key_derivation_and_aead_tamper_rejection():
     assert d1_again == d1
 
     # JSON roundtrip with AAD binding
-    payload = {"title": "普里克威洛的冬水", "clues": [1, 2, 3]}
+    payload = {"title": "雾港旧案", "clues": [1, 2, 3]}
     ct = encrypt_json(payload, d1.enc_key, aad="delta:camp-1:1")
     assert decrypt_json(ct, d1.enc_key, aad="delta:camp-1:1") == payload
 

@@ -2634,6 +2634,67 @@
   color: var(--accent);
 }
 
+.notebook-select-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.notebook-select-go {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-xs);
+  border: none;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 0.14s, transform 0.1s;
+}
+
+.notebook-select-go:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.notebook-select-go:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.notebook-select-clear {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.notebook-select-clear:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.notebook-select-clear:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .notebook-check-label {
   display: inline-flex;
   align-items: center;
@@ -3676,6 +3737,8 @@
 .inventory-batch-form-row .field-input {
   flex: 1;
   min-width: 0;
-  padding: 4px 8px;
+  height: 26px;
+  padding: 0 8px;
   font-size: 11.5px;
+  box-sizing: border-box;
 }

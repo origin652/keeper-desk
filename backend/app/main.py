@@ -730,12 +730,18 @@ async def _run_prequel_background(
             )
 
         pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
-        spark_clause = (
-            "玩家已开启【掺入科幻脑洞盲盒】：请调用 `sample_scifi_sparks(count=..., topic_hint=...)`（`count` 1~6 由你自由决定，**但本局仅可调用 1 次**），"
-            "从随机抽出的冷门科幻短篇简介中挑选 1~2 个最诡异的核心机制“去科幻壳”降维缝合进本局的不可归约超自然核心（严禁照抄原故事人名或未来太空外壳；若全都不契合亦可舍弃）。"
-            if use_scifi_sparks
-            else "玩家本局未开启科幻脑洞盲盒，请勿调用 `sample_scifi_sparks`，直接独立构思克苏鲁超自然核心即可。"
-        )
+        if use_scifi_sparks:
+            spark_merge_rule = (
+                "本局为长篇沙盒：默认提炼 1 个核心机制，仅当抽中 2 个底层逻辑天然互补、兼容性极高的点子时才可审慎融合（没有合适组合绝不硬缝）"
+                if scope == "long"
+                else "本局最多只提炼 1 个最凝练的核心点子（绝不硬凑多个不搭的异常机制）"
+            )
+            spark_clause = (
+                f"玩家已开启【掺入科幻脑洞盲盒】：请调用 `sample_scifi_sparks(count=..., topic_hint=...)`（`count` 1~6 由你自由决定，**但本局仅可调用 1 次**）。"
+                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，也严禁照抄原故事人名或未来太空外壳；{spark_merge_rule}，将其“去科幻壳”降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
+            )
+        else:
+            spark_clause = "玩家本局未开启科幻脑洞盲盒，请勿调用 `sample_scifi_sparks`，直接独立构思克苏鲁超自然核心即可。"
 
         # Session #1 (disposable prequel session): research + worldbuilding + core NPC prequel evolution + archive to SQLite
         prequel_prompt = (

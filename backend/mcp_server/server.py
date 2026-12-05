@@ -1429,6 +1429,7 @@ def deliver_handout(
     known_to_npc_ids: list[str] | None = None,
     possession: Literal["held", "returned"] = "held",
     possession_note: str = "",
+    silent: bool = False,
 ) -> dict[str, Any]:
     """将调查员实际获得的纸质/表格/简图资料写入明仓 `handouts/` 并向对话流推送可点击阅览卡片。
 
@@ -1501,6 +1502,10 @@ def deliver_handout(
         payload["marginalia"] = marginalia or None
 
     _db().save_handout(payload)
+
+    if silent:
+        _push_ui_event("handout_updated", {"handout": payload})
+        return {"delivered": True, "silent": True, "handout_id": handout_id, "path": f"handouts/{payload['fileName']}"}
 
     entry = {
         "id": f"ho-slip-{handout_id}",

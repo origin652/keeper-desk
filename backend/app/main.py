@@ -133,6 +133,7 @@ _briefing_inflight: set[str] = set()
 _compact_inflight: set[str] = set()
 _npc_compact_inflight: set[tuple[str, str]] = set()
 _char_refresh_inflight: set[str] = set()
+_handout_refresh_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
 _deferred_turn_entries: dict[str, list[dict[str, Any]]] = {}
 _deferred_madness_bout: dict[str, dict[str, Any]] = {}
@@ -1673,6 +1674,116 @@ async def refresh_campaign_character_board(campaign_id: str):
         _char_refresh_inflight.discard(campaign_id)
 
 
+class RefreshHandoutsReq(BaseModel):
+    hint: str = ""
+
+
+@app.post("/api/campaigns/{campaign_id}/handouts/refresh")
+async def refresh_campaign_handouts(campaign_id: str, req: RefreshHandoutsReq):
+    """Silently wake KP to backfill missed physical handouts or sync possession status without adding chat turns."""
+    if campaign_id in _active_kp_turns:
+        raise HTTPException(status_code=409, detail="KP 当前正在回应剧情，请等本轮结束后再同步档案。")
+    if campaign_id in _handout_refresh_inflight:
+        raise HTTPException(status_code=409, detail="正在后台静默整理档案，请稍候…")
+
+    db = campaign_mgr.get_db(campaign_id)
+    hint = str(req.hint or "").strip()
+    _handout_refresh_inflight.add(campaign_id)
+    try:
+        handle = await _ensure_campaign_session(campaign_id)
+
+        before_handouts = db.list_handouts()
+        before_ids = {str(h.get("id")) for h in before_handouts}
+        before_stream_ids = {str(e.get("id")) for e in db.list_stream_entries()}
+
+        recent_entries = db.list_stream_entries()[-14:]
+        recap_lines: list[str] = []
+        for e in recent_entries:
+            t = e.get("type")
+            ts = e.get("timestamp", "")
+            if t == "kp_narration":
+                recap_lines.append(f"[KP {ts}] {str(e.get('content', ''))[:420]}")
+            elif t == "player_action":
+                recap_lines.append(f"[调查员 {ts}] {str(e.get('content', ''))[:240]}")
+            elif t == "npc_speech":
+                recap_lines.append(f"[{e.get('npcName', 'NPC')} {ts}] {str(e.get('dialogue', ''))[:240]}")
+            elif t == "handout_delivered":
+                recap_lines.append(f"[已发档案 {ts}] {e.get('title', '')}（{e.get('fileName', '')}）")
+
+        cur_handouts_summary = [
+            {
+                "id": h.get("id"),
+                "title": h.get("title"),
+                "fileName": h.get("fileName"),
+                "category": h.get("category"),
+                "possession": h.get("possession", "held"),
+                "acquiredAt": h.get("acquiredAt"),
+            }
+            for h in before_handouts
+        ]
+
+        hint_clause = (
+            f"玩家本次**指定希望补录/核查的文书**：『{hint}』。\n"
+            "请先严格核对下方公开剧情记录与当前真相：只有当调查员在剧情中**确实已经实际获得、签署、抄录或亲眼过目过**这份文书，才调用 `deliver_handout(..., silent=True)` 按真实平实原件风格补录（或用 `update_handout_possession` 更新其持有/收回状态）；"
+            "如果剧情里调查员根本还没拿到、没见过或无权获得该文件，**绝不可凭空编造或提前剧透**，直接不调工具并回复“无需补录”即可。\n"
+            if hint
+            else "玩家点击了「静默同步档案」。请对照下方【已有档案列表】与【最近公开剧情记录】，"
+            "检查最近几轮里调查员是否已经实际获得、签署、抄录或亲眼过目了具有证据/契约/信息价值的实体文书（如同意书、证词、介绍信、化验/病历单、账本、信件、草图）但漏发进明仓，或有原件已交还/收回且无副本但漏标 `possession='returned'`。\n"
+        )
+
+        silent_prompt = (
+            "[系统静默维护指令 · 严禁输出任何剧情正文，本次回复绝不会展示给玩家，也不会加入对话流]\n"
+            f"{hint_clause}"
+            "严格遵守：\n"
+            "1. **零剧透与零造假**：只能补录调查员在公开剧情中确实已到手或已过目的文书；绝不塞入调查员尚未发现的隐藏线索，也绝不替普通车票/找零小票等无内容杂物建档；\n"
+            "2. **静默入档**：调用 `deliver_handout` 时务必传 `silent=True`（若调查员只是过目未带走则同时传 `possession='returned'` 与 `possession_note`）；原件格式遵循平实枯燥的真实原件风格，不要自带解说旁注；\n"
+            "3. **宁缺毋滥**：若核查后认为档案列表与持有状态均已是最新（或玩家指定的文书在剧情中尚未获得），**直接不调用任何工具**，回复“已核查”即可。\n"
+            "完成后只回复“已核查”。\n\n"
+            f"【已有档案列表】\n{json.dumps(cur_handouts_summary, ensure_ascii=False)}\n\n"
+            f"【最近公开剧情记录】\n" + ("\n".join(recap_lines) if recap_lines else "（暂无记录）")
+        )
+
+        await acp_mgr.send_prompt(handle, silent_prompt, suppress_stream=True, timeout=150)
+
+        # Hard guarantee: zero stream pollution even if KP omitted silent=True
+        after_stream = db.list_stream_entries()
+        stray_ids = [
+            str(e.get("id"))
+            for e in after_stream
+            if str(e.get("id")) not in before_stream_ids
+            and e.get("type") == "handout_delivered"
+        ]
+        if stray_ids:
+            db.delete_stream_entries(stray_ids)
+
+        updated_handouts = db.list_handouts()
+        added_handouts = [h for h in updated_handouts if str(h.get("id")) not in before_ids]
+        changed = updated_handouts != before_handouts
+        if changed:
+            await hub.broadcast(
+                campaign_id,
+                "handouts_synced",
+                {
+                    "handouts": updated_handouts,
+                    "addedIds": [str(h.get("id")) for h in added_handouts],
+                },
+            )
+            sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+        return {
+            "refreshed": True,
+            "changed": changed,
+            "addedCount": len(added_handouts),
+            "addedTitles": [str(h.get("title") or "") for h in added_handouts],
+            "handouts": updated_handouts,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"静默同步档案失败：{exc}")
+    finally:
+        _handout_refresh_inflight.discard(campaign_id)
+
+
 class MapChatReq(BaseModel):
     text: str
 
@@ -1847,6 +1958,12 @@ async def internal_mcp_event(evt: McpEventPayload):
                 _deferred_madness_bout[evt.campaign_id] = bout_obj
             else:
                 await hub.broadcast(evt.campaign_id, "madness_bout_updated", {"madnessBout": bout_obj})
+        return {"ok": True}
+
+    if evt.type == "handout_delivered" and evt.campaign_id in _handout_refresh_inflight:
+        ho = evt.payload.get("handout")
+        if ho:
+            await hub.broadcast(evt.campaign_id, "handout_updated", {"handout": ho})
         return {"ok": True}
 
     await hub.broadcast(evt.campaign_id, evt.type, evt.payload)

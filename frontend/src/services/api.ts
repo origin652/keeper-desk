@@ -381,6 +381,18 @@ export const api = {
       { method: 'POST' }
     ),
 
+  refreshHandouts: (id: string, hint = '') =>
+    apiJson<{
+      refreshed: boolean
+      changed: boolean
+      addedCount: number
+      addedTitles: string[]
+      handouts: HandoutItem[]
+    }>(`/api/campaigns/${id}/handouts/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({ hint }),
+    }),
+
   sendMapMessage: (id: string, text: string) =>
     apiJson<{ accepted: boolean; message: MapChatMessage }>(
       `/api/campaigns/${id}/map-chat`,

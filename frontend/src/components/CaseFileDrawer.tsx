@@ -23,6 +23,7 @@ import {
   Users,
   Lock,
   Share2,
+  RefreshCw,
 } from 'lucide-react'
 import type {
   CharacterBoard,
@@ -48,6 +49,7 @@ interface CaseFileDrawerProps {
   selectedNoteIds: string[]
   characterBoard: CharacterBoard
   characterRefreshing?: boolean
+  handoutRefreshing?: boolean
   liveMode?: boolean
   mapChat: MapChatMessage[]
   streamingMapMsg: { id: string; text: string } | null
@@ -80,6 +82,7 @@ interface CaseFileDrawerProps {
   inventoryTransferLockReason?: string
   onUpdateCharacterNote: (charId: string, note: string) => void
   onRefreshCharacterBoard?: () => void
+  onRefreshHandouts?: (hint?: string) => void
 }
 
 function normalizeSvgMarkup(raw: string): string {
@@ -259,6 +262,7 @@ export function CaseFileDrawer({
   selectedNoteIds,
   characterBoard,
   characterRefreshing,
+  handoutRefreshing,
   liveMode,
   mapChat,
   streamingMapMsg,
@@ -287,8 +291,11 @@ export function CaseFileDrawer({
   inventoryTransferLockReason,
   onUpdateCharacterNote,
   onRefreshCharacterBoard,
+  onRefreshHandouts,
 }: CaseFileDrawerProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | HandoutCategory>('all')
+  const [backfillOpen, setBackfillOpen] = useState(false)
+  const [backfillHint, setBackfillHint] = useState('')
   const [skillQuery, setSkillQuery] = useState('')
   const [freeNoteText, setFreeNoteText] = useState('')
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
@@ -404,25 +411,92 @@ export function CaseFileDrawer({
 
       {activeTab === 'handouts' ? (
         <div className="aux-body">
-          <div className="filter-row">
-            {(
-              [
-                ['all', '全部'],
-                ['newspaper', '报刊'],
-                ['letter', '信件日记'],
-                ['ledger', '账本表格'],
-                ['sketch', '简图'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                className={`filter-chip ${categoryFilter === key ? 'active' : ''}`}
-                onClick={() => setCategoryFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="handout-filter-bar">
+            <div className="filter-row">
+              {(
+                [
+                  ['all', '全部'],
+                  ['newspaper', '报刊'],
+                  ['letter', '信件日记'],
+                  ['ledger', '账本表格'],
+                  ['sketch', '简图'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={`filter-chip ${categoryFilter === key ? 'active' : ''}`}
+                  onClick={() => setCategoryFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {liveMode && onRefreshHandouts && (
+              <div className="handout-sync-actions">
+                <button
+                  type="button"
+                  className="handout-sync-btn"
+                  disabled={Boolean(handoutRefreshing)}
+                  onClick={() => onRefreshHandouts('')}
+                  title="静默唤醒 KP 核查最近公开剧情，自动补录遗漏文书或同步收回状态（不产生对话轮次）"
+                >
+                  <RefreshCw size={11} className={handoutRefreshing ? 'spin' : ''} />
+                  {handoutRefreshing ? '同步中…' : '静默同步'}
+                </button>
+                <button
+                  type="button"
+                  className={`handout-sync-btn ${backfillOpen ? 'active' : ''}`}
+                  disabled={Boolean(handoutRefreshing)}
+                  onClick={() => setBackfillOpen((prev) => !prev)}
+                  title="指定一份剧情里已获得的文书，让 KP 静默核查并补录进档案"
+                >
+                  <Plus size={11} />
+                  指定补录
+                </button>
+              </div>
+            )}
           </div>
+
+          {backfillOpen && liveMode && onRefreshHandouts && (
+            <form
+              className="handout-backfill-bar animate-entry"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const trimmed = backfillHint.trim()
+                if (!trimmed || handoutRefreshing) return
+                onRefreshHandouts(trimmed)
+                setBackfillHint('')
+                setBackfillOpen(false)
+              }}
+            >
+              <input
+                type="text"
+                className="modal-input handout-backfill-input"
+                placeholder="指定要补录的文书（如：手术知情同意书）"
+                value={backfillHint}
+                onChange={(e) => setBackfillHint(e.target.value)}
+                disabled={Boolean(handoutRefreshing)}
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="notebook-select-go"
+                disabled={!backfillHint.trim() || Boolean(handoutRefreshing)}
+              >
+                补录
+              </button>
+              <button
+                type="button"
+                className="notebook-select-clear"
+                onClick={() => {
+                  setBackfillOpen(false)
+                  setBackfillHint('')
+                }}
+              >
+                取消
+              </button>
+            </form>
+          )}
 
           {selectedHandoutIdsForSend.length > 0 && (
             <div className="notebook-select-bar animate-entry">

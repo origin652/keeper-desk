@@ -102,6 +102,7 @@ export function App() {
   const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([])
   const [characterBoard, setCharacterBoard] = useState<CharacterBoard>(EMPTY_CHARACTER_BOARD)
   const [characterRefreshing, setCharacterRefreshing] = useState(false)
+  const [handoutRefreshing, setHandoutRefreshing] = useState(false)
   const [mapChat, setMapChat] = useState<MapChatMessage[]>([])
   const [streamingMapMsg, setStreamingMapMsg] = useState<{
     id: string
@@ -417,6 +418,19 @@ export function App() {
             if (ho.possession === 'returned') {
               setSelectedHandoutIdsForSend((prev) => prev.filter((id) => id !== ho.id))
             }
+          }
+        } else if (type === 'handouts_synced') {
+          const syncedList = payload.handouts as HandoutItem[] | undefined
+          const addedIds = payload.addedIds as string[] | undefined
+          if (syncedList) {
+            setHandouts(syncedList)
+            const returnedSet = new Set(
+              syncedList.filter((h) => h.possession === 'returned').map((h) => h.id)
+            )
+            setSelectedHandoutIdsForSend((prev) => prev.filter((id) => !returnedSet.has(id)))
+          }
+          if (addedIds?.length) {
+            setSelectedHandoutId(addedIds[0])
           }
         } else if (type === 'undo_status_updated') {
           setUndoStatus((payload.undoStatus as UndoStatus | null) ?? null)
@@ -1601,6 +1615,48 @@ export function App() {
     }
   }, [isLiveCampaign, activeCampaignId, characterRefreshing, showToast])
 
+  const handleRefreshHandouts = useCallback(
+    async (hint = '') => {
+      if (!isLiveCampaign || handoutRefreshing) return
+      const trimmedHint = hint.trim()
+      setHandoutRefreshing(true)
+      try {
+        const res = await api.refreshHandouts(activeCampaignId, trimmedHint)
+        if (res.handouts) {
+          setHandouts(res.handouts)
+          const returnedSet = new Set(
+            res.handouts.filter((h) => h.possession === 'returned').map((h) => h.id)
+          )
+          setSelectedHandoutIdsForSend((prev) => prev.filter((id) => !returnedSet.has(id)))
+          if (res.addedCount > 0 && res.handouts.length > 0) {
+            const firstAdded = res.handouts.find((h) => res.addedTitles.includes(h.title))
+            if (firstAdded) setSelectedHandoutId(firstAdded.id)
+          }
+        }
+        if (res.addedCount > 0) {
+          const preview = res.addedTitles
+            .filter(Boolean)
+            .slice(0, 2)
+            .map((t) => `《${t}》`)
+            .join('、')
+          const suffix = res.addedCount > 2 ? `等 ${res.addedCount} 份` : ''
+          showToast(`已静默补录 ${res.addedCount} 份档案：${preview}${suffix}`)
+        } else if (res.changed) {
+          showToast('已静默更新档案持有状态（未新增对话轮次）')
+        } else if (trimmedHint) {
+          showToast(`KP 核查完毕：暂未在公开剧情中确认「${trimmedHint}」，未补录`)
+        } else {
+          showToast('KP 核查完毕：当前档案已是最新，无需补录')
+        }
+      } catch (err) {
+        showToast(`同步档案失败：${String(err)}`)
+      } finally {
+        setHandoutRefreshing(false)
+      }
+    },
+    [isLiveCampaign, activeCampaignId, handoutRefreshing, showToast]
+  )
+
   const handleCompactContext = async () => {
     if (!isLiveCampaign || compacting) return
     setCompacting(true)
@@ -2093,6 +2149,7 @@ export function App() {
         selectedNoteIds={selectedNoteIds}
         characterBoard={characterBoard}
         characterRefreshing={characterRefreshing}
+        handoutRefreshing={handoutRefreshing}
         liveMode={isLiveCampaign}
         mapChat={mapChat}
         streamingMapMsg={streamingMapMsg}
@@ -2134,6 +2191,7 @@ export function App() {
         }
         onUpdateCharacterNote={handleUpdateCharacterNote}
         onRefreshCharacterBoard={() => void handleRefreshCharacterBoard()}
+        onRefreshHandouts={(hint) => void handleRefreshHandouts(hint)}
       />
 
       <SelectionNotePopover onAddNote={handleAddHighlightNote} />

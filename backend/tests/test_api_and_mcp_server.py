@@ -1225,3 +1225,118 @@ def test_parse_agy_usage_json_and_graceful_fallback():
     assert parse_agy_usage_json("")["supported"] is False
     assert parse_agy_usage_json("unknown command: usage")["supported"] is False
     assert parse_agy_usage_json('{"status":"ERROR","command":{"data":{"groups":[]}}}')["supported"] is False
+
+
+def test_silent_handout_refresh_and_targeted_backfill_adds_zero_stream_entries(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="静默同步与指定补录档案测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.append_stream_entry(
+        {
+            "id": "p-1",
+            "type": "player_action",
+            "timestamp": "17:30",
+            "content": "我起草了一份知情同意书，请阿尔菲按了手印后收进随身文件夹。",
+        }
+    )
+    db.append_stream_entry(
+        {
+            "id": "kp-1",
+            "type": "kp_narration",
+            "timestamp": "17:32",
+            "content": "阿尔菲颤抖着在横线上按下了拇指印，默里迪斯医生作证签字，你将纸页叠好收进大衣内袋。",
+        }
+    )
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    # Bind MCP context to this campaign
+    cdir = cm.campaign_dir(cid)
+
+    captured_prompts: list[tuple[str, bool]] = []
+    mode = {"step": "silent_auto"}
+
+    async def _fake_ensure(campaign_id: str):
+        return object()
+
+    async def _fake_send(handle, prompt: str, suppress_stream: bool = False, timeout: int = 150):
+        captured_prompts.append((prompt, suppress_stream))
+        with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+            if mode["step"] == "silent_auto":
+                mcp_srv.deliver_handout(
+                    file_name="alfie_consent.md",
+                    title="阿尔菲·格里芬的口头知情同意书",
+                    category="letter",
+                    summary="手写知情同意书",
+                    paragraphs=["兹证明阿尔菲·格里芬自愿接受检查。"],
+                    silent=True,
+                )
+            elif mode["step"] == "targeted_stray_fallback":
+                # Deliberately omit silent=True to verify backend strips stray handout_delivered stream entry
+                mcp_srv.deliver_handout(
+                    file_name="clinic_lab_copy.md",
+                    title="诊所化验单复写联",
+                    category="ledger",
+                    summary="复写化验联",
+                    paragraphs=["样本编号 #04 · 浅绿絮状物"],
+                    silent=False,
+                )
+        return "已核查"
+
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send)
+    client = TestClient(app_main.app)
+
+    before_stream_count = len(db.list_stream_entries())
+
+    # 1. Auto-scan silent sync
+    r1 = client.post(f"/api/campaigns/{cid}/handouts/refresh", json={"hint": ""})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["refreshed"] is True
+    assert d1["changed"] is True
+    assert d1["addedCount"] == 1
+    assert d1["addedTitles"] == ["阿尔菲·格里芬的口头知情同意书"]
+    assert captured_prompts[-1][1] is True  # suppress_stream=True
+    assert len(db.list_stream_entries()) == before_stream_count
+
+    # 2. Targeted backfill (even if KP omits silent=True, zero stream pollution!)
+    mode["step"] = "targeted_stray_fallback"
+    r2 = client.post(
+        f"/api/campaigns/{cid}/handouts/refresh",
+        json={"hint": "诊所化验单复写联"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["changed"] is True
+    assert d2["addedCount"] == 1
+    assert "诊所化验单复写联" in captured_prompts[-1][0]
+    assert "绝不可凭空编造或提前剧透" in captured_prompts[-1][0]
+    assert len(db.list_stream_entries()) == before_stream_count
+    assert len(db.list_handouts()) == 2
+
+    # 3. No-op when KP decides document was not obtained
+    mode["step"] = "noop"
+    r3 = client.post(
+        f"/api/campaigns/{cid}/handouts/refresh",
+        json={"hint": "根本没拿到过的反派密信"},
+    )
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3["changed"] is False
+    assert d3["addedCount"] == 0
+    assert len(db.list_stream_entries()) == before_stream_count
+
+    # 4. Guarded when KP turn is active -> 409
+    app_main._active_kp_turns.add(cid)
+    try:
+        r4 = client.post(f"/api/campaigns/{cid}/handouts/refresh", json={"hint": ""})
+        assert r4.status_code == 409
+    finally:
+        app_main._active_kp_turns.discard(cid)

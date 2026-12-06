@@ -2065,6 +2065,62 @@ def test_shelve_campaign_excludes_from_dedup_and_restores_cleanly(tmp_path: Path
         assert "mod:shotgun:/murry" in h_restored["avoid_dimensions"]["used_spark_titles"]
 
 
+def test_npc_proactive_agency_prompts_calibrated(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    anchor = app_main._build_style_anchor({"era": "1924年 · 英国", "location": "剑桥郡"})
+    assert "玩家未新问到他时可安静在旁" not in anchor
+    assert "真实能动性" in anchor
+    assert "动辄硬唱反调" in anchor
+    assert "绝不替玩家做决定" in anchor
+
+    # Verify internal_npc_consult prompts carry proactive agency + calibration in dialogue & offstage modes
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="NPC主观能动性测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.upsert_core_npc(
+        npc_id="auditor_vance",
+        name="埃莉诺·万斯",
+        role="排水委员会稽查员",
+        voice_profile="干练克制的英式职业口吻",
+        memory_md="正在核查抽水站账目。",
+        current_plan="弄清账目缺口与井下渗水原因。",
+    )
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    captured_prompts: list[str] = []
+
+    async def _fake_ensure(campaign_id, cdir, npc_id, saved_session_id=None):
+        return object(), f"sid-{npc_id}", len(captured_prompts) == 0
+
+    async def _fake_prompt(host, sid, prompt, timeout=180):
+        captured_prompts.append(prompt)
+        return "我准备亲自去核对昨夜的值班单。", 120
+
+    monkeypatch.setattr(app_main.acp_mgr, "ensure_npc_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "prompt_npc_session", _fake_prompt)
+
+    client = TestClient(app_main.app)
+    r1 = client.post(
+        "/internal/npc-consult",
+        json={"campaign_id": cid, "npc_id": "auditor_vance", "scene_observation": "封井失败，众人退到院中。", "mode": "dialogue"},
+    )
+    assert r1.status_code == 200
+    assert "展现真实主观能动性" in captured_prompts[0]
+    assert "切忌为冲突而无端唱反调" in captured_prompts[0]
+    assert "提议分头或自行先办" in captured_prompts[0]
+
+    r2 = client.post(
+        "/internal/npc-consult",
+        json={"campaign_id": cid, "npc_id": "auditor_vance", "scene_observation": "过去了 90 分钟。", "mode": "offstage"},
+    )
+    assert r2.status_code == 200
+    assert "主动推进了什么事" in captured_prompts[1]
+
+
+
 
 
 

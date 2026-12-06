@@ -1988,5 +1988,69 @@ def test_module_upload_staging_read_source_and_global_directive(tmp_path: Path, 
         assert db.get_meta()["kpDirective"] == "改用极度冷峻写实的生存基调。"
 
 
+def test_shelve_campaign_excludes_from_dedup_and_restores_cleanly(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+    from mcp_server.archives import append_structured_history, read_structured_history
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    m1 = cm.create_campaign(preference="俄勒冈海角测试")
+    cid1 = m1["id"]
+    db1 = cm.get_db(cid1)
+    db1.update_meta(
+        {
+            "status": "chargen",
+            "title": "海角松涛未亡夜",
+            "era": "1981年11月 · 美国俄勒冈州",
+            "sourceModuleKey": "mod:shotgun:/murry",
+        }
+    )
+    append_structured_history(
+        cm.history_file,
+        summary_line="1981年11月 · 美国俄勒冈海角松涛康养院测试",
+        region="美国俄勒冈",
+        decade="1980年代",
+        setting_type="康养院",
+        anomaly_type="拟形顶替",
+        conflict_structure="录像悖论",
+        spark_titles=["mod:shotgun:/murry"],
+        campaign_id=cid1,
+    )
+
+    m2 = cm.create_campaign(preference="保留存档")
+    cid2 = m2["id"]
+    cm.get_db(cid2).update_meta({"status": "active", "title": "普里克威洛的冬水", "era": "1924年11月 · 英国剑桥郡"})
+
+    # Before shelving: both campaigns appear in dedup history
+    h_before = read_structured_history(cm.history_file)
+    assert any(c["campaignId"] == cid1 for c in h_before["existing_local_campaigns"])
+    assert "mod:shotgun:/murry" in h_before["avoid_dimensions"]["used_spark_titles"]
+    assert "海角松涛" in h_before["history"]
+
+    with TestClient(app_main.app) as client:
+        # Shelve cid1 -> NOT deleted, hidden from dedup
+        r_sh = client.put(f"/api/campaigns/{cid1}/shelve", json={"shelved": True})
+        assert r_sh.status_code == 200
+        assert r_sh.json()["shelved"] is True
+        assert (cm.campaign_dir(cid1) / ".internal" / "state.db").is_file()
+
+        h_shelved = read_structured_history(cm.history_file)
+        assert not any(c["campaignId"] == cid1 for c in h_shelved["existing_local_campaigns"])
+        assert any(c["campaignId"] == cid2 for c in h_shelved["existing_local_campaigns"])
+        assert "mod:shotgun:/murry" not in h_shelved["avoid_dimensions"]["used_spark_titles"]
+        assert "海角松涛" not in h_shelved["history"]
+
+        # Restore cid1 -> cleanly re-enters dedup
+        r_un = client.put(f"/api/campaigns/{cid1}/shelve", json={"shelved": False})
+        assert r_un.status_code == 200
+        h_restored = read_structured_history(cm.history_file)
+        assert any(c["campaignId"] == cid1 for c in h_restored["existing_local_campaigns"])
+        assert "mod:shotgun:/murry" in h_restored["avoid_dimensions"]["used_spark_titles"]
+
+
+
 
 

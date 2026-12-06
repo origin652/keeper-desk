@@ -20,6 +20,7 @@ import {
   ChevronDown,
   Feather,
   ScrollText,
+  Archive,
   X,
   Cloud,
   CloudOff,
@@ -323,7 +324,9 @@ export function App() {
         if (syncSt) setSyncStatus(syncSt)
         if (listRes.campaigns.length > 0) {
           setCampaigns(listRes.campaigns)
-          const firstId = listRes.campaigns[0].id
+          const firstId = (
+            listRes.campaigns.find((c) => !c.shelved) ?? listRes.campaigns[0]
+          ).id
           await loadLiveCampaign(firstId)
           if (syncSt?.config.configured && syncSt.config.autoSync) {
             void api
@@ -1749,6 +1752,38 @@ export function App() {
     setJumpToEntry({ id: entryId, nonce: Date.now() })
   }
 
+  const handleToggleShelve = async (cid: string, shelved: boolean) => {
+    try {
+      const res = await api.setCampaignShelved(cid, shelved)
+      const nextList = campaigns.map((c) =>
+        c.id === cid ? { ...c, ...res.meta, shelved } : c
+      )
+      setCampaigns(nextList)
+      const title = res.meta?.title || campaigns.find((c) => c.id === cid)?.title || '该存档'
+      if (shelved && cid === activeCampaignId) {
+        const nextVisible = nextList.find((c) => !c.shelved)
+        if (nextVisible) {
+          await loadLiveCampaign(nextVisible.id)
+        } else {
+          setActiveCampaignId('')
+          setEntries([])
+          setHandouts([])
+          setNotes([])
+          setCharacterBoard(EMPTY_CHARACTER_BOARD)
+          setMapChat([])
+          setMadnessBout(null)
+        }
+      }
+      showToast(
+        shelved
+          ? `已归档收纳「${title}」（移出主列表与去重检索，可在侧栏底部封存盒随时恢复）`
+          : `已将「${title}」恢复至主列表`
+      )
+    } catch (err) {
+      showToast(`操作失败：${String(err)}`)
+    }
+  }
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -1762,6 +1797,7 @@ export function App() {
         quota={quota}
         quotaRefreshing={quotaRefreshing}
         onSelectCampaign={handleSelectCampaign}
+        onToggleShelve={backendOnline ? (cid, sh) => void handleToggleShelve(cid, sh) : undefined}
         onOpenNewCampaign={() => setNewCampaignOpen(true)}
         onOpenSheet={openSheet}
         onOpenAcpAuth={() => setAcpModalOpen(true)}
@@ -1978,6 +2014,20 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {isLiveCampaign && activeCampaign.shelved && (
+          <div className="shelved-banner animate-entry">
+            <Archive size={13} />
+            <span>此存档目前处于「封存归档」状态（已隐藏于主列表且不参与新局去重检索）</span>
+            <button
+              type="button"
+              className="sync-banner-btn"
+              onClick={() => void handleToggleShelve(activeCampaignId, false)}
+            >
+              恢复至主列表
+            </button>
+          </div>
+        )}
 
         {syncStatus?.remoteUpdates?.[activeCampaignId] && (
           <div className="sync-remote-banner animate-entry">

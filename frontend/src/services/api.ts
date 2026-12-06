@@ -318,6 +318,15 @@ export const api = {
         body: JSON.stringify({ kpDirective }),
       }
     ),
+
+  setCampaignShelved: (id: string, shelved: boolean) =>
+    apiJson<{ shelved: boolean; meta: CampaignSummary }>(
+      `/api/campaigns/${id}/shelve`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ shelved }),
+      }
+    ),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),
 
   sendMessage: (

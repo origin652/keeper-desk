@@ -730,6 +730,20 @@ async def update_campaign_directive(campaign_id: str, req: UpdateDirectiveReq):
     return {"saved": True, "kpDirective": cleaned, "meta": meta}
 
 
+class ShelveCampaignReq(BaseModel):
+    shelved: bool = True
+
+
+@app.put("/api/campaigns/{campaign_id}/shelve")
+async def shelve_campaign(campaign_id: str, req: ShelveCampaignReq):
+    """Shelve or restore a campaign without deleting it; shelved campaigns are hidden from the main list and excluded from anti-repeat deduplication."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.update_meta({"shelved": bool(req.shelved)})
+    await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+    return {"shelved": bool(req.shelved), "meta": meta}
+
+
 @app.get("/api/campaigns")
 async def list_campaigns():
     return {"campaigns": campaign_mgr.list_campaigns()}

@@ -331,4 +331,5 @@ export interface CampaignSummary {
   moduleOrigin?: 'original' | 'upload' | 'online_free'
   moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
   sourceModuleTitle?: string
+  shelved?: boolean
 }

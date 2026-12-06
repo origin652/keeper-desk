@@ -894,7 +894,10 @@ def _fetch_fairfield_shotgun_module(
             rs = client.get(f"https://fairfieldproject.wikidot.com{slug}", follow_redirects=True)
             if rs.status_code != 200:
                 continue
-            m2 = re.search(r'id="page-content"([\s\S]*?)<div class="page-tags"', rs.text)
+            m2 = re.search(
+                r'id="page-content"[^>]*>([\s\S]*?)(?:<div class="page-tags"|<div id="page-info-break"|<div id="action-area")',
+                rs.text,
+            )
             block = m2.group(1) if m2 else rs.text
             block = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", block, flags=re.I)
             block = re.sub(r"</(p|div|li|h[1-6]|tr|br)>", "\n", block, flags=re.I)
@@ -966,6 +969,59 @@ def _structured_history_path(history_file: Path) -> Path:
     return history_file.with_suffix(".json")
 
 
+def _collect_shelved_campaign_fingerprints(history_file: Path) -> dict[str, set[str]]:
+    """Collect identifiers of user-shelved campaigns so they are excluded from anti-repeat dedup."""
+    import sqlite3
+
+    root = history_file.parent
+    out: dict[str, set[str]] = {"ids": set(), "titles": set(), "moduleKeys": set(), "eras": set()}
+    if not root.exists():
+        return out
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        db_file = child / ".internal" / "state.db"
+        if not db_file.exists():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+            row = conn.execute("SELECT value_json FROM kv_state WHERE key='campaign_meta'").fetchone()
+            conn.close()
+            if not row:
+                continue
+            meta = json.loads(row[0])
+            if not bool(meta.get("shelved", False)):
+                continue
+            out["ids"].add(child.name)
+            t = str(meta.get("title") or "").strip()
+            if t and t != "未命名调查团":
+                out["titles"].add(t)
+            mk = str(meta.get("sourceModuleKey") or "").strip()
+            if mk:
+                out["moduleKeys"].add(mk)
+            era = str(meta.get("era") or "").strip()
+            if len(era) >= 6:
+                out["eras"].add(era)
+        except Exception:
+            continue
+    return out
+
+
+def _record_belongs_to_shelved(rec: dict[str, Any], shelved: dict[str, set[str]]) -> bool:
+    cid = str(rec.get("campaignId") or "").strip()
+    if cid and cid in shelved["ids"]:
+        return True
+    sparks = [str(x).strip() for x in (rec.get("sparkTitles") or []) if str(x).strip()]
+    if any(k in shelved["moduleKeys"] for k in sparks):
+        return True
+    summary = str(rec.get("summary") or "")
+    if any(t in summary for t in shelved["titles"]):
+        return True
+    if any(e in summary for e in shelved["eras"]):
+        return True
+    return False
+
+
 def _scan_sibling_campaigns_for_avoidance(
     history_file: Path,
     exclude_campaign_id: str = "",
@@ -991,7 +1047,7 @@ def _scan_sibling_campaigns_for_avoidance(
             if not row:
                 continue
             meta = json.loads(row[0])
-            if meta.get("status") == "prequel":
+            if meta.get("status") == "prequel" or bool(meta.get("shelved", False)):
                 continue
             truth_preview = ""
             if truth_row and truth_row[0]:
@@ -1023,20 +1079,40 @@ def read_structured_history(
     max_recent: int = 8,
     exclude_campaign_id: str = "",
 ) -> dict[str, Any]:
+    shelved = _collect_shelved_campaign_fingerprints(history_file)
     legacy_text = ""
     if history_file.exists():
         legacy_text = history_file.read_text(encoding="utf-8").strip()
     legacy_lines = [ln.strip() for ln in legacy_text.splitlines() if ln.strip()]
 
     json_path = _structured_history_path(history_file)
-    records: list[dict[str, Any]] = []
+    all_records: list[dict[str, Any]] = []
     if json_path.exists():
         try:
             raw = json.loads(json_path.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                records = [r for r in raw if isinstance(r, dict)]
+                all_records = [r for r in raw if isinstance(r, dict)]
         except Exception:
-            records = []
+            all_records = []
+
+    excluded_summaries: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for r in all_records:
+        if _record_belongs_to_shelved(r, shelved):
+            s = str(r.get("summary") or "").strip()
+            if s:
+                excluded_summaries.add(s)
+            continue
+        records.append(r)
+
+    filtered_legacy_lines = [
+        ln
+        for ln in legacy_lines
+        if ln not in excluded_summaries
+        and not any(t in ln for t in shelved["titles"])
+        and not any(e in ln for e in shelved["eras"])
+    ]
+    filtered_legacy_text = "\n".join(filtered_legacy_lines)
 
     sibling_saves = _scan_sibling_campaigns_for_avoidance(
         history_file, exclude_campaign_id=exclude_campaign_id
@@ -1053,8 +1129,8 @@ def read_structured_history(
         "used_spark_titles": [t for r in records for t in (r.get("sparkTitles") or []) if t],
     }
     return {
-        "history": legacy_text,
-        "count": max(len(legacy_lines), len(records), len(sibling_saves)),
+        "history": filtered_legacy_text,
+        "count": max(len(filtered_legacy_lines), len(records), len(sibling_saves)),
         "structured_records": recent,
         "existing_local_campaigns": sibling_saves,
         "avoid_dimensions": avoid_dimensions,
@@ -1070,6 +1146,7 @@ def append_structured_history(
     anomaly_type: str = "",
     conflict_structure: str = "",
     spark_titles: list[str] | None = None,
+    campaign_id: str = "",
 ) -> dict[str, Any]:
     history_file.parent.mkdir(parents=True, exist_ok=True)
     clean_line = summary_line.strip().replace("\n", " ")
@@ -1088,6 +1165,7 @@ def append_structured_history(
             records = []
 
     entry = {
+        "campaignId": campaign_id.strip(),
         "summary": clean_line,
         "region": region.strip(),
         "decade": decade.strip(),

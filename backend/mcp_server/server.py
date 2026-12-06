@@ -1828,6 +1828,7 @@ def append_play_history(
         anomaly_type=anomaly_type,
         conflict_structure=conflict_structure,
         spark_titles=merged_sparks,
+        campaign_id=_cdir().name,
     )
 
 

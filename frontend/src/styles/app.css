@@ -4932,3 +4932,114 @@
   background: var(--warn);
   flex-shrink: 0;
 }
+
+
+/* =========================================================
+   Discreet Shelved / Archived Campaign Vault in Sidebar
+   ========================================================= */
+.campaign-item-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-xs);
+}
+
+.campaign-item-row .campaign-item {
+  flex: 1;
+  min-width: 0;
+  padding-right: 26px;
+}
+
+.campaign-shelve-btn {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.14s, background 0.14s, color 0.14s;
+}
+
+.campaign-item-row:hover .campaign-shelve-btn,
+.campaign-item-row:focus-within .campaign-shelve-btn {
+  opacity: 1;
+}
+
+.campaign-shelve-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.campaign-shelve-btn.restore:hover {
+  color: var(--accent);
+}
+
+.shelved-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.shelved-toggle {
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.shelved-toggle:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+}
+
+.shelved-toggle span {
+  flex: 1;
+  text-align: left;
+}
+
+.shelved-list {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shelved-item-row .campaign-item {
+  opacity: 0.72;
+}
+
+.shelved-item-row:hover .campaign-item,
+.shelved-item-row.active .campaign-item {
+  opacity: 1;
+}
+
+.shelved-banner {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-rail);
+  color: var(--text-secondary);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.shelved-banner span {
+  flex: 1;
+}

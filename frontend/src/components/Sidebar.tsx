@@ -1,4 +1,13 @@
-import { Plus, FileSpreadsheet, ChevronRight, RefreshCw } from 'lucide-react'
+import { useState } from 'react'
+import {
+  Plus,
+  FileSpreadsheet,
+  ChevronRight,
+  ChevronDown,
+  RefreshCw,
+  Archive,
+  ArchiveRestore,
+} from 'lucide-react'
 import type { CampaignSummary, InvestigatorSheet } from '../types/trpg'
 import type { AcpQuotaResponse } from '../services/api'
 import { formatBucketTooltip, quotaTone, selectQuotaGroup } from '../utils/quotaFormat'
@@ -14,6 +23,7 @@ interface SidebarProps {
   quota?: AcpQuotaResponse | null
   quotaRefreshing?: boolean
   onSelectCampaign: (id: string) => void
+  onToggleShelve?: (id: string, shelved: boolean) => void
   onOpenNewCampaign: () => void
   onOpenSheet: () => void
   onOpenAcpAuth: () => void
@@ -31,14 +41,19 @@ export function Sidebar({
   quota,
   quotaRefreshing,
   onSelectCampaign,
+  onToggleShelve,
   onOpenNewCampaign,
   onOpenSheet,
   onOpenAcpAuth,
   onRefreshQuota,
 }: SidebarProps) {
+  const [shelvedOpen, setShelvedOpen] = useState(false)
   const { vitals } = investigator
   const hpLow = vitals.hp <= Math.floor(vitals.hpMax / 2)
   const sanLow = vitals.san <= Math.floor(vitals.sanStartOfDay * 0.8)
+
+  const activeCampaigns = campaigns.filter((c) => !c.shelved)
+  const shelvedCampaigns = campaigns.filter((c) => Boolean(c.shelved))
 
   return (
     <aside className={`sidebar ${collapsed ? 'collapsed' : ''}`}>
@@ -56,7 +71,7 @@ export function Sidebar({
 
       <div className="rail-section-label">历史与当前存档</div>
       <div className="campaign-list">
-        {campaigns.length === 0 ? (
+        {activeCampaigns.length === 0 ? (
           <div
             style={{
               padding: '10px 8px',
@@ -65,24 +80,92 @@ export function Sidebar({
               color: 'var(--text-muted)',
             }}
           >
-            暂无本地存档，点击上方「新开一局」或顶栏「云同步」拉取进度。
+            {shelvedCampaigns.length > 0
+              ? '主列表暂无活跃存档；已收纳的存档在下方「封存归档」中，也可点击上方「新开一局」。'
+              : '暂无本地存档，点击上方「新开一局」或顶栏「云同步」拉取进度。'}
           </div>
         ) : (
-          campaigns.map((camp) => {
+          activeCampaigns.map((camp) => {
             const isActive = camp.id === activeCampaignId
+            const canShelve = Boolean(onToggleShelve) && !camp.id.startsWith('demo-')
             return (
-              <button
-                key={camp.id}
-                className={`campaign-item ${isActive ? 'active' : ''}`}
-                onClick={() => onSelectCampaign(camp.id)}
-              >
-                <span className="campaign-item-title">{camp.title}</span>
-                <span className="campaign-item-meta">
-                  {camp.era} · {camp.investigatorName}
-                </span>
-              </button>
+              <div key={camp.id} className={`campaign-item-row ${isActive ? 'active' : ''}`}>
+                <button
+                  className={`campaign-item ${isActive ? 'active' : ''}`}
+                  onClick={() => onSelectCampaign(camp.id)}
+                >
+                  <span className="campaign-item-title">{camp.title}</span>
+                  <span className="campaign-item-meta">
+                    {camp.era} · {camp.investigatorName}
+                  </span>
+                </button>
+                {canShelve && (
+                  <button
+                    type="button"
+                    className="campaign-shelve-btn"
+                    title="归档收纳（移出主列表与开团去重检索，不删除，可在下方封存盒中随时恢复）"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onToggleShelve?.(camp.id, true)
+                    }}
+                  >
+                    <Archive size={12} />
+                  </button>
+                )}
+              </div>
             )
           })
+        )}
+
+        {shelvedCampaigns.length > 0 && (
+          <div className="shelved-section">
+            <button
+              type="button"
+              className="shelved-toggle"
+              onClick={() => setShelvedOpen((v) => !v)}
+              title="已归档收纳的存档（不参与新局去重检索，点击可展开查看或恢复）"
+            >
+              <Archive size={11} />
+              <span>封存归档 ({shelvedCampaigns.length})</span>
+              {shelvedOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            </button>
+            {shelvedOpen && (
+              <div className="shelved-list">
+                {shelvedCampaigns.map((camp) => {
+                  const isActive = camp.id === activeCampaignId
+                  return (
+                    <div
+                      key={camp.id}
+                      className={`campaign-item-row shelved-item-row ${isActive ? 'active' : ''}`}
+                    >
+                      <button
+                        className={`campaign-item ${isActive ? 'active' : ''}`}
+                        onClick={() => onSelectCampaign(camp.id)}
+                      >
+                        <span className="campaign-item-title">{camp.title}</span>
+                        <span className="campaign-item-meta">
+                          {camp.era} · {camp.investigatorName}
+                        </span>
+                      </button>
+                      {onToggleShelve && (
+                        <button
+                          type="button"
+                          className="campaign-shelve-btn restore"
+                          title="恢复到主列表并重新计入去重检索"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onToggleShelve(camp.id, false)
+                          }}
+                        >
+                          <ArchiveRestore size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         )}
       </div>
 

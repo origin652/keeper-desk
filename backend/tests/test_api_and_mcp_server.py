@@ -2214,9 +2214,8 @@ def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_pat
     db.upsert_core_npc("bates", "哈罗德·贝茨", "警员")
     db.set_scene_presence(present_npc_ids=["pendleton"], companion_npc_ids=["vance"])
 
-    # Simulate 4 player turns so both Vance and Pendleton satisfy silence >= 3 gate
-    for i in range(4):
-        db.append_stream_entry({"id": f"pa-{i}", "type": "player_action", "timestamp": f"10:0{i}", "content": f"行动 {i}"})
+    # Even after just 1 player turn (no artificial silence threshold!), eligible NPCs can immediately bid!
+    db.append_stream_entry({"id": "pa-0", "type": "player_action", "timestamp": "10:00", "content": "行动 0"})
 
     # Soft absent mention detection (never auto-enters Bates!)
     mentions = app_main._detect_absent_npc_mentions(db, "万斯提到村口的贝茨昨晚也在值班。")
@@ -2255,15 +2254,15 @@ def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_pat
     monkeypatch.setattr(app_main, "_query_single_npc_bid", _fake_bid)
     monkeypatch.setattr(app_main, "_run_kp_turn", _fake_kp_turn)
 
-    asyncio.run(app_main._run_post_kp_reaction_beats(cid, "抽水机突然发出一声沉闷金属撞击。", player_turns=4))
+    asyncio.run(app_main._run_post_kp_reaction_beats(cid, "抽水机突然发出一声沉闷金属撞击。", player_turns=1))
 
     # Exactly 2 reaction beats (Pendleton Beat 1 -> Vance high-urgency Beat 2 -> HARD STOP!)
     assert len(kp_beats) == 2
     assert "彭德尔顿" in kp_beats[0] and "搬水泥袋" in kp_beats[0]
     assert "第 2 拍" in kp_beats[1] and "万斯" in kp_beats[1] and "拦在井口前" in kp_beats[1]
     # Both winners received 2-turn proactive cooldown
-    assert db.get_core_npc("pendleton")["proactive_cooldown_until"] == 6
-    assert db.get_core_npc("vance")["proactive_cooldown_until"] == 6
+    assert db.get_core_npc("pendleton")["proactive_cooldown_until"] == 3
+    assert db.get_core_npc("vance")["proactive_cooldown_until"] == 3
 
     # 3. Verify one-shot idempotent cache on internal_npc_consult (no duplicate ACP call!)
     app_main._turn_preconsulted_npc[cid] = {

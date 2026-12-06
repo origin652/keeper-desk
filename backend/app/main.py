@@ -168,8 +168,7 @@ _deferred_madness_bout: dict[str, dict[str, Any]] = {}
 _pending_enter_checks: dict[str, list[dict[str, str]]] = {}
 _turn_preconsulted_npc: dict[str, dict[str, Any]] = {}
 
-# Scheme C (Proactive On-Scene NPC Bidding) calibrated steady-pace constants
-PROACTIVE_SILENCE_TURNS = 3
+# Scheme C (Proactive On-Scene NPC Bidding) constants (no artificial silence threshold; guarded by PASS + cooldown)
 PROACTIVE_COOLDOWN_TURNS = 2
 PROACTIVE_MAX_CANDIDATES = 3
 PROACTIVE_BEAT2_MIN_URGENCY = 4
@@ -695,7 +694,7 @@ async def _run_post_kp_reaction_beats(
     main_text: str,
     player_turns: int,
 ) -> None:
-    """Post-KP bounded reaction beats (max 2 beats: Beat 1 normal silence gate, Beat 2 high-tension mini-exchange)."""
+    """Post-KP bounded reaction beats (max 2 beats: Beat 1 immediate bid on eligible silent NPCs, Beat 2 high-tension mini-exchange)."""
     db = campaign_mgr.get_db(campaign_id)
     if db.get_meta().get("status") != "active":
         return
@@ -722,11 +721,6 @@ async def _run_post_kp_reaction_beats(
         respect_cooldown=True,
     )
     if not beat1_candidates:
-        return
-
-    # Steady-pace gate: trigger when at least 1 eligible in-scene NPC has been silent >= PROACTIVE_SILENCE_TURNS
-    max_silence = max(player_turns - int(n.get("last_active_turn") or 0) for n in beat1_candidates)
-    if max_silence < PROACTIVE_SILENCE_TURNS:
         return
 
     winner1 = await _run_scene_npc_bid(

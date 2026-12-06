@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -307,7 +308,7 @@ def _build_style_anchor(
     return (
         f"[隐性执业锚点 · 勿向玩家提及：{tone_hint}。"
         "1) 去 AI 报告体与人物语感：叙述正文一律用自然段落白描，即使做化验/医学/线索分析也严禁使用 `- ` 项目符号清单与满屏 `**加粗划重点**`，避开反复套用“并不是 A，而是 B”与“摘眼镜揉眉心/嘴角扯动苦笑/低声叹气/顿了顿没把话说满”等 AI 套牌；全体人物严格按本局语感与各自的 `voice_profile` 说话，避开评书茶馆套话或一次打包背诵四要素；"
-        "2) 严禁复读与凑字尾段，同时赋予在场角色真实能动性：未变化的静态姿态或环境道具说过一次即可，严禁借同行配角把已说过的旧判断换词复读当每轮总结；但绝不让在场/同行 NPC 像雕塑一样僵等微操——遇方案受挫、新状况落地、转场空档或事务落入其专业/职权范围时，即使玩家未点名，也应主动唤醒最相关的 1 位在场角色（或让专业配角按常识自治），自然开口给出本行判断、推进分内杂务、提议下一步，或在真正触及其性格底线、紧迫私事或利益分歧时直言反对、提出分头甚至先行去办（分寸须严格贴合该角色真实立场与信任度，严禁为制造冲突而让所有人动辄硬唱反调或赌气单飞，且绝不替玩家做决定或列选项菜单）；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
+        "2) 严禁复读与凑字尾段，同时赋予在场角色真实能动性：未变化的静态姿态或环境道具说过一次即可，严禁借同行配角把已说过的旧判断换词复读当每轮总结；严禁替未咨询的在场核心角色代写“某某没有先搭腔/安静坐在身侧把说话工夫留给你”这类被动闭嘴旁白——在场核心角色要不要开口由其自身意志与尾拍决定；遇方案受挫、新状况落地、转场空档或事务落入其专业/职权范围时，即使玩家未点名，也应主动唤醒最相关的 1 位在场角色（或让专业配角按常识自治），自然开口给出本行判断、推进分内杂务、提议下一步，或在真正触及其性格底线、紧迫私事或利益分歧时直言反对、提出分头甚至先行去办（分寸须严格贴合该角色真实立场与信任度，严禁为制造冲突而让所有人动辄硬唱反调或赌气单飞，且绝不替玩家做决定或列选项菜单）；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
         "3) 积极交骰与规则准确：每轮判断玩家行动是否涉及观察细查、有防备/利益牵扯的社交交涉、体能潜行、专业分析或格斗风险——有不确定性就先停在结果前调 request_player_roll（好扮演给奖励骰而非免检定；常规主动技能保持 allow_push=True，仅战斗/幸运/SC/纯瞬时回忆才关；宣布孤注一掷必传 kind='push_confirm'）；"
         "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。"
         f"{extra_str}]"
@@ -595,11 +596,11 @@ async def _query_single_npc_bid(
     prompt_parts.append(
         f"【在场即时反应微询 · 仅基于你亲眼所见/亲耳所闻的公开现场 · {time_label}】\n"
         f"{public_slice}\n\n"
-        "请严格按你的真实性格、立场、记忆与当前盘算判断此刻要不要主动介入（严禁为制造冲突而刻意叛逆，也严禁复读旧话）：\n"
-        "- 若当下没新变化、调查员正与他人专心交涉且不触及你的急务/底线、或静观其变更合你性情：请只回复 `PASS`（这是最自然克制的默认选项）。\n"
-        "- 若你确实要主动开口或动手（两者互不互斥，可只说、可只做、也可边说边做），请严格只输出单行 JSON，不要写多余解释：\n"
+        "你正与调查员同在一室/同行办事，不是局外花瓶。请严格按你的真实性格、立场、记忆与当前盘算判断此刻要不要主动介入（严禁为制造冲突而刻意叛逆，也严禁复读你先前说过的旧话）：\n"
+        "- 当眼前对话或事态涉及你的职权、专业、疑点、切身盘算，或你听出了值得追问/补充/提醒/反驳/顺手推进之处时，请自然地输出单行 JSON 介入（开口与行动互不互斥，可只说、可只做、也可边说边做）：\n"
         '  {"urgency": 1~5, "speak": "你打算说出口的核心意思（不开口则留空字符串）", "act": "你打算亲自执行的动作/推进分内杂务/分头离场/出手干预（无动作则留空字符串）"}\n'
-        "  （urgency 标尺：1~2=顺口补充/小动作，3=明确建言/专业排查，4=强烈反对/急务分头/立刻动手，5=触及核心底线或紧急危局必须当场打断）"
+        "  （urgency 标尺：1~2=自然接话/顺口追问/小动作，3=明确建言/专业排查/直指疑点，4=强烈反对/急务分头/立刻动手，5=触及核心底线或紧急危局必须当场打断）\n"
+        "- 仅当眼前纯属琐碎寒暄、确实没什么可补充、或按你的性格此刻刻意保持沉默观察更合适时，回复 `PASS`。"
         f"{high_bar_note}"
     )
 
@@ -621,6 +622,18 @@ async def _query_single_npc_bid(
     }
 
 
+def _record_bid_trace(db: Any, entry: dict[str, Any]) -> None:
+    """Append a compact internal-only bid trace record (max 30 kept, never exposed to UI)."""
+    try:
+        hist = db.get_kv("npc_bid_trace", [])
+        if not isinstance(hist, list):
+            hist = []
+        hist.append(entry)
+        db.set_kv("npc_bid_trace", hist[-30:])
+    except Exception:
+        pass
+
+
 async def _run_scene_npc_bid(
     campaign_id: str,
     candidates: list[dict[str, Any]],
@@ -636,6 +649,7 @@ async def _run_scene_npc_bid(
     db = campaign_mgr.get_db(campaign_id)
     winners: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
     for npc in candidates[:PROACTIVE_MAX_CANDIDATES]:
+        nid = str(npc.get("npc_id") or "")
         try:
             public_slice = _format_public_slice_for_npc(db, npc, extra_note=extra_note)
             res = await _query_single_npc_bid(
@@ -645,13 +659,50 @@ async def _run_scene_npc_bid(
                 beat_index=beat_index,
                 prev_speaker_name=prev_speaker_name,
             )
-        except Exception:
+        except Exception as exc:
+            _record_bid_trace(
+                db,
+                {
+                    "ts": round(time.time(), 2),
+                    "turn": current_turn,
+                    "beat": beat_index,
+                    "npc_id": nid,
+                    "result": "ERROR",
+                    "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                },
+            )
             continue
         if res.get("is_pass"):
+            _record_bid_trace(
+                db,
+                {
+                    "ts": round(time.time(), 2),
+                    "turn": current_turn,
+                    "beat": beat_index,
+                    "npc_id": nid,
+                    "result": "PASS",
+                    "urgency": 0,
+                },
+            )
             continue
-        if beat_index >= 2 and not (res.get("urgency", 0) >= min_urgency or res.get("has_act")):
-            continue
-        if beat_index == 1 and res.get("urgency", 0) < min_urgency:
+        accepted = not (
+            (beat_index >= 2 and not (res.get("urgency", 0) >= min_urgency or res.get("has_act")))
+            or (beat_index == 1 and res.get("urgency", 0) < min_urgency)
+        )
+        _record_bid_trace(
+            db,
+            {
+                "ts": round(time.time(), 2),
+                "turn": current_turn,
+                "beat": beat_index,
+                "npc_id": nid,
+                "result": "BID" if accepted else "FILTERED",
+                "urgency": int(res.get("urgency") or 0),
+                "has_speak": bool(res.get("has_speak")),
+                "has_act": bool(res.get("has_act")),
+            },
+        )
+        if not accepted:
             continue
         silence = max(0, current_turn - int(npc.get("last_active_turn") or 0))
         rank = (1 if res.get("has_act") else 0, int(res.get("urgency") or 0), silence)
@@ -799,39 +850,8 @@ async def _run_roll_commit_turn(
     kind: str,
     outcome: str,
 ) -> dict[str, Any]:
-    """Run Pre-KP setback/shock bid on resolved dice rolls, then settle in a single unified KP turn."""
-    final_prompt = kp_report
-    db = campaign_mgr.get_db(campaign_id)
-    meta = db.get_meta()
-    bout = db.get_kv("madness_bout", None)
-    is_setback_or_shock = outcome in ("fail", "fumble") or kind == "sanity"
-    if (
-        meta.get("status") == "active"
-        and is_setback_or_shock
-        and not (bout and bout.get("active"))
-    ):
-        confirmed = db.list_confirmed_in_scene_npcs()
-        player_turns = db.count_player_turns()
-        candidates = _select_bid_candidates(
-            confirmed,
-            current_turn=player_turns,
-            reference_text=kp_report,
-            max_count=PROACTIVE_MAX_CANDIDATES,
-            respect_cooldown=True,
-        )
-        if candidates:
-            winner = await _run_scene_npc_bid(
-                campaign_id,
-                candidates,
-                current_turn=player_turns,
-                extra_note=kp_report,
-                beat_index=1,
-                min_urgency=1,
-            )
-            if winner:
-                _commit_bid_winner_state(campaign_id, db, winner, current_turn=player_turns)
-                final_prompt = kp_report + _format_reaction_beat_prompt(winner, beat_index=1, pre_roll=True)
-    return await _run_kp_turn(campaign_id, final_prompt)
+    """Settle a committed dice roll with KP first, then let Post-KP reaction beats run on the visible aftermath."""
+    return await _run_kp_turn(campaign_id, kp_report, enable_post_reactions=True)
 
 
 async def _run_kp_turn(
@@ -1022,12 +1042,11 @@ async def _run_kp_turn(
         if mentioned_absent:
             _pending_enter_checks[campaign_id] = mentioned_absent
 
-    # Post-KP bounded reaction beats (max 2 beats: Beat 1 silence gate + Beat 2 high-tension mini-exchange)
+    # Post-KP bounded reaction beats (max 2 beats: applies to both normal turns and settled roll-commit aftermath!)
     if (
         enable_post_reactions
         and not is_reaction_beat
         and not prompt.startswith("[系统内部指令")
-        and not prompt.startswith("[检定结果 #")
         and not has_pending_dice
         and not (bout_now and bout_now.get("active"))
         and meta.get("status") == "active"

@@ -2274,6 +2274,11 @@ def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_pat
     # Both winners received 2-turn proactive cooldown
     assert db.get_core_npc("pendleton")["proactive_cooldown_until"] == 3
     assert db.get_core_npc("vance")["proactive_cooldown_until"] == 3
+    # Internal bid trace recorded every poll cleanly
+    trace = db.get_kv("npc_bid_trace", [])
+    assert len(trace) >= 3
+    assert any(t["npc_id"] == "pendleton" and t["result"] == "BID" for t in trace)
+    assert any(t["npc_id"] == "vance" and t["beat"] == 2 and t["result"] == "BID" for t in trace)
 
     # 3. Verify one-shot idempotent cache on internal_npc_consult (no duplicate ACP call!)
     app_main._turn_preconsulted_npc[cid] = {

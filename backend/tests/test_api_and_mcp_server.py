@@ -1676,7 +1676,21 @@ def test_legacy_act_backfill_and_scope_thresholds_20_50_100_with_reset(tmp_path:
         assert r2["act"]["label"] == "第二幕"
         assert len(db.get_meta()["acts"]) == 2
 
-    # 2. Verify short=20 and long=100 thresholds explicitly
+    # 2. New campaign finishing chargen -> update_meta(status='active') -> start_new_act MUST start at 第一幕 (NOT 第二幕!)
+    m_new = cm.create_campaign(preference="新团第一幕回归测试", campaign_scope="short")
+    ndb = cm.get_db(m_new["id"])
+    ndb.update_meta({"status": "chargen", "location": "门廊外"})
+    ndb.append_stream_entry({"id": "cg-p1", "type": "player_action", "content": "我想当私家侦探"})
+    ndb.append_stream_entry({"id": "cg-k1", "type": "kp_narration", "content": "好的，这是你的三组基础属性。"})
+    ndb.append_stream_entry({"id": "cg-p2", "type": "player_action", "content": "选第三组，确定车卡"})
+    ndb.update_meta({"status": "active"})
+    with mcp_srv.use_campaign_context(ndb, cm.campaign_dir(m_new["id"]), cm.history_file, bridge_url=""):
+        first_act = mcp_srv.start_new_act("风暴前夜的门廊")
+        assert first_act["act"]["number"] == 1
+        assert first_act["act"]["label"] == "第一幕"
+        assert len(ndb.get_meta()["acts"]) == 1
+
+    # 3. Verify short=20 and long=100 thresholds explicitly
     for scope, expected_thresh in (("short", 20), ("long", 100)):
         m = cm.create_campaign(preference=f"scope-{scope}", campaign_scope=scope)
         sdb = cm.get_db(m["id"])

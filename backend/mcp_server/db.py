@@ -955,17 +955,8 @@ class CampaignDB:
                     act1_turn_idx = player_turns_seen
                     break
 
-        if act1_entry is None:
-            player_turns_seen = 0
-            for e in entries:
-                if e.get("type") == "player_action":
-                    player_turns_seen += 1
-                elif e.get("type") == "kp_narration" and player_turns_seen >= 1:
-                    act1_entry = e
-                    act1_title = str(meta.get("location") or meta.get("title") or "开篇")
-                    act1_turn_idx = player_turns_seen
-                    break
-
+        # Only backfill when an explicit legacy Act 1 heading exists in the log;
+        # never misclassify chargen KP messages on new campaigns as Act 1!
         if act1_entry is None:
             return meta
 

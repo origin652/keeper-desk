@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -164,6 +165,14 @@ _active_kp_stream_ids: dict[str, str] = {}
 _cancelled_turn_ids: set[str] = set()
 _deferred_turn_entries: dict[str, list[dict[str, Any]]] = {}
 _deferred_madness_bout: dict[str, dict[str, Any]] = {}
+_pending_enter_checks: dict[str, list[dict[str, str]]] = {}
+_turn_preconsulted_npc: dict[str, dict[str, Any]] = {}
+
+# Scheme C (Proactive On-Scene NPC Bidding) calibrated steady-pace constants
+PROACTIVE_SILENCE_TURNS = 3
+PROACTIVE_COOLDOWN_TURNS = 2
+PROACTIVE_MAX_CANDIDATES = 3
+PROACTIVE_BEAT2_MIN_URGENCY = 4
 
 # Soft token threshold for lossless CoC compaction (well before 1M hard cap, preserves reasoning quality)
 SOFT_COMPACT_THRESHOLD_TOKENS = 200_000
@@ -262,7 +271,12 @@ async def _ensure_campaign_session(campaign_id: str):
     return handle
 
 
-def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0, act_note: str = "") -> str:
+def _build_style_anchor(
+    meta: dict[str, Any],
+    player_turns: int = 0,
+    act_note: str = "",
+    presence_note: str = "",
+) -> str:
     """Build a lightweight per-turn anti-drift speech reminder anchored to this campaign's stage."""
     era = str(meta.get("era") or "").strip()
     loc = str(meta.get("location") or "").strip()
@@ -286,6 +300,8 @@ def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0, act_note: s
         extra_clauses.append(
             "7) 原汁原味模组保真：本局按原模组忠实带团，涉及细节、房间描述或线索措辞拿不准时可随时调用 `read_source_module` 核对暗仓原稿。"
         )
+    if presence_note:
+        extra_clauses.append(presence_note)
     if act_note:
         extra_clauses.append(act_note)
     extra_str = (" " + " ".join(extra_clauses)) if extra_clauses else ""
@@ -299,7 +315,538 @@ def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0, act_note: s
     )
 
 
-async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = None) -> dict[str, Any]:
+def _parse_npc_bid(raw_text: str) -> dict[str, Any]:
+    """Parse a Core NPC's micro-bid reply (`PASS` or orthogonal `speak` / `act` + `urgency` 1..5)."""
+    cleaned = (raw_text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    if not cleaned:
+        return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+
+    upper_head = re.sub(r"^[\(\（\[【\s]+", "", cleaned).upper()
+    if upper_head == "PASS" or re.match(r"^PASS(?:[\s。\.!！,，:：\)\）\]】]|$)", upper_head):
+        return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+
+    m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                if obj.get("pass") is True or str(obj.get("action") or "").strip().upper() == "PASS":
+                    return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+                speak = str(obj.get("speak") or "").strip()
+                act = str(obj.get("act") or "").strip()
+                if not speak and not act:
+                    return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+                try:
+                    urgency = max(1, min(5, int(obj.get("urgency", 3))))
+                except Exception:
+                    urgency = 3
+                return {
+                    "is_pass": False,
+                    "urgency": urgency,
+                    "speak": speak[:320],
+                    "act": act[:320],
+                    "has_speak": bool(speak),
+                    "has_act": bool(act),
+                }
+        except Exception:
+            pass
+
+    if len(cleaned) <= 16 and "pass" in cleaned.lower():
+        return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+    return {
+        "is_pass": False,
+        "urgency": 2,
+        "speak": cleaned[:260],
+        "act": "",
+        "has_speak": True,
+        "has_act": False,
+    }
+
+
+def _npc_name_tokens(name: str) -> list[str]:
+    clean = (name or "").strip()
+    if not clean:
+        return []
+    tokens = [clean]
+    for sep in ("·", " ", "・", "."):
+        if sep in clean:
+            parts = [p.strip() for p in clean.split(sep) if len(p.strip()) >= 2]
+            tokens.extend(parts)
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _detect_absent_npc_mentions(db: Any, narration_text: str) -> list[dict[str, str]]:
+    """Scan newly written KP narration for mentions of currently-absent Core NPCs (soft check ONLY, never auto-enter!)."""
+    text = (narration_text or "").strip()
+    if not text:
+        return []
+    hits: list[dict[str, str]] = []
+    for npc in db.list_absent_core_npcs():
+        tokens = _npc_name_tokens(str(npc.get("name") or ""))
+        if any(tok in text for tok in tokens):
+            hits.append({"npc_id": str(npc["npc_id"]), "name": str(npc["name"])})
+    return hits
+
+
+def _build_presence_anchor_note(campaign_id: str, db: Any) -> str:
+    unconfirmed = db.list_unconfirmed_presence_npcs()
+    if unconfirmed:
+        names = "、".join(f"{n['name']}({n['npc_id']})" for n in unconfirmed)
+        return (
+            f"8) ⚠️ 在场状态待确认：地点已变更，以下核心角色去留尚未确认：{names}。"
+            "请先调用 `set_scene_presence(present_npc_ids=[...], companion_npc_ids=[...])` 明确此刻谁在场、谁离场（未确认前自动举手保持暂停）。"
+        )
+    pending_enter = _pending_enter_checks.pop(campaign_id, None)
+    if pending_enter:
+        names = "、".join(f"{n['name']}({n['npc_id']})" for n in pending_enter[:4])
+        return (
+            f"8) [在场软核对] 上轮正文提到了当前登记为离场的核心角色：{names}。"
+            "若其已实际进入当前现场（即使尚未开口），请顺手调用 `set_scene_presence` 登记在场；若仅为口头谈及则忽略。"
+        )
+    return ""
+
+
+def _select_bid_candidates(
+    npcs: list[dict[str, Any]],
+    current_turn: int,
+    reference_text: str = "",
+    exclude_ids: set[str] | None = None,
+    max_count: int = PROACTIVE_MAX_CANDIDATES,
+    respect_cooldown: bool = True,
+) -> list[dict[str, Any]]:
+    excl = exclude_ids or set()
+    eligible: list[dict[str, Any]] = []
+    for n in npcs:
+        nid = str(n.get("npc_id") or "")
+        if not nid or nid in excl:
+            continue
+        if respect_cooldown and int(n.get("proactive_cooldown_until") or 0) > current_turn:
+            continue
+        eligible.append(n)
+    if len(eligible) <= max_count:
+        return sorted(
+            eligible,
+            key=lambda x: (current_turn - int(x.get("last_active_turn") or 0)),
+            reverse=True,
+        )
+
+    ref = (reference_text or "").lower()
+
+    def _score(n: dict[str, Any]) -> tuple[int, int]:
+        rel = 0
+        for tok in _npc_name_tokens(str(n.get("name") or "")):
+            if tok.lower() in ref:
+                rel += 3
+        role_words = [w for w in re.split(r"[\s·/、，,]+", str(n.get("role") or "")) if len(w) >= 2]
+        for w in role_words:
+            if w.lower() in ref:
+                rel += 2
+        silence = max(0, current_turn - int(n.get("last_active_turn") or 0))
+        return (rel, silence)
+
+    eligible.sort(key=_score, reverse=True)
+    return eligible[:max_count]
+
+
+def _format_public_slice_for_npc(db: Any, npc: dict[str, Any], extra_note: str = "") -> str:
+    """Build a strictly isolated public scene slice starting AFTER `npc.entered_scene_seq`."""
+    min_seq = int(npc.get("entered_scene_seq") or 0)
+    entries = db.list_public_stream_since(min_seq=min_seq, limit=6)
+    lines: list[str] = []
+    for e in entries:
+        et = e.get("type")
+        ts = e.get("timestamp", "")
+        if et == "player_action":
+            lines.append(f"[调查员 {ts}] {str(e.get('content') or '')[:260]}")
+        elif et == "npc_speech":
+            cue = f"（{e.get('kpCue')}）" if e.get("kpCue") else ""
+            lines.append(f"[{e.get('npcName', '人物')} {ts}] 「{str(e.get('dialogue') or '')[:240]}」{cue}")
+        elif et == "kp_narration":
+            lines.append(f"[现场所见 {ts}] {str(e.get('content') or '')[:320]}")
+        elif et == "dice_card" and e.get("status") == "resolved":
+            rec = e.get("record") or {}
+            lines.append(
+                f"[现场结果 {ts}] {rec.get('skillName', '行动')} -> {rec.get('outcome', '')} {rec.get('summary', '')}".strip()
+            )
+    if extra_note.strip():
+        lines.append(f"[刚刚发生] {extra_note.strip()[:300]}")
+    return "\n".join(lines) if lines else "（你刚在现场站定，周围暂无更多新动静。）"
+
+
+def _format_bid_as_raw_thought(bid: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if bid.get("speak"):
+        parts.append(f"想主动开口说：{bid['speak']}")
+    if bid.get("act"):
+        parts.append(f"准备亲自执行的动作：{bid['act']}")
+    return "；".join(parts) if parts else "（保持观察）"
+
+
+def _format_reaction_beat_prompt(winner: dict[str, Any], beat_index: int = 1, pre_roll: bool = False) -> str:
+    nid = winner["npc_id"]
+    name = winner["name"]
+    role = winner["role"]
+    voice = winner.get("voice_profile") or ""
+    speak = winner.get("speak") or ""
+    act = winner.get("act") or ""
+    urgency = winner.get("urgency", 3)
+
+    intent_lines: list[str] = []
+    if speak:
+        intent_lines.append(f"- 主动开口意图：{speak}")
+    if act:
+        intent_lines.append(f"- 自主行动意图：{act}")
+    voice_hint = f"（声线特征：{voice}）" if voice else ""
+
+    if pre_roll:
+        return (
+            f"\n\n[在场核心角色即时反应 · 系统已完成独立咨询，本轮请勿重复对 `{nid}` 调用 `consult_core_npc`]\n"
+            f"刚才检定结果刚落地，在场的【{name}（{nid}，{role}）】{voice_hint} 按自身意志决定即时介入（紧急度 {urgency}/5）：\n"
+            + "\n".join(intent_lines)
+            + "\n请在本轮结算叙述中顺势把他的反应演出来：若有开口意图，用贴合本局语感与他个人声线的自然口语调用 `emit_npc_speech`；"
+            "若有自主行动意图，客观结算后果（若其决定离场/分头则顺手调 `set_scene_presence`），绝不替玩家做决定。"
+        )
+
+    beat_tag = "高张力短交锋 · 第 2 拍（本轮封顶，落完即收）" if beat_index >= 2 else "在场角色自发接话/行动 · 尾拍"
+    return (
+        f"[系统内部指令 · {beat_tag} · 系统已完成独立咨询，严禁重复对 `{nid}` 调用 `consult_core_npc`]\n"
+        f"上一幕刚落，在场的【{name}（{nid}，{role}）】{voice_hint} 按自身真实立场与意志主动介入（紧急度 {urgency}/5）：\n"
+        + "\n".join(intent_lines)
+        + "\n演出要求：\n"
+        "1. 若有开口意图，直接由你写成贴合本局语感与该角色 `voice_profile` 的自然口语调用 `emit_npc_speech`；\n"
+        "2. 若有自主行动意图（可与开口并行），用极简客观白描结算其动作后果（如涉及对抗按 CoC 7e 规则裁定；若其离开现场/分头行动，务必同步调用 `set_scene_presence`）；\n"
+        "3. 严禁复述上一拍刚写过的环境或对话，简短有力接完这一拍即可，把最终应对权 100% 留给玩家。"
+    )
+
+
+async def _query_single_npc_bid(
+    campaign_id: str,
+    npc: dict[str, Any],
+    public_slice: str,
+    beat_index: int = 1,
+    prev_speaker_name: str = "",
+) -> dict[str, Any]:
+    """Run a lightweight isolated micro-bid against a single Core NPC session. Never writes PASS to npc_turns."""
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    nid = str(npc["npc_id"])
+    saved_sid = db.get_kv(f"npc_acp_sid:{nid}", None)
+    host, sid, is_fresh = await acp_mgr.ensure_npc_session(
+        campaign_id, cdir, nid, saved_session_id=saved_sid
+    )
+    if sid != saved_sid:
+        db.set_kv(f"npc_acp_sid:{nid}", sid)
+
+    meta = db.get_meta()
+    time_label = str(meta.get("inGameTime", "当前"))
+    custom_style = str(meta.get("dialogueStyle") or "").strip()
+    style_line = (
+        f"本局语感基调：{custom_style}"
+        if custom_style
+        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}"
+    )
+    voice_profile = str(npc.get("voice_profile") or "").strip()
+    voice_line = f"你的个人性格与表达特征：{voice_profile}" if voice_profile else ""
+    prompt_parts: list[str] = []
+
+    if is_fresh:
+        db.pop_unsynced_polished_lines(nid)
+        recent_turns = db.list_npc_turns(nid, limit=8)
+        dual_block = _format_npc_dual_turns_block(recent_turns)
+        my_docs = db.list_npc_handouts(nid)
+        doc_titles = "、".join(f"《{d['title']}》" for d in my_docs) if my_docs else "（暂无单独归档原件）"
+        prompt_parts.append(
+            f"你是独立核心角色【{npc['name']}】（身份：{npc['role']}）。{style_line}。"
+            + (f"\n{voice_line}" if voice_line else "")
+            + "\n"
+            "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情。\n"
+            f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
+            f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
+            f"【你手头持有或过目过的文件原件】\n{doc_titles}"
+            + (f"\n\n{dual_block}" if dual_block else "")
+        )
+    else:
+        unsynced = db.pop_unsynced_polished_lines(nid)
+        if unsynced:
+            echo_lines = [
+                f"- [{u['in_game_time']}] 「{u['polished_dialogue']}」"
+                + (f"（{u['kp_cue']}）" if u.get("kp_cue") else "")
+                for u in unsynced
+            ]
+            prompt_parts.append(
+                "【上轮你实际对调查员说出口的话（请纳入你自己的对话记忆）】\n" + "\n".join(echo_lines)
+            )
+
+    high_bar_note = ""
+    if beat_index >= 2:
+        who = prev_speaker_name or "另一位在场者"
+        high_bar_note = (
+            f"\n（高门槛短交锋：刚才在场的【{who}】刚说完/做出了上述举动。"
+            "只有当它直接戳中你的立场冲突、专业分歧、切身急务或需要你立刻表态/阻拦时（urgency ≥ 4 或必须采取 act 动作），才输出 JSON 接茬；普通附和或礼貌客套请直接回复 `PASS`。）"
+        )
+
+    prompt_parts.append(
+        f"【在场即时反应微询 · 仅基于你亲眼所见/亲耳所闻的公开现场 · {time_label}】\n"
+        f"{public_slice}\n\n"
+        "请严格按你的真实性格、立场、记忆与当前盘算判断此刻要不要主动介入（严禁为制造冲突而刻意叛逆，也严禁复读旧话）：\n"
+        "- 若当下没新变化、调查员正与他人专心交涉且不触及你的急务/底线、或静观其变更合你性情：请只回复 `PASS`（这是最自然克制的默认选项）。\n"
+        "- 若你确实要主动开口或动手（两者互不互斥，可只说、可只做、也可边说边做），请严格只输出单行 JSON，不要写多余解释：\n"
+        '  {"urgency": 1~5, "speak": "你打算说出口的核心意思（不开口则留空字符串）", "act": "你打算亲自执行的动作/推进分内杂务/分头离场/出手干预（无动作则留空字符串）"}\n'
+        "  （urgency 标尺：1~2=顺口补充/小动作，3=明确建言/专业排查，4=强烈反对/急务分头/立刻动手，5=触及核心底线或紧急危局必须当场打断）"
+        f"{high_bar_note}"
+    )
+
+    raw_reply, npc_used = await acp_mgr.prompt_npc_session(
+        host, sid, "\n\n".join(prompt_parts), timeout=60
+    )
+    if npc_used >= SOFT_NPC_COMPACT_TOKENS and (campaign_id, nid) not in _npc_compact_inflight:
+        asyncio.create_task(_run_npc_compaction(campaign_id, nid))
+
+    parsed = _parse_npc_bid(raw_reply)
+    return {
+        **parsed,
+        "npc_id": nid,
+        "name": str(npc["name"]),
+        "role": str(npc["role"]),
+        "voice_profile": voice_profile,
+        "public_slice": public_slice,
+        "raw_reply": raw_reply,
+    }
+
+
+async def _run_scene_npc_bid(
+    campaign_id: str,
+    candidates: list[dict[str, Any]],
+    current_turn: int,
+    extra_note: str = "",
+    beat_index: int = 1,
+    min_urgency: int = 1,
+    prev_speaker_name: str = "",
+) -> dict[str, Any] | None:
+    """Query eligible on-scene Core NPCs and pick the single highest-priority genuine impulse (never random)."""
+    if not candidates:
+        return None
+    db = campaign_mgr.get_db(campaign_id)
+    winners: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for npc in candidates[:PROACTIVE_MAX_CANDIDATES]:
+        try:
+            public_slice = _format_public_slice_for_npc(db, npc, extra_note=extra_note)
+            res = await _query_single_npc_bid(
+                campaign_id,
+                npc,
+                public_slice=public_slice,
+                beat_index=beat_index,
+                prev_speaker_name=prev_speaker_name,
+            )
+        except Exception:
+            continue
+        if res.get("is_pass"):
+            continue
+        if beat_index >= 2 and not (res.get("urgency", 0) >= min_urgency or res.get("has_act")):
+            continue
+        if beat_index == 1 and res.get("urgency", 0) < min_urgency:
+            continue
+        silence = max(0, current_turn - int(npc.get("last_active_turn") or 0))
+        rank = (1 if res.get("has_act") else 0, int(res.get("urgency") or 0), silence)
+        winners.append((rank, res))
+    if not winners:
+        return None
+    winners.sort(key=lambda pair: pair[0], reverse=True)
+    return winners[0][1]
+
+
+def _commit_bid_winner_state(campaign_id: str, db: Any, winner: dict[str, Any], current_turn: int) -> None:
+    """Persist winning bid into `npc_turns`, set cooldown, and populate one-shot preconsult cache."""
+    nid = winner["npc_id"]
+    time_label = str(db.get_meta().get("inGameTime", "当前"))
+    raw_thought = _format_bid_as_raw_thought(winner)
+    db.append_npc_turn(
+        npc_id=nid,
+        in_game_time=time_label,
+        mode="dialogue",
+        scene_input=winner.get("public_slice") or "",
+        raw_response=raw_thought,
+    )
+    db.touch_npc_present(nid, player_turn=current_turn, mark_present=True)
+    db.set_npc_proactive_cooldown(nid, until_turn=current_turn + PROACTIVE_COOLDOWN_TURNS)
+    _turn_preconsulted_npc[campaign_id] = {
+        "npc_id": nid,
+        "payload": {
+            "npc_id": nid,
+            "name": winner["name"],
+            "role": winner["role"],
+            "voice_profile": winner.get("voice_profile") or "",
+            "raw_response": raw_thought,
+            "preconsulted_by_scene_bid": True,
+        },
+    }
+
+
+async def _run_post_kp_reaction_beats(
+    campaign_id: str,
+    main_text: str,
+    player_turns: int,
+) -> None:
+    """Post-KP bounded reaction beats (max 2 beats: Beat 1 normal silence gate, Beat 2 high-tension mini-exchange)."""
+    db = campaign_mgr.get_db(campaign_id)
+    if db.get_meta().get("status") != "active":
+        return
+    bout_now = db.get_kv("madness_bout", None)
+    if bout_now and bout_now.get("active"):
+        return
+    if any(e.get("type") == "dice_card" and e.get("status") == "pending" for e in db.list_stream_entries()):
+        return
+
+    confirmed = db.list_confirmed_in_scene_npcs()
+    if not confirmed:
+        return
+
+    # Beat 1: eligible confirmed in-scene NPCs who did NOT already speak/consult during Step 1
+    active_in_step1 = {
+        str(n["npc_id"]) for n in confirmed if int(n.get("last_active_turn") or 0) >= player_turns
+    }
+    beat1_candidates = _select_bid_candidates(
+        confirmed,
+        current_turn=player_turns,
+        reference_text=main_text,
+        exclude_ids=active_in_step1,
+        max_count=PROACTIVE_MAX_CANDIDATES,
+        respect_cooldown=True,
+    )
+    if not beat1_candidates:
+        return
+
+    # Steady-pace gate: trigger when at least 1 eligible in-scene NPC has been silent >= PROACTIVE_SILENCE_TURNS
+    max_silence = max(player_turns - int(n.get("last_active_turn") or 0) for n in beat1_candidates)
+    if max_silence < PROACTIVE_SILENCE_TURNS:
+        return
+
+    winner1 = await _run_scene_npc_bid(
+        campaign_id,
+        beat1_candidates,
+        current_turn=player_turns,
+        extra_note="",
+        beat_index=1,
+        min_urgency=1,
+    )
+    if not winner1:
+        return
+    # Race guard: if the player already sent a new turn while NPCs were bidding, yield floor immediately!
+    if db.count_player_turns() != player_turns or campaign_id in _active_kp_turns:
+        return
+
+    _commit_bid_winner_state(campaign_id, db, winner1, current_turn=player_turns)
+    beat1_prompt = _format_reaction_beat_prompt(winner1, beat_index=1, pre_roll=False)
+    res1 = await _run_kp_turn(
+        campaign_id,
+        beat1_prompt,
+        enable_post_reactions=False,
+        is_reaction_beat=True,
+    )
+    if res1.get("cancelled"):
+        return
+
+    # Beat 2 (Hard Cap = 2): High-tension mini-exchange only if another confirmed in-scene NPC hits urgency >= 4 or ACT
+    if db.get_meta().get("status") != "active":
+        return
+    bout_after = db.get_kv("madness_bout", None)
+    if bout_after and bout_after.get("active"):
+        return
+    if any(e.get("type") == "dice_card" and e.get("status") == "pending" for e in db.list_stream_entries()):
+        return
+
+    confirmed_after = db.list_confirmed_in_scene_npcs()
+    beat2_candidates = _select_bid_candidates(
+        confirmed_after,
+        current_turn=player_turns,
+        reference_text=(winner1.get("speak") or "") + " " + (winner1.get("act") or ""),
+        exclude_ids={winner1["npc_id"]},
+        max_count=PROACTIVE_MAX_CANDIDATES,
+        respect_cooldown=True,
+    )
+    if not beat2_candidates:
+        return
+
+    winner2 = await _run_scene_npc_bid(
+        campaign_id,
+        beat2_candidates,
+        current_turn=player_turns,
+        extra_note="",
+        beat_index=2,
+        min_urgency=PROACTIVE_BEAT2_MIN_URGENCY,
+        prev_speaker_name=winner1["name"],
+    )
+    if not winner2:
+        return
+    if db.count_player_turns() != player_turns or campaign_id in _active_kp_turns:
+        return
+
+    _commit_bid_winner_state(campaign_id, db, winner2, current_turn=player_turns)
+    beat2_prompt = _format_reaction_beat_prompt(winner2, beat_index=2, pre_roll=False)
+    await _run_kp_turn(
+        campaign_id,
+        beat2_prompt,
+        enable_post_reactions=False,
+        is_reaction_beat=True,
+    )
+
+
+async def _run_roll_commit_turn(
+    campaign_id: str,
+    kp_report: str,
+    kind: str,
+    outcome: str,
+) -> dict[str, Any]:
+    """Run Pre-KP setback/shock bid on resolved dice rolls, then settle in a single unified KP turn."""
+    final_prompt = kp_report
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    bout = db.get_kv("madness_bout", None)
+    is_setback_or_shock = outcome in ("fail", "fumble") or kind == "sanity"
+    if (
+        meta.get("status") == "active"
+        and is_setback_or_shock
+        and not (bout and bout.get("active"))
+    ):
+        confirmed = db.list_confirmed_in_scene_npcs()
+        player_turns = db.count_player_turns()
+        candidates = _select_bid_candidates(
+            confirmed,
+            current_turn=player_turns,
+            reference_text=kp_report,
+            max_count=PROACTIVE_MAX_CANDIDATES,
+            respect_cooldown=True,
+        )
+        if candidates:
+            winner = await _run_scene_npc_bid(
+                campaign_id,
+                candidates,
+                current_turn=player_turns,
+                extra_note=kp_report,
+                beat_index=1,
+                min_urgency=1,
+            )
+            if winner:
+                _commit_bid_winner_state(campaign_id, db, winner, current_turn=player_turns)
+                final_prompt = kp_report + _format_reaction_beat_prompt(winner, beat_index=1, pre_roll=True)
+    return await _run_kp_turn(campaign_id, final_prompt)
+
+
+async def _run_kp_turn(
+    campaign_id: str,
+    prompt: str,
+    scene_tag: str | None = None,
+    enable_post_reactions: bool = True,
+    is_reaction_beat: bool = False,
+) -> dict[str, Any]:
     """Run a visible KP turn via official `agy acp`, stream chunks, and persist final entry."""
     db = campaign_mgr.get_db(campaign_id)
     meta = db.get_meta()
@@ -318,6 +865,7 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
             _active_kp_tasks.pop(campaign_id, None)
             _deferred_turn_entries.pop(campaign_id, None)
             _deferred_madness_bout.pop(campaign_id, None)
+            _turn_preconsulted_npc.pop(campaign_id, None)
 
     try:
         handle = await _ensure_campaign_session(campaign_id)
@@ -356,9 +904,10 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
                 1 for e in db.list_stream_entries() if e.get("type") == "player_action"
             )
             act_note = db.build_act_reminder_note(current_turns=player_turns)
+            presence_note = _build_presence_anchor_note(campaign_id, db)
             effective_prompt = (
                 f"{effective_prompt}\n\n"
-                f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note)}"
+                f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note, presence_note=presence_note)}"
             )
 
         if stream_id in _cancelled_turn_ids:
@@ -472,6 +1021,25 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
         "undo_status_updated",
         {"undoStatus": _public_undo_status(campaign_id, db)},
     )
+
+    # Soft enter-check: detect any currently-absent Core NPC names mentioned in KP narration (never auto-enter!)
+    if cleaned_full and not is_reaction_beat and meta.get("status") == "active":
+        mentioned_absent = _detect_absent_npc_mentions(db, cleaned_full)
+        if mentioned_absent:
+            _pending_enter_checks[campaign_id] = mentioned_absent
+
+    # Post-KP bounded reaction beats (max 2 beats: Beat 1 silence gate + Beat 2 high-tension mini-exchange)
+    if (
+        enable_post_reactions
+        and not is_reaction_beat
+        and not prompt.startswith("[系统内部指令")
+        and not prompt.startswith("[检定结果 #")
+        and not has_pending_dice
+        and not (bout_now and bout_now.get("active"))
+        and meta.get("status") == "active"
+    ):
+        cur_turns = db.count_player_turns()
+        await _run_post_kp_reaction_beats(campaign_id, cleaned_full, player_turns=cur_turns)
 
     return {"entry": entry}
 
@@ -1687,7 +2255,7 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     if record.get("combatChoice"):
         kp_report += f"（玩家选择了{'闪避' if record['combatChoice'] == 'dodge' else '反击'}）"
 
-    asyncio.create_task(_run_kp_turn(campaign_id, kp_report))
+    asyncio.create_task(_run_roll_commit_turn(campaign_id, kp_report, kind=kind, outcome=outcome))
     return {"record": record, "investigator": sheet}
 
 
@@ -2584,6 +3152,13 @@ async def internal_mcp_event(evt: McpEventPayload):
         return {"ok": True}
 
     await hub.broadcast(evt.campaign_id, evt.type, evt.payload)
+    # If another NPC emits speech mid-turn, invalidate any stale preconsult cache for other NPCs
+    if evt.type == "stream_entry":
+        entry_obj = evt.payload.get("entry") if isinstance(evt.payload, dict) else None
+        if isinstance(entry_obj, dict) and entry_obj.get("type") == "npc_speech":
+            cached = _turn_preconsulted_npc.get(evt.campaign_id)
+            if cached and cached.get("npc_id") != entry_obj.get("npcId"):
+                _turn_preconsulted_npc.pop(evt.campaign_id, None)
     if evt.campaign_id in _active_kp_turns and evt.type in (
         "handout_delivered",
         "stream_entry",
@@ -2670,6 +3245,13 @@ class NpcConsultReq(BaseModel):
 @app.post("/internal/npc-consult")
 async def internal_npc_consult(req: NpcConsultReq):
     """Consult a Core NPC's isolated self-memorizing ACP session and record the raw half of its dual-track turn."""
+    # One-shot idempotency: if Scheme C already preconsulted this exact NPC for the current beat, return cached result once
+    if req.mode == "dialogue":
+        cached = _turn_preconsulted_npc.get(req.campaign_id)
+        if cached and cached.get("npc_id") == req.npc_id:
+            _turn_preconsulted_npc.pop(req.campaign_id, None)
+            return cached["payload"]
+
     db = campaign_mgr.get_db(req.campaign_id)
     npc = db.get_core_npc(req.npc_id)
     if not npc:
@@ -2702,20 +3284,28 @@ async def internal_npc_consult(req: NpcConsultReq):
         dual_block = _format_npc_dual_turns_block(recent_turns)
         my_docs = db.list_npc_handouts(req.npc_id)
         doc_titles = "、".join(f"《{d['title']}》" for d in my_docs) if my_docs else "（暂无单独归档原件）"
+        my_alarms = db.list_npc_alarms(npc_id=req.npc_id, status="pending")
+        alarms_line = (
+            "；".join(f"{a['trigger_time_label']}：{a['intention']}" for a in my_alarms)
+            if my_alarms
+            else "（暂无待办倒计时）"
+        )
         prompt_parts.append(
             f"你是独立核心角色【{npc['name']}】（身份：{npc['role']}）。{style_line}。"
             + (f"\n{voice_line}" if voice_line else "")
             + "\n"
-            "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
+            "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
             "若需核对你自己包里或亲眼过目的文件原件，可调用 `read_my_documents`；若对方提起超过最近 8 轮之外的更早旧话头，可调用 `search_my_past_turns` 按关键词检索自己 2~3 轮过往记录。\n"
             "回复方式（角色真实直觉 · 脑口分离 · 有主见的活人）：\n"
             "- 不要写编号提纲或长篇利弊报告，也不要用评书/茶馆套话或网文腔；用两三句克制、贴合你身份与教养的简短意念告诉守秘人：你此刻的真实情绪与盘算、打算怎么回应或主动开口说什么、以及你自己接下来要做什么动作；\n"
             "- 展现真实主观能动性（但守住人物分寸）：你不是被动受审的答录机，也不是等调查员发号施令的跟班。带着你的职业判断、职权范围与个人日程在场——遇局势受挫、新状况或分内事务时，可主动提专业思路、反问试探、顺手办妥自己职权内的杂务；若调查员的做法触及你的底线、利益冲突或你另有紧迫要事，也可直言反对、提议分头，甚至在情势紧迫或确信自身判断时按自己的主意先行一步（是否配合或反驳完全根植于你真实的性格、利害与信任度，切忌为冲突而无端唱反调或刻意叛逆）；\n"
+            "- 个人行动倒计时（闹钟）：当你定下明确的时间表、等待底线或分头约定（例如“若 45 分钟后没眉目我就先去某处”或“一小时后查完回旅店汇合”）时，可调用 `set_my_alarm(after_minutes, intention, urgency)` 挂上倒计时（克制使用，仅在真有明确计划时设定；计划作废时用 `cancel_my_alarm` 取消）；\n"
             "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的体面与谨慎只放出一截信息，不要一口气把日期、地点、细节、原因工整打包全交代；\n"
             "- 已经说过的提醒或未发生变化的静态姿势（比如一直插在口袋里的手）不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
             "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
             f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
             f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
+            f"【你已定下的个人行动倒计时】\n{alarms_line}\n"
             f"【你手头持有或过目过的文件原件（可调 read_my_documents 翻阅）】\n{doc_titles}"
             + (f"\n\n{dual_block}" if dual_block else "")
         )

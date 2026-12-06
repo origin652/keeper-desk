@@ -83,12 +83,22 @@ def read_my_memory() -> dict[str, Any]:
         return {"error": f"未找到角色档案：{nid}"}
     recent_turns = db.list_npc_turns(nid, limit=8)
     my_docs = db.list_npc_handouts(nid)
+    my_alarms = db.list_npc_alarms(npc_id=nid, status="pending")
     return {
         "npc_id": npc["npc_id"],
         "name": npc["name"],
         "role": npc["role"],
         "my_memory_md": npc["memory_md"],
         "my_current_plan": npc["current_plan"],
+        "my_pending_alarms": [
+            {
+                "alarm_id": a["alarm_id"],
+                "trigger_time": a["trigger_time_label"],
+                "intention": a["intention"],
+                "urgency": a["urgency"],
+            }
+            for a in my_alarms
+        ],
         "my_documents": [
             {"id": d["id"], "title": d["title"], "category": d["category"], "summary": d.get("summary", "")}
             for d in my_docs
@@ -215,6 +225,51 @@ def search_my_past_turns(keywords: str, limit: int = 3) -> dict[str, Any]:
             for t in hits
         ],
     }
+
+
+@mcp.tool()
+def set_my_alarm(after_minutes: int, intention: str, urgency: str = "normal") -> dict[str, Any]:
+    """为自己设定一条游戏内个人行动倒计时（闹钟）。当游戏时间跨过该时间点时，系统会自动把这条到期意志交给守秘人触发你的行动。
+
+    适用场景：当你心里定下明确的时间表、底线或急事（例如“若 45 分钟后仍无进展我就先去镇公所调档”“一小时后查完资料回旅店找调查员”“傍晚交班前必须赶回岗位”）时调用。
+    请克制使用：只在你真有具体日程、底线或行动计划时才设，避免无意义刷闹钟；`urgency` 可选 `"normal"` 或 `"high"`。
+    """
+    nid = _npc_id()
+    if not nid:
+        return {"error": "未绑定角色 ID"}
+    db = _db()
+    npc = db.get_core_npc(nid)
+    if not npc:
+        return {"error": f"未找到角色档案：{nid}"}
+    clean_intent = (intention or "").strip()
+    if not clean_intent:
+        return {"error": "intention 不能为空"}
+    mins = max(5, min(int(after_minutes or 30), 24 * 60))
+    meta = db.get_meta()
+    now_min = int(meta.get("clockMinutes", 540))
+    trigger_min = now_min + mins
+    day = 1 + trigger_min // (24 * 60)
+    hh = (trigger_min % (24 * 60)) // 60
+    mm = trigger_min % 60
+    trigger_label = f"第{day}日 {hh:02d}:{mm:02d}"
+    alarm = db.schedule_npc_alarm(
+        npc_id=nid,
+        trigger_min=trigger_min,
+        trigger_time_label=trigger_label,
+        intention=clean_intent,
+        urgency=urgency,
+    )
+    return {"scheduled": True, **alarm}
+
+
+@mcp.tool()
+def cancel_my_alarm(alarm_id: str = "") -> dict[str, Any]:
+    """取消你先前定下的个人行动倒计时；若 `alarm_id` 留空则取消你名下全部尚未触发的待办闹钟。"""
+    nid = _npc_id()
+    if not nid:
+        return {"error": "未绑定角色 ID"}
+    count = _db().cancel_npc_alarms(nid, alarm_id=alarm_id.strip() or None)
+    return {"cancelled_count": count, "npc_id": nid}
 
 
 if __name__ == "__main__":

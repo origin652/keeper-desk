@@ -1087,6 +1087,33 @@ def development_phase() -> dict[str, Any]:
 # 5. 活世界、独立核心角色、延迟失真情报与明仓证物
 # =========================================================================
 
+def _build_unconfirmed_presence_warning(prev_loc: str, new_loc: str, flagged: list[dict[str, Any]]) -> str:
+    names = "、".join(
+        f"{n['name']}({n['npc_id']}, 原状态:{'同行' if n['presence'] == 'companion' else '同场'})"
+        for n in flagged
+    )
+    return (
+        f"⚠️【在场状态待确认 · 已暂停自动举手】地点已从「{prev_loc or '原处'}」变更为「{new_loc}」，"
+        f"以下此前在场/同行核心角色尚未明确去留：{names}。"
+        "请立刻调用 `set_scene_presence(present_npc_ids=[...], companion_npc_ids=[...])` 明确此刻究竟谁仍在场、谁已离场！"
+    )
+
+
+@mcp.tool()
+def set_scene_presence(
+    present_npc_ids: list[str] | None = None,
+    companion_npc_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """明确登记此刻正与调查员处于同一现场的核心角色名单（区分临时同场 `present_npc_ids` 与随行同行 `companion_npc_ids`），未列入的核心角色记为离场（`absent`）。
+
+    凡发生换场、人物入场、离队或分头行动，或收到系统“在场状态待确认”提醒时调用。
+    """
+    return _db().set_scene_presence(
+        present_npc_ids=present_npc_ids or [],
+        companion_npc_ids=companion_npc_ids or [],
+    )
+
+
 @mcp.tool()
 def update_campaign_meta(
     title: str | None = None,
@@ -1097,8 +1124,14 @@ def update_campaign_meta(
     real_event_seed: str | None = None,
     dialogue_style: str | None = None,
     status: Literal["prequel", "chargen", "active", "archived"] | None = None,
+    present_npc_ids: list[str] | None = None,
+    companion_npc_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """更新本局跑团的基础元信息（标题、时代、地点、当前时间、天气与可选的本局人物对话语感基调 `dialogue_style`），同步推送至前端顶栏。"""
+    """更新本局跑团的基础元信息（标题、时代、地点、当前时间、天气与可选的本局人物对话语感基调 `dialogue_style`），同步推送至前端顶栏。
+
+    若同步变更 `location`，可顺手传入 `present_npc_ids` / `companion_npc_ids` 更新在场核心角色；若未传入且原先有在场角色，系统将冻结其自动举手并要求调用 `set_scene_presence` 确认去留。
+    """
+    prev_loc = str(_db().get_meta().get("location") or "").strip()
     meta = _db().update_meta(
         {
             "title": title,
@@ -1112,7 +1145,19 @@ def update_campaign_meta(
         }
     )
     _push_ui_event("campaign_meta_updated", {"meta": meta})
-    return meta
+    out: dict[str, Any] = dict(meta)
+    new_loc = str(location or "").strip()
+    if present_npc_ids is not None or companion_npc_ids is not None:
+        out["scene_presence"] = _db().set_scene_presence(
+            present_npc_ids=present_npc_ids or [],
+            companion_npc_ids=companion_npc_ids or [],
+        )
+    elif new_loc and new_loc != prev_loc:
+        flagged = _db().flag_presence_unconfirmed_on_location_change()
+        if flagged:
+            out["presence_confirmation_required"] = _build_unconfirmed_presence_warning(prev_loc, new_loc, flagged)
+            out["unconfirmed_npcs"] = flagged
+    return out
 
 
 @mcp.tool()
@@ -1329,6 +1374,13 @@ def consult_core_npc(
     )
     _BRIEFED_NPCS_THIS_SESSION.add(bkey)
 
+    # Track deterministic presence / offstage clock (never promote offstage/prequel into scene!)
+    if mode == "dialogue":
+        _db().touch_npc_present(npc_id, player_turn=_db().count_player_turns(), mark_present=True)
+    elif mode == "offstage":
+        now_min = int(_db().get_meta().get("clockMinutes", 540))
+        _db().update_npc_last_offstage_min(npc_id, now_min)
+
     burl = _burl()
     if burl:
         consult_url = burl.replace("/internal/mcp-event", "/internal/npc-consult")
@@ -1505,6 +1557,7 @@ def emit_npc_speech(
     _db().append_stream_entry(entry)
     if npc:
         _db().attach_polished_to_latest_npc_turn(npc_id, ts_label, clean_diag, clean_cue)
+        _db().touch_npc_present(npc_id, player_turn=_db().count_player_turns(), mark_present=True)
     _push_ui_event("stream_entry", {"entry": entry})
     return {"emitted": True, "entry_id": entry["id"], "speaker": name}
 
@@ -1543,15 +1596,31 @@ OFFSTAGE_PULSE_MINUTES = 90
 
 
 @mcp.tool()
-def advance_time(minutes: int, weather: str | None = None) -> dict[str, Any]:
-    """推进游戏内时钟，自动检查并弹出所有到期的延迟失真情报，并按累计游戏时间（每 90 分钟）触发暗部日程同步脉冲。
+def advance_time(
+    minutes: int,
+    weather: str | None = None,
+    location: str | None = None,
+    present_npc_ids: list[str] | None = None,
+    companion_npc_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """推进游戏内时钟，自动检查并弹出所有到期的延迟失真情报与核心角色个人行动闹钟，并按累计游戏时间（每 90 分钟）触发暗部日程同步脉冲。
 
-    跨地点移动、深入搜查、长谈或休整时调用。若有到期情报或触发暗部脉冲，请同步幕后核心角色 Subagent 的真实去向与决定并落盘。
+    跨地点移动、深入搜查、长谈或休整时调用。
+    - 移动地点时可顺手传入 `location` 与 `present_npc_ids` / `companion_npc_ids` 同步更新在场核心角色；
+    - 若地点变更却未传入在场名单且原先有在场角色，系统会冻结其自动举手并要求你先调用 `set_scene_presence` 确认谁在谁不在。
     """
-    prev_day = int(_db().get_meta().get("day", 1))
+    prev_meta = _db().get_meta()
+    prev_day = int(prev_meta.get("day", 1))
+    prev_loc = str(prev_meta.get("location") or "").strip()
     meta, due_intels = _db().advance_clock(minutes)
+    patch: dict[str, Any] = {}
     if weather:
-        meta = _db().update_meta({"weather": weather})
+        patch["weather"] = weather
+    clean_loc = str(location or "").strip()
+    if clean_loc:
+        patch["location"] = clean_loc
+    if patch:
+        meta = _db().update_meta(patch)
 
     # If crossed into a new game day, reset sanStartOfDay for Indefinite Madness tracking
     if int(meta.get("day", 1)) > prev_day:
@@ -1562,7 +1631,22 @@ def advance_time(minutes: int, weather: str | None = None) -> dict[str, Any]:
     _push_ui_event("campaign_meta_updated", {"meta": meta})
     pending_count = len(_db().list_pending_intel())
 
+    # Presence synchronization / freeze on unconfirmed location change
+    scene_presence_result: dict[str, Any] | None = None
+    unconfirmed_npcs: list[dict[str, Any]] = []
+    if present_npc_ids is not None or companion_npc_ids is not None:
+        scene_presence_result = _db().set_scene_presence(
+            present_npc_ids=present_npc_ids or [],
+            companion_npc_ids=companion_npc_ids or [],
+        )
+    elif clean_loc and clean_loc != prev_loc:
+        unconfirmed_npcs = _db().flag_presence_unconfirmed_on_location_change()
+
     now_min = int(meta.get("clockMinutes", 540))
+    # Pop due personal NPC alarms (Scheme B)
+    due_alarms = _db().pop_due_npc_alarms(now_min)
+    alarm_npc_ids = {str(a.get("npc_id") or "") for a in due_alarms}
+
     last_offstage_min = int(_db().get_kv("last_offstage_tick_min", 540))
     elapsed_offstage = max(0, now_min - last_offstage_min)
     offstage_pulse = elapsed_offstage >= OFFSTAGE_PULSE_MINUTES
@@ -1570,43 +1654,76 @@ def advance_time(minutes: int, weather: str | None = None) -> dict[str, Any]:
         _db().set_kv("last_offstage_tick_min", now_min)
 
     action_parts: list[str] = []
+    if unconfirmed_npcs:
+        action_parts.append(_build_unconfirmed_presence_warning(prev_loc, clean_loc, unconfirmed_npcs))
+    if due_alarms:
+        alarm_lines = []
+        for a in due_alarms:
+            loc_tag = "当前在场" if a.get("npc_presence") in ("present", "companion") else "当前离场/幕后"
+            mode_hint = "dialogue" if a.get("npc_presence") in ("present", "companion") else "offstage"
+            alarm_lines.append(
+                f"【{a.get('npc_name') or a['npc_id']}（{a['npc_id']}，{loc_tag}）】"
+                f"原定于 {a.get('trigger_time_label') or meta['inGameTime']}（紧急度:{a.get('urgency', 'normal')}）：{a['intention']}"
+                f" → 请调用 `consult_core_npc('{a['npc_id']}', ..., mode='{mode_hint}')` 结算其自主行动"
+            )
+        action_parts.append(
+            f"⏰ 已有 {len(due_alarms)} 条核心角色个人行动闹钟到期！\n"
+            + "\n".join(f"- {ln}" for ln in alarm_lines)
+            + "\n（若在场角色因此决定分头离开或离场角色赶来汇合，请同步调用 `set_scene_presence`；若属幕后行动切勿向玩家提前剧透。）"
+        )
     if due_intels:
         action_parts.append(
             f"已有 {len(due_intels)} 条幕后延迟情报到期送达！请调用 `consult_core_npc(npc_id, distorted_content, mode='offstage')` "
             "将失真情报送达对应幕后核心角色（角色会自行保存个人记忆），你只需将客观世界层面的变动记入 `update_kp_memo`（切勿向玩家剧透或写入人物关系板）。"
         )
     if offstage_pulse:
-        action_parts.append(
-            f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
-            "请对相关幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
-        )
+        all_core_npcs = _db().list_core_npcs()
+        absent_npcs = [
+            n for n in _db().list_absent_core_npcs()
+            if n["npc_id"] not in alarm_npc_ids
+        ]
+        if absent_npcs:
+            absent_list = "、".join(f"{n['name']}({n['npc_id']})" for n in absent_npcs)
+            action_parts.append(
+                f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
+                f"当前离场/幕后核心角色：{absent_list}（已在场同行者与刚响过个人闹钟者已自动排除）。"
+                "请对其中相关的幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
+            )
+        elif not all_core_npcs:
+            action_parts.append(
+                f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
+                "请对相关幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
+            )
     act_note = _db().build_act_reminder_note()
     if act_note:
         action_parts.append(act_note)
 
     next_action = "\n".join(action_parts) if action_parts else None
 
-    # When dark-line delayed intels fire, attach per-NPC dark-line history bundles for affected targets!
+    # When dark-line delayed intels or personal alarms fire, attach per-NPC history bundles!
     affected_histories: list[dict[str, Any]] = []
-    if due_intels:
-        seen_targets: set[str] = set()
-        for intel in due_intels:
-            tid = str(intel.get("target_npc_id") or "").strip()
-            if tid and tid not in seen_targets:
-                seen_targets.add(tid)
-                affected_histories.append(
-                    _db().get_npc_history_bundle(tid, include_offstage=True, max_chars=2400)
-                )
-                _BRIEFED_NPCS_THIS_SESSION.add(_brief_key(tid))
+    seen_targets: set[str] = set()
+    for item in [*due_intels, *due_alarms]:
+        tid = str(item.get("target_npc_id") or item.get("npc_id") or "").strip()
+        if tid and tid not in seen_targets:
+            seen_targets.add(tid)
+            affected_histories.append(
+                _db().get_npc_history_bundle(tid, include_offstage=True, max_chars=2400)
+            )
+            _BRIEFED_NPCS_THIS_SESSION.add(_brief_key(tid))
 
     return {
         "in_game_time": meta["inGameTime"],
         "clock_minutes": now_min,
+        "location": meta.get("location", ""),
         "due_intels": due_intels,
+        "due_npc_alarms": due_alarms,
         "affected_npc_histories": affected_histories,
         "remaining_pending_intels": pending_count,
         "offstage_pulse_triggered": offstage_pulse,
         "elapsed_since_last_offstage_minutes": elapsed_offstage,
+        "scene_presence": scene_presence_result,
+        "unconfirmed_npcs": unconfirmed_npcs,
         "next_suggested_action": next_action,
     }
 

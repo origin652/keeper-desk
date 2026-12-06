@@ -1004,7 +1004,14 @@ def test_http_mcp_keeper_and_npc_endpoints(tmp_path: Path, monkeypatch):
     )
     assert r_npc_list.status_code == 200
     npc_tools = [t["name"] for t in r_npc_list.json()["result"]["tools"]]
-    assert set(npc_tools) == {"read_my_memory", "save_my_memory", "read_my_documents", "search_my_past_turns"}
+    assert set(npc_tools) == {
+        "read_my_memory",
+        "save_my_memory",
+        "read_my_documents",
+        "search_my_past_turns",
+        "set_my_alarm",
+        "cancel_my_alarm",
+    }
 
     r_npc_read = client.post(
         f"/mcp/npc/{cid}/silas_finch",
@@ -2118,6 +2125,158 @@ def test_npc_proactive_agency_prompts_calibrated(tmp_path: Path, monkeypatch):
     )
     assert r2.status_code == 200
     assert "主动推进了什么事" in captured_prompts[1]
+
+
+def test_scheme_b_alarms_and_presence_freeze_state_machine(tmp_path: Path):
+    from mcp_server import server as mcp_srv
+    from mcp_server import npc_memory_server as npc_mem
+
+    cdir = tmp_path / "camp-bc-state"
+    cdir.mkdir(parents=True)
+    db = CampaignDB(cdir)
+    db.update_meta({"status": "active", "location": "抽水站外院", "inGameTime": "第1日 09:00", "clockMinutes": 540})
+
+    db.upsert_core_npc("vance", "埃莉诺·万斯", "稽查员", current_plan="核对账本")
+    db.upsert_core_npc("pendleton", "亚瑟·彭德尔顿", "总工程师", current_plan="盯着水泵")
+    db.upsert_core_npc("bates", "哈罗德·贝茨", "警员", current_plan="看守村口")
+
+    # Pre-entry private line (seq 1) before Pendleton enters
+    db.append_stream_entry({"id": "p-1", "type": "player_action", "timestamp": "09:00", "content": "私密交谈内容"})
+
+    with mcp_srv.use_campaign_context(db, cdir, tmp_path / "history.txt"):
+        # Set Vance as companion, Pendleton as present, Bates absent
+        res_p = mcp_srv.set_scene_presence(present_npc_ids=["pendleton"], companion_npc_ids=["vance"])
+        assert res_p["confirmed"] is True
+        assert db.get_core_npc("vance")["presence"] == "companion"
+        assert db.get_core_npc("pendleton")["presence"] == "present"
+        assert db.get_core_npc("bates")["presence"] == "absent"
+        entered_seq = db.get_core_npc("pendleton")["entered_scene_seq"]
+        assert entered_seq >= 1
+
+        # Post-entry public speech (seq 2) IS visible; pre-entry private line (seq 1) if seq < entered_seq is excluded
+        db.append_stream_entry({"id": "p-2", "type": "npc_speech", "timestamp": "09:05", "npcId": "vance", "npcName": "埃莉诺·万斯", "dialogue": "水泵压力不对。"})
+        slice_after = db.list_public_stream_since(entered_seq + 1, limit=5)
+        assert len(slice_after) == 1
+        assert slice_after[0]["dialogue"] == "水泵压力不对。"
+
+        # NPC schedules a personal alarm via coc7-npc-memory (Scheme B)
+        with npc_mem.use_npc_context(db, "vance"):
+            alm = npc_mem.set_my_alarm(after_minutes=45, intention="45分钟后若没眉目我就先去镇公所调档", urgency="high")
+            assert alm["scheduled"] is True
+            mem_view = npc_mem.read_my_memory()
+            assert len(mem_view["my_pending_alarms"]) == 1
+            assert "镇公所" in mem_view["my_pending_alarms"][0]["intention"]
+
+        # Location change WITHOUT explicit presence update -> freezes in-scene NPCs & warns KP!
+        adv1 = mcp_srv.advance_time(minutes=15, location="哈德威克旅店")
+        assert len(adv1["unconfirmed_npcs"]) == 2
+        assert "在场状态待确认" in (adv1["next_suggested_action"] or "")
+        assert db.list_confirmed_in_scene_npcs() == []
+
+        # Explicit set_scene_presence unfreezes Vance only (Pendleton left at pump station)
+        mcp_srv.set_scene_presence(present_npc_ids=[], companion_npc_ids=["vance"])
+        confirmed_ids = [n["npc_id"] for n in db.list_confirmed_in_scene_npcs()]
+        assert confirmed_ids == ["vance"]
+
+        # Advance 90 more minutes -> fires Vance's personal alarm AND excludes in-scene Vance from offstage_pulse!
+        adv2 = mcp_srv.advance_time(minutes=90)
+        assert len(adv2["due_npc_alarms"]) == 1
+        assert adv2["due_npc_alarms"][0]["npc_id"] == "vance"
+        assert "个人行动闹钟到期" in (adv2["next_suggested_action"] or "")
+        assert adv2["offstage_pulse_triggered"] is True
+        # Offstage pulse should list absent NPCs (pendleton/bates), NOT in-scene companion vance!
+        assert "彭德尔顿" in (adv2["next_suggested_action"] or "")
+        assert "贝茨" in (adv2["next_suggested_action"] or "")
+
+
+def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_path: Path, monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    # 1. Orthogonal bid parser: PASS, speak-only, act-only, and speak+act together!
+    assert app_main._parse_npc_bid("PASS")["is_pass"] is True
+    b_both = app_main._parse_npc_bid('{"urgency": 4, "speak": "不等了，我先去镇公所！", "act": "抓起公文包转身推门离开"}')
+    assert b_both["is_pass"] is False
+    assert b_both["has_speak"] is True and b_both["has_act"] is True
+    assert b_both["urgency"] == 4
+    b_act_only = app_main._parse_npc_bid('{"urgency": 3, "speak": "", "act": "悄悄把铁栓插上"}')
+    assert b_act_only["has_speak"] is False and b_act_only["has_act"] is True
+
+    # 2. Full Post-KP 2-beat mini-exchange + non-random highest-urgency competition + hard cap = 2
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="C双拍竞价测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "location": "抽水站机房", "inGameTime": "第1日 10:00"})
+    db.upsert_core_npc("vance", "埃莉诺·万斯", "稽查员")
+    db.upsert_core_npc("pendleton", "亚瑟·彭德尔顿", "总工程师")
+    db.upsert_core_npc("bates", "哈罗德·贝茨", "警员")
+    db.set_scene_presence(present_npc_ids=["pendleton"], companion_npc_ids=["vance"])
+
+    # Simulate 4 player turns so both Vance and Pendleton satisfy silence >= 3 gate
+    for i in range(4):
+        db.append_stream_entry({"id": f"pa-{i}", "type": "player_action", "timestamp": f"10:0{i}", "content": f"行动 {i}"})
+
+    # Soft absent mention detection (never auto-enters Bates!)
+    mentions = app_main._detect_absent_npc_mentions(db, "万斯提到村口的贝茨昨晚也在值班。")
+    assert [m["npc_id"] for m in mentions] == ["bates"]
+    assert db.get_core_npc("bates")["presence"] == "absent"
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    bid_calls: list[tuple[str, int]] = []
+
+    async def _fake_bid(campaign_id, npc, public_slice, beat_index=1, prev_speaker_name=""):
+        nid = npc["npc_id"]
+        bid_calls.append((nid, beat_index))
+        if beat_index == 1:
+            # Pendleton wants ACT+SPEAK urgency 4, Vance only SPEAK urgency 2 -> Pendleton MUST win (not random!)
+            if nid == "pendleton":
+                return {
+                    **app_main._parse_npc_bid('{"urgency": 4, "speak": "再不灌灰井壁就塌了！", "act": "招呼工人搬水泥袋"}'),
+                    "npc_id": nid, "name": npc["name"], "role": npc["role"], "voice_profile": "", "public_slice": public_slice,
+                }
+            return {
+                **app_main._parse_npc_bid('{"urgency": 2, "speak": "我再看看记录", "act": ""}'),
+                "npc_id": nid, "name": npc["name"], "role": npc["role"], "voice_profile": "", "public_slice": public_slice,
+            }
+        # Beat 2 (high bar >= 4): Vance strongly objects to Pendleton sealing the well!
+        return {
+            **app_main._parse_npc_bid('{"urgency": 5, "speak": "彭德尔顿先生，审计没完你无权封井！", "act": "跨步拦在井口前"}'),
+            "npc_id": nid, "name": npc["name"], "role": npc["role"], "voice_profile": "", "public_slice": public_slice,
+        }
+
+    kp_beats: list[str] = []
+
+    async def _fake_kp_turn(campaign_id, prompt, *args, **kwargs):
+        kp_beats.append(prompt)
+        return {"entry": {"id": f"kp-b-{len(kp_beats)}", "content": "演完一拍"}}
+
+    monkeypatch.setattr(app_main, "_query_single_npc_bid", _fake_bid)
+    monkeypatch.setattr(app_main, "_run_kp_turn", _fake_kp_turn)
+
+    asyncio.run(app_main._run_post_kp_reaction_beats(cid, "抽水机突然发出一声沉闷金属撞击。", player_turns=4))
+
+    # Exactly 2 reaction beats (Pendleton Beat 1 -> Vance high-urgency Beat 2 -> HARD STOP!)
+    assert len(kp_beats) == 2
+    assert "彭德尔顿" in kp_beats[0] and "搬水泥袋" in kp_beats[0]
+    assert "第 2 拍" in kp_beats[1] and "万斯" in kp_beats[1] and "拦在井口前" in kp_beats[1]
+    # Both winners received 2-turn proactive cooldown
+    assert db.get_core_npc("pendleton")["proactive_cooldown_until"] == 6
+    assert db.get_core_npc("vance")["proactive_cooldown_until"] == 6
+
+    # 3. Verify one-shot idempotent cache on internal_npc_consult (no duplicate ACP call!)
+    app_main._turn_preconsulted_npc[cid] = {
+        "npc_id": "pendleton",
+        "payload": {"npc_id": "pendleton", "name": "亚瑟·彭德尔顿", "role": "总工程师", "raw_response": "缓存直觉", "preconsulted_by_scene_bid": True},
+    }
+    client = TestClient(app_main.app)
+    r_cached = client.post("/internal/npc-consult", json={"campaign_id": cid, "npc_id": "pendleton", "scene_observation": "现场", "mode": "dialogue"})
+    assert r_cached.status_code == 200
+    assert r_cached.json().get("preconsulted_by_scene_bid") is True
+    # Cache popped after 1 hit so subsequent calls run fresh!
+    assert cid not in app_main._turn_preconsulted_npc
+
 
 
 

@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -133,12 +134,38 @@ class CampaignDB:
 
                 CREATE INDEX IF NOT EXISTS idx_npc_turns_npc
                 ON npc_turns (npc_id, turn_id);
+
+                CREATE TABLE IF NOT EXISTS npc_alarms (
+                    alarm_id TEXT PRIMARY KEY,
+                    npc_id TEXT NOT NULL,
+                    trigger_min INTEGER NOT NULL,
+                    trigger_time_label TEXT NOT NULL DEFAULT '',
+                    intention TEXT NOT NULL,
+                    urgency TEXT NOT NULL DEFAULT 'normal',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_npc_alarms_status_min
+                ON npc_alarms (status, trigger_min);
                 """
             )
-            # Lightweight schema migration for existing campaigns lacking `voice_profile`
+            # Lightweight schema migrations for existing campaigns
             cols = {r[1] for r in conn.execute("PRAGMA table_info(core_npcs)").fetchall()}
             if "voice_profile" not in cols:
                 conn.execute("ALTER TABLE core_npcs ADD COLUMN voice_profile TEXT NOT NULL DEFAULT ''")
+            if "presence" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN presence TEXT NOT NULL DEFAULT 'absent'")
+            if "presence_unconfirmed" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN presence_unconfirmed INTEGER NOT NULL DEFAULT 0")
+            if "entered_scene_seq" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN entered_scene_seq INTEGER NOT NULL DEFAULT 0")
+            if "last_active_turn" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN last_active_turn INTEGER NOT NULL DEFAULT 0")
+            if "proactive_cooldown_until" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN proactive_cooldown_until INTEGER NOT NULL DEFAULT 0")
+            if "last_offstage_min" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN last_offstage_min INTEGER NOT NULL DEFAULT 0")
 
     # --- KV Helpers ---
     def get_kv(self, key: str, default: Any = None) -> Any:
@@ -342,13 +369,302 @@ class CampaignDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT npc_id, name, role, avatar_initials, avatar_tone, voice_profile, current_plan, updated_at
+                SELECT npc_id, name, role, avatar_initials, avatar_tone, voice_profile,
+                       current_plan, presence, presence_unconfirmed, last_active_turn, updated_at
                 FROM core_npcs
                 WHERE active = 1
                 ORDER BY rowid ASC
                 """
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # --- Scene Presence & Proactive Agency State ---
+    def latest_stream_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS s FROM stream_entries").fetchone()
+            return int(row["s"]) if row else 0
+
+    def list_public_stream_since(self, min_seq: int, limit: int = 8) -> list[dict[str, Any]]:
+        """Return strictly player-visible stream entries with `seq >= min_seq` for isolated NPC slicing.
+
+        Excludes hidden rolls, dark-vault notes, or unresolved private prompts.
+        """
+        allowed_types = {"player_action", "kp_narration", "npc_speech", "dice_card"}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, entry_json FROM stream_entries WHERE seq >= ? ORDER BY seq DESC LIMIT ?",
+                (max(0, int(min_seq)), max(1, int(limit) * 2)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            try:
+                entry = json.loads(r["entry_json"])
+            except Exception:
+                continue
+            etype = entry.get("type")
+            if etype not in allowed_types:
+                continue
+            if etype == "dice_card" and entry.get("status") != "resolved":
+                continue
+            entry["_seq"] = int(r["seq"])
+            out.append(entry)
+        return out[-limit:]
+
+    def set_scene_presence(
+        self,
+        present_npc_ids: list[str] | None = None,
+        companion_npc_ids: list[str] | None = None,
+        current_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly confirm who is currently in the scene (`present` / `companion`) vs `absent`."""
+        cur_seq = self.latest_stream_seq() if current_seq is None else int(current_seq)
+        present_set = {str(x).strip() for x in (present_npc_ids or []) if str(x).strip()}
+        companion_set = {str(x).strip() for x in (companion_npc_ids or []) if str(x).strip()}
+        # Companion implies present
+        present_set -= companion_set
+
+        npcs = self.list_core_npcs()
+        updated_present: list[dict[str, Any]] = []
+        updated_companions: list[dict[str, Any]] = []
+        updated_absent: list[str] = []
+
+        with self._connect() as conn:
+            for npc in npcs:
+                nid = npc["npc_id"]
+                old_presence = str(npc.get("presence") or "absent")
+                if nid in companion_set:
+                    new_presence = "companion"
+                elif nid in present_set:
+                    new_presence = "present"
+                else:
+                    new_presence = "absent"
+
+                # Set entered_scene_seq ONLY when transitioning from absent -> in-scene
+                if new_presence in ("present", "companion"):
+                    entered_seq = int(npc.get("entered_scene_seq") or 0)
+                    if old_presence == "absent" or entered_seq <= 0:
+                        entered_seq = cur_seq
+                else:
+                    entered_seq = 0
+
+                conn.execute(
+                    """
+                    UPDATE core_npcs
+                    SET presence = ?, presence_unconfirmed = 0, entered_scene_seq = ?
+                    WHERE npc_id = ?
+                    """,
+                    (new_presence, entered_seq, nid),
+                )
+                if new_presence == "companion":
+                    updated_companions.append({"npc_id": nid, "name": npc["name"]})
+                elif new_presence == "present":
+                    updated_present.append({"npc_id": nid, "name": npc["name"]})
+                else:
+                    updated_absent.append(nid)
+
+        return {
+            "confirmed": True,
+            "present": updated_present,
+            "companions": updated_companions,
+            "absent_count": len(updated_absent),
+            "entered_scene_seq": cur_seq,
+        }
+
+    def touch_npc_present(
+        self,
+        npc_id: str,
+        player_turn: int,
+        current_seq: int | None = None,
+        mark_present: bool = True,
+    ) -> None:
+        """Record that `npc_id` actively participated in dialogue this turn; optionally promote absent -> present."""
+        npc = self.get_core_npc(npc_id)
+        if not npc:
+            return
+        cur_seq = self.latest_stream_seq() if current_seq is None else int(current_seq)
+        old_presence = str(npc.get("presence") or "absent")
+        new_presence = old_presence
+        entered_seq = int(npc.get("entered_scene_seq") or 0)
+        unconfirmed = int(npc.get("presence_unconfirmed") or 0)
+        if mark_present and old_presence == "absent":
+            new_presence = "present"
+            entered_seq = cur_seq
+            unconfirmed = 0
+        elif mark_present and old_presence in ("present", "companion"):
+            unconfirmed = 0
+            if entered_seq <= 0:
+                entered_seq = cur_seq
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE core_npcs
+                SET presence = ?, presence_unconfirmed = ?, entered_scene_seq = ?, last_active_turn = ?
+                WHERE npc_id = ?
+                """,
+                (new_presence, unconfirmed, entered_seq, int(player_turn), npc_id),
+            )
+
+    def flag_presence_unconfirmed_on_location_change(self) -> list[dict[str, Any]]:
+        """When location changes without explicit presence update, freeze C bidding on previously in-scene NPCs."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT npc_id, name, role, presence
+                FROM core_npcs
+                WHERE active = 1 AND presence IN ('present', 'companion')
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            flagged = [dict(r) for r in rows]
+            if flagged:
+                conn.execute(
+                    """
+                    UPDATE core_npcs
+                    SET presence_unconfirmed = 1
+                    WHERE active = 1 AND presence IN ('present', 'companion')
+                    """
+                )
+            return flagged
+
+    def list_unconfirmed_presence_npcs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT npc_id, name, role, presence
+                FROM core_npcs
+                WHERE active = 1 AND presence_unconfirmed = 1
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_confirmed_in_scene_npcs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM core_npcs
+                WHERE active = 1
+                  AND presence IN ('present', 'companion')
+                  AND presence_unconfirmed = 0
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_absent_core_npcs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM core_npcs
+                WHERE active = 1 AND presence = 'absent'
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_npc_proactive_cooldown(self, npc_id: str, until_turn: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE core_npcs SET proactive_cooldown_until = ? WHERE npc_id = ?",
+                (int(until_turn), npc_id),
+            )
+
+    def update_npc_last_offstage_min(self, npc_id: str, minute: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE core_npcs SET last_offstage_min = ? WHERE npc_id = ?",
+                (int(minute), npc_id),
+            )
+
+    # --- NPC Personal Action Alarms (Scheme B) ---
+    def schedule_npc_alarm(
+        self,
+        npc_id: str,
+        trigger_min: int,
+        trigger_time_label: str,
+        intention: str,
+        urgency: str = "normal",
+    ) -> dict[str, Any]:
+        alarm_id = f"alm-{uuid.uuid4().hex[:8]}"
+        urg = "high" if str(urgency or "").strip().lower() == "high" else "normal"
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO npc_alarms
+                    (alarm_id, npc_id, trigger_min, trigger_time_label, intention, urgency, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (alarm_id, npc_id, int(trigger_min), trigger_time_label, intention.strip(), urg, now),
+            )
+        return {
+            "alarm_id": alarm_id,
+            "npc_id": npc_id,
+            "trigger_min": int(trigger_min),
+            "trigger_time_label": trigger_time_label,
+            "intention": intention.strip(),
+            "urgency": urg,
+            "status": "pending",
+        }
+
+    def cancel_npc_alarms(self, npc_id: str, alarm_id: str | None = None) -> int:
+        with self._connect() as conn:
+            if alarm_id:
+                cur = conn.execute(
+                    "UPDATE npc_alarms SET status = 'cancelled' WHERE npc_id = ? AND alarm_id = ? AND status = 'pending'",
+                    (npc_id, alarm_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE npc_alarms SET status = 'cancelled' WHERE npc_id = ? AND status = 'pending'",
+                    (npc_id,),
+                )
+            return int(cur.rowcount)
+
+    def list_npc_alarms(self, npc_id: str | None = None, status: str = "pending") -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if npc_id:
+                rows = conn.execute(
+                    "SELECT * FROM npc_alarms WHERE npc_id = ? AND status = ? ORDER BY trigger_min ASC",
+                    (npc_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM npc_alarms WHERE status = ? ORDER BY trigger_min ASC",
+                    (status,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def pop_due_npc_alarms(self, now_min: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.*, n.name AS npc_name, n.role AS npc_role, n.presence AS npc_presence
+                FROM npc_alarms a
+                LEFT JOIN core_npcs n ON a.npc_id = n.npc_id
+                WHERE a.status = 'pending' AND a.trigger_min <= ?
+                ORDER BY a.trigger_min ASC
+                """,
+                (int(now_min),),
+            ).fetchall()
+            due = [dict(r) for r in rows]
+            if due:
+                ids = [d["alarm_id"] for d in due]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE npc_alarms SET status = 'triggered' WHERE alarm_id IN ({placeholders})",
+                    ids,
+                )
+                npc_ids = list({d["npc_id"] for d in due})
+                for nid in npc_ids:
+                    conn.execute(
+                        "UPDATE core_npcs SET last_offstage_min = ? WHERE npc_id = ?",
+                        (int(now_min), nid),
+                    )
+            return due
 
     def append_npc_turn(
         self,

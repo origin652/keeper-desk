@@ -152,6 +152,9 @@ _novel_progress: dict[str, dict[str, Any]] = {}
 _char_refresh_inflight: set[str] = set()
 _handout_refresh_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
+_active_kp_tasks: dict[str, asyncio.Task[Any]] = {}
+_active_kp_stream_ids: dict[str, str] = {}
+_cancelled_turn_ids: set[str] = set()
 _deferred_turn_entries: dict[str, list[dict[str, Any]]] = {}
 _deferred_madness_bout: dict[str, dict[str, Any]] = {}
 
@@ -286,7 +289,19 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
     meta = db.get_meta()
     stream_id = f"kp-{uuid.uuid4().hex[:8]}"
     _active_kp_turns.add(campaign_id)
+    _active_kp_stream_ids[campaign_id] = stream_id
+    cur_task = asyncio.current_task()
+    if cur_task is not None:
+        _active_kp_tasks[campaign_id] = cur_task
     _deferred_turn_entries.setdefault(campaign_id, [])
+
+    def _cleanup_turn_slot() -> None:
+        if _active_kp_stream_ids.get(campaign_id) == stream_id:
+            _active_kp_turns.discard(campaign_id)
+            _active_kp_stream_ids.pop(campaign_id, None)
+            _active_kp_tasks.pop(campaign_id, None)
+            _deferred_turn_entries.pop(campaign_id, None)
+            _deferred_madness_bout.pop(campaign_id, None)
 
     try:
         handle = await _ensure_campaign_session(campaign_id)
@@ -330,12 +345,20 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
                 f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note)}"
             )
 
+        if stream_id in _cancelled_turn_ids:
+            _cleanup_turn_slot()
+            return {"entry": None, "cancelled": True}
+
         await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
         full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
+    except asyncio.CancelledError:
+        _cleanup_turn_slot()
+        return {"entry": None, "cancelled": True}
     except Exception as exc:
-        _active_kp_turns.discard(campaign_id)
-        _deferred_turn_entries.pop(campaign_id, None)
-        _deferred_madness_bout.pop(campaign_id, None)
+        if stream_id in _cancelled_turn_ids:
+            _cleanup_turn_slot()
+            return {"entry": None, "cancelled": True}
+        _cleanup_turn_slot()
         err_msg = str(exc) or f"{type(exc).__name__}"
         await hub.broadcast(campaign_id, "focus", {"text": None})
         await hub.broadcast(
@@ -345,6 +368,10 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
         )
         await hub.broadcast(campaign_id, "error", {"message": err_msg})
         raise HTTPException(status_code=500, detail=err_msg)
+
+    if stream_id in _cancelled_turn_ids:
+        _cleanup_turn_slot()
+        return {"entry": None, "cancelled": True}
 
     entry = None
     cleaned_full = full_text.strip()
@@ -361,14 +388,14 @@ async def _run_kp_turn(campaign_id: str, prompt: str, scene_tag: str | None = No
 
     # Flush deferred dice cards right AFTER KP's narration so order is always:
     # Player Action -> KP Narration -> Inline Dice Card.
-    _active_kp_turns.discard(campaign_id)
     deferred = _deferred_turn_entries.pop(campaign_id, [])
+    deferred_bout = _deferred_madness_bout.pop(campaign_id, None)
+    _cleanup_turn_slot()
     for card_entry in deferred:
         db.append_stream_entry(card_entry)
         await hub.broadcast(campaign_id, "stream_entry", {"entry": card_entry})
 
     # Flush deferred madness choice lock panel right after narration
-    deferred_bout = _deferred_madness_bout.pop(campaign_id, None)
     if deferred_bout is not None:
         await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": deferred_bout})
 
@@ -2313,6 +2340,12 @@ async def internal_mcp_event(evt: McpEventPayload):
         if card_entry:
             if evt.campaign_id in _active_kp_turns:
                 _deferred_turn_entries.setdefault(evt.campaign_id, []).append(card_entry)
+                db = campaign_mgr.get_db(evt.campaign_id)
+                await hub.broadcast(
+                    evt.campaign_id,
+                    "undo_status_updated",
+                    {"undoStatus": _public_undo_status(evt.campaign_id, db)},
+                )
             else:
                 db = campaign_mgr.get_db(evt.campaign_id)
                 db.append_stream_entry(card_entry)
@@ -2324,6 +2357,12 @@ async def internal_mcp_event(evt: McpEventPayload):
         if bout_obj is not None:
             if evt.campaign_id in _active_kp_turns:
                 _deferred_madness_bout[evt.campaign_id] = bout_obj
+                db = campaign_mgr.get_db(evt.campaign_id)
+                await hub.broadcast(
+                    evt.campaign_id,
+                    "undo_status_updated",
+                    {"undoStatus": _public_undo_status(evt.campaign_id, db)},
+                )
             else:
                 await hub.broadcast(evt.campaign_id, "madness_bout_updated", {"madnessBout": bout_obj})
         return {"ok": True}
@@ -2335,6 +2374,18 @@ async def internal_mcp_event(evt: McpEventPayload):
         return {"ok": True}
 
     await hub.broadcast(evt.campaign_id, evt.type, evt.payload)
+    if evt.campaign_id in _active_kp_turns and evt.type in (
+        "handout_delivered",
+        "stream_entry",
+        "campaign_meta_updated",
+        "investigator_updated",
+    ):
+        db = campaign_mgr.get_db(evt.campaign_id)
+        await hub.broadcast(
+            evt.campaign_id,
+            "undo_status_updated",
+            {"undoStatus": _public_undo_status(evt.campaign_id, db)},
+        )
     return {"ok": True}
 
 
@@ -2764,18 +2815,17 @@ def _evaluate_undo_eligibility(campaign_id: str, db: Any) -> dict[str, Any]:
             "pendingRollIds": [],
         }
 
-    if campaign_id in _active_kp_turns:
-        return _deny("KP 正在推演本轮，请等待完成后再操作")
-
     bout = db.get_kv("madness_bout", None)
-    if bout and bout.get("active"):
+    deferred_bout = _deferred_madness_bout.get(campaign_id)
+    if (bout and bout.get("active")) or (deferred_bout and deferred_bout.get("active")):
         return _deny("疯狂发作期间已锁定，禁止撤回")
 
     if last_player.get("madnessMeta"):
         return _deny("疯狂冲动触发的行动不可撤回")
 
     pending_roll_ids: list[str] = []
-    for e in trail:
+    combined_trail = list(trail) + list(_deferred_turn_entries.get(campaign_id) or [])
+    for e in combined_trail:
         etype = e.get("type")
         if etype == "dice_result":
             return _deny("本轮已产生检定结果，禁止撤回")
@@ -2842,11 +2892,48 @@ def _public_undo_status(campaign_id: str, db: Any) -> dict[str, Any]:
 
 @app.post("/api/campaigns/{campaign_id}/undo-last-turn")
 async def undo_last_turn(campaign_id: str):
-    """Safely undo the latest player turn ONLY when all anti-cheat guards pass."""
+    """Safely undo the latest player turn (including cancelling an in-flight KP deduction) ONLY when all anti-cheat guards pass."""
     db = campaign_mgr.get_db(campaign_id)
     ev = _evaluate_undo_eligibility(campaign_id, db)
     if not ev["allowed"]:
         raise HTTPException(status_code=409, detail=ev["reason"] or "当前回合不可撤回")
+
+    # If KP is currently deducing this turn, abort it cleanly before rolling back state
+    if campaign_id in _active_kp_turns:
+        cur_sid = _active_kp_stream_ids.get(campaign_id)
+        if cur_sid:
+            _cancelled_turn_ids.add(cur_sid)
+        cur_task = _active_kp_tasks.get(campaign_id)
+        # Terminate ACP subprocess first so no further MCP tool calls can execute
+        db.set_acp_session_id(None)
+        await acp_mgr.reset_campaign_session(campaign_id)
+        if cur_task and not cur_task.done():
+            cur_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(cur_task, return_exceptions=True), timeout=1.5)
+            except Exception:
+                pass
+        _active_kp_turns.discard(campaign_id)
+        _active_kp_tasks.pop(campaign_id, None)
+        _active_kp_stream_ids.pop(campaign_id, None)
+        _deferred_turn_entries.pop(campaign_id, None)
+        _deferred_madness_bout.pop(campaign_id, None)
+        await hub.broadcast(campaign_id, "focus", {"text": None})
+        if cur_sid:
+            await hub.broadcast(
+                campaign_id,
+                "kp_stream_end",
+                {"id": cur_sid, "entry": None, "cancelled": True},
+            )
+        # Re-verify anti-cheat guards in case an irreversible tool committed milliseconds before cancel
+        ev = _evaluate_undo_eligibility(campaign_id, db)
+        if not ev["allowed"]:
+            await hub.broadcast(
+                campaign_id,
+                "undo_status_updated",
+                {"undoStatus": _public_undo_status(campaign_id, db)},
+            )
+            raise HTTPException(status_code=409, detail=ev["reason"] or "本轮已产生不可撤回的状态演进")
 
     entries_before = db.list_stream_entries()
     target_entry = next((e for e in entries_before if e.get("id") == ev["targetEntryId"]), None)

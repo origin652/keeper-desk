@@ -1784,3 +1784,76 @@ def test_post_campaign_novel_generator_anti_spoiler_and_storage(tmp_path: Path, 
         assert not (cm.campaign_dir(cid) / rec["relativePath"]).exists()
 
 
+def test_mid_turn_undo_cancels_inflight_kp_and_respects_deferred_guards(tmp_path: Path, monkeypatch):
+    import asyncio
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    meta = cm.create_campaign(preference="测试推演中撤回")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active"})
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    reset_calls: list[str] = []
+
+    async def _fake_reset(campaign_id: str):
+        reset_calls.append(campaign_id)
+
+    monkeypatch.setattr(app_main.acp_mgr, "reset_campaign_session", _fake_reset)
+
+    # Seed a player typo message while KP is actively deducing (no output yet)
+    p_entry = {"id": "player-typo-1", "type": "player_action", "timestamp": "09:00", "content": "我去剪弯丝"}
+    db.append_stream_entry(p_entry)
+    db.set_kv(
+        "last_turn_guard",
+        {
+            "playerEntryId": p_entry["id"],
+            "rawText": "我去剪弯丝",
+            "day": 1,
+            "clockMinutes": 540,
+            "vitals": dict((db.get_kv("investigator_sheet") or {}).get("vitals") or {}),
+            "madnessState": "清醒",
+            "npcTurnCount": 0,
+            "secretRollSeq": 0,
+        },
+    )
+
+    app_main._active_kp_turns.add(cid)
+    app_main._active_kp_stream_ids[cid] = "kp-inflight-1"
+    try:
+        with TestClient(app_main.app) as client:
+            # 1. If a forced sanity roll is deferred mid-turn, undo MUST stay blocked (409)
+            app_main._deferred_turn_entries[cid] = [
+                {
+                    "id": "card-sc-1",
+                    "type": "dice_card",
+                    "status": "pending",
+                    "request": {"id": "sc-1", "kind": "sanity", "skillName": "理智检定"},
+                }
+            ]
+            blocked = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+            assert blocked.status_code == 409
+
+            # 2. Clear deferred forced SC -> pure thinking phase with no output MUST allow undo!
+            app_main._deferred_turn_entries[cid] = []
+            res = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["restoredText"] == "我去剪弯丝"
+            assert cid not in app_main._active_kp_turns
+            assert "kp-inflight-1" in app_main._cancelled_turn_ids
+            assert cid in reset_calls
+            assert db.list_stream_entries() == []
+    finally:
+        app_main._active_kp_turns.discard(cid)
+        app_main._active_kp_stream_ids.pop(cid, None)
+        app_main._active_kp_tasks.pop(cid, None)
+        app_main._deferred_turn_entries.pop(cid, None)
+        app_main._deferred_madness_bout.pop(cid, None)
+        app_main._cancelled_turn_ids.discard("kp-inflight-1")
+
+
+

@@ -461,6 +461,8 @@ export function App() {
           const nextEntries = payload.entries as StreamEntry[] | undefined
           if (nextEntries) setEntries(nextEntries)
           setUndoStatus((payload.undoStatus as UndoStatus | null) ?? null)
+          setFocusStatus(null)
+          setStreamingKp(null)
           setUndoing(false)
         } else if (type === 'prequel_complete') {
           const meta = payload.meta as CampaignSummary
@@ -1045,12 +1047,14 @@ export function App() {
   }, [])
 
   const handleUndoLastTurn = useCallback(async () => {
-    if (!isLiveCampaign || undoing || Boolean(focusStatus)) return
+    if (!isLiveCampaign || undoing) return
     setUndoing(true)
     try {
       const res = await api.undoLastTurn(activeCampaignId)
       if (res.entries) setEntries(res.entries)
       setUndoStatus(res.undoStatus ?? null)
+      setFocusStatus(null)
+      setStreamingKp(null)
       if (res.restoredText) {
         setInputText(res.restoredText)
         window.setTimeout(() => {
@@ -1073,7 +1077,7 @@ export function App() {
     } finally {
       setUndoing(false)
     }
-  }, [isLiveCampaign, activeCampaignId, undoing, focusStatus, showToast])
+  }, [isLiveCampaign, activeCampaignId, undoing, showToast])
 
   const mandatoryPendingDice = entries.find(
     (e): e is Extract<StreamEntry, { type: 'dice_card' }> =>

@@ -216,8 +216,7 @@ export function ChatStream({
                   </div>
                   {liveMode &&
                     undoStatus &&
-                    undoStatus.targetEntryId === entry.id &&
-                    !kpBusy && (
+                    undoStatus.targetEntryId === entry.id && (
                       <div className="player-undo-bar">
                         {undoStatus.allowed ? (
                           <button
@@ -225,10 +224,16 @@ export function ChatStream({
                             className="player-undo-btn"
                             disabled={undoing}
                             onClick={onUndoLastTurn}
-                            title="撤回本轮对话并放回输入框（仅限未产生掷骰、角色记忆或线索变动的回合）"
+                            title={
+                              kpBusy
+                                ? '立即中止当前 KP 推演并把本条消息放回输入框（仅限尚未产生掷骰、角色记忆或线索变动时）'
+                                : '撤回本轮对话并放回输入框（仅限未产生掷骰、角色记忆或线索变动的回合）'
+                            }
                           >
                             <Undo2 size={11} />
-                            <span>{undoing ? '撤回中…' : '撤回本轮'}</span>
+                            <span>
+                              {undoing ? '撤回中…' : kpBusy ? '中止并撤回' : '撤回本轮'}
+                            </span>
                           </button>
                         ) : (
                           <span

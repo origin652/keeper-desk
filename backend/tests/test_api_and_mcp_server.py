@@ -1856,4 +1856,137 @@ def test_mid_turn_undo_cancels_inflight_kp_and_respects_deferred_guards(tmp_path
         app_main._cancelled_turn_ids.discard("kp-inflight-1")
 
 
+def test_balanced_spark_splitting_even_and_odd_and_deshelling():
+    from mcp_server.archives import _is_valid_scifi_story, _strip_anomaly_shell, split_balanced_counts
+
+    # Even totals MUST split strictly 50/50
+    for total in (2, 4, 6):
+        for _ in range(20):
+            a, b = split_balanced_counts(total)
+            assert a == total // 2 and b == total // 2
+
+    # Odd totals MUST satisfy a + b == total, |a - b| == 1, and be unbiased across trials
+    for total in (1, 3, 5):
+        a_bigger = 0
+        b_bigger = 0
+        for _ in range(120):
+            a, b = split_balanced_counts(total)
+            assert a + b == total
+            assert abs(a - b) == 1
+            if a > b:
+                a_bigger += 1
+            else:
+                b_bigger += 1
+        assert a_bigger > 20 and b_bigger > 20, f"Unbalanced odd split for {total}: {a_bigger} vs {b_bigger}"
+
+    # Anomaly shell stripper MUST drop Item #, Object Class, Special Containment Procedures & SCP IDs
+    sample_html = """
+    <div id="page-content">
+      <p>Item #: SCP-087 Object Class: Euclid</p>
+      <p>Special Containment Procedures: SCP-087 is located on the campus of Site-19. The Foundation guards the door with MTF Alpha-1 and D-Class staff using Class-A amnestics.</p>
+      <p>Description: SCP-087 is an unlit platform staircase descending at a 38-degree angle. Each flight descends approximately 3 meters before a semicircular landing, and no light source over 75 watts illuminates more than one and a half flights. Visitors hear crying from roughly 200 meters below [REDACTED] regardless of how far they descend into Site-19.</p>
+      <p>Addendum: Experiment Log 087-I</p>
+    </div><div class="page-tags"></div>
+    """
+    stripped = _strip_anomaly_shell(sample_html)
+    assert len(stripped) >= 120
+    assert "SCP-" not in stripped
+    assert "Special Containment" not in stripped
+    assert "Foundation" not in stripped
+    assert "Site-19" not in stripped
+    assert "D-Class" not in stripped
+    assert "staircase" in stripped
+
+    # Anthology filter rejects sci-fi collections/compilations
+    assert _is_valid_scifi_story(
+        "Standard Candles",
+        "Standard Candles is a compilation of science fiction short stories by Jack McDevitt.",
+    ) is False
+    assert _is_valid_scifi_story(
+        "Medicine Show",
+        "Medicine Show (2008) is a science fiction and fantasy anthology edited by Card.",
+    ) is False
+
+
+def test_module_upload_staging_read_source_and_global_directive(tmp_path: Path, monkeypatch):
+    import io
+    import zipfile
+    from app import main as app_main
+    from mcp_server.archives import extract_module_file_text
+
+    # 1. Verify .docx extraction via stdlib zipfile + XML
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:p><w:r><w:t>古堡谜案：1922年冬，浓雾封锁了黑石庄园。</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>地下酒窖深处传来规律的敲击声，庄园主在三天前离奇失踪。</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>调查员受托前往核对遗嘱并查明真相，所有访客都被困在庄园里。</w:t></w:r></w:p></w:body></w:document>',
+        )
+    docx_bytes = buf.getvalue()
+    extracted = extract_module_file_text(docx_bytes, "castle_mystery.docx")
+    assert "黑石庄园" in extracted and "地下酒窖" in extracted
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    async def _noop_prequel(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(app_main, "_run_prequel_background", _noop_prequel)
+
+    with TestClient(app_main.app) as client:
+        # 2. Upload module -> staged server-side with ZERO spoiler echo in response
+        up = client.post(
+            "/api/modules/extract",
+            files={"file": ("castle_mystery.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        assert up.status_code == 200
+        up_data = up.json()
+        assert up_data["ok"] is True
+        assert up_data["token"].startswith("mod-")
+        assert "黑石庄园" not in str(up_data)  # Zero spoiler text echoed to browser!
+
+        # 3. Create faithful module campaign with global KP directive
+        cr = client.post(
+            "/api/campaigns",
+            json={
+                "moduleOrigin": "upload",
+                "moduleMode": "faithful",
+                "stagedModuleToken": up_data["token"],
+                "kpDirective": "本局严格追踪主角随身负重、寒冷失温与饥渴疲劳。",
+            },
+        )
+        assert cr.status_code == 200
+        cid = cr.json()["campaign"]["id"]
+        db = cm.get_db(cid)
+        meta = db.get_meta()
+        assert meta["moduleOrigin"] == "upload"
+        assert meta["moduleMode"] == "faithful"
+        assert "随身负重" in meta["kpDirective"]
+
+        # 4. read_source_module reads dark-vault module cleanly with pagination
+        with mcp_srv.use_campaign_context(db, cm.campaign_dir(cid), cm.history_file, bridge_url=""):
+            chunk1 = mcp_srv.read_source_module(offset=0, limit=500)
+            assert chunk1["exists"] is True
+            assert "黑石庄园" in chunk1["text"]
+
+        # 5. Global KP directive appears in _build_style_anchor and updates via PUT /directive
+        anchor = app_main._build_style_anchor(meta, player_turns=5)
+        assert "随身负重" in anchor
+        assert "read_source_module" in anchor
+
+        upd = client.put(
+            f"/api/campaigns/{cid}/directive",
+            json={"kpDirective": "改用极度冷峻写实的生存基调。"},
+        )
+        assert upd.status_code == 200
+        assert db.get_meta()["kpDirective"] == "改用极度冷峻写实的生存基调。"
+
+
+
 

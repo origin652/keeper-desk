@@ -327,4 +327,8 @@ export interface CampaignSummary {
   investigatorName: string
   currentAct?: ActRecord | null
   acts?: ActRecord[]
+  kpDirective?: string
+  moduleOrigin?: 'original' | 'upload' | 'online_free'
+  moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
+  sourceModuleTitle?: string
 }

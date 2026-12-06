@@ -77,6 +77,12 @@ class CampaignManager:
         campaign_scope: str = "standard",
         archive_region: str = "any",
         use_scifi_sparks: bool = False,
+        kp_directive: str = "",
+        module_origin: str = "original",
+        module_mode: str = "",
+        source_module_title: str = "",
+        source_module_text: str = "",
+        source_module_key: str = "",
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -94,6 +100,13 @@ class CampaignManager:
 
         scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
         region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
+        origin = module_origin if module_origin in {"original", "upload", "online_free"} else "original"
+        m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else ("reskin" if origin != "original" else "")
+
+        if source_module_text.strip():
+            (cdir / ".internal" / "source_module.md").write_text(
+                source_module_text.strip() + "\n", encoding="utf-8"
+            )
 
         db = CampaignDB(cdir)
         title = f"{preference[:16]} · 新档案" if preference.strip() else "新调查团（演化中）"
@@ -114,6 +127,11 @@ class CampaignManager:
                 "useScifiSparks": bool(use_scifi_sparks),
                 "campaignScope": scope,
                 "archiveRegion": region,
+                "kpDirective": kp_directive.strip()[:800],
+                "moduleOrigin": origin,
+                "moduleMode": m_mode,
+                "sourceModuleTitle": source_module_title.strip(),
+                "sourceModuleKey": source_module_key.strip(),
                 "kpModel": kp_model.strip(),
                 "kpThoughtLevel": kp_thought_level.strip(),
                 "npcModelTier": npc_model_tier or "inherit",

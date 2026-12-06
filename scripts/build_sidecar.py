@@ -203,6 +203,8 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         "mcp_server.npc_memory_server",
         "--hidden-import",
         "mcp_server.archives",
+        "--hidden-import",
+        "pypdf",
         str(BACKEND / "sidecar_entry.py"),
     ]
     print("[sidecar] Running PyInstaller:", " ".join(cmd))

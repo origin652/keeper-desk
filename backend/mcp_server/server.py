@@ -1813,9 +1813,12 @@ def append_play_history(
     merged_sparks = list(spark_titles or [])
     if isinstance(drawn, dict):
         for s in drawn.get("sparks") or []:
-            t = str(s.get("title") or "").strip()
-            if t and t not in merged_sparks:
-                merged_sparks.append(t)
+            key = str(s.get("internalKey") or s.get("title") or "").strip()
+            if key and key not in merged_sparks:
+                merged_sparks.append(key)
+    mod_key = str(_db().get_meta().get("sourceModuleKey") or "").strip()
+    if mod_key and mod_key not in merged_sparks:
+        merged_sparks.append(mod_key)
     return append_structured_history(
         _hfile(),
         summary_line=summary_line,
@@ -1857,21 +1860,21 @@ def search_historical_archives(
 
 @mcp.tool()
 def sample_scifi_sparks(
-    count: int = 3,
+    count: int = 6,
     topic_hint: str = "",
 ) -> dict[str, Any]:
-    """【仅前传创世 · 每局硬限制最多调用 1 次】从公开科幻/奇诡短篇条目库中随机抽取 `count`（1~6 个，由你自定义数量）份故事剧情梗概作为脑洞盲盒。
+    """【仅前传创世 · 每局硬限制最多调用 1 次】从跨界脑洞库（经典科幻短篇 + 已预剥外壳的异闻异常档案）按 50/50 均衡分层抽取 `count`（1~6 个，推荐 4~6 个；奇数自动无偏随机分配多出的 1 篇）份灵感内核作为脑洞盲盒。
 
     规则：
-    - 仅当玩家本局开启了「掺入科幻脑洞盲盒」开关时允许调用；
+    - 仅当玩家本局开启了「奇思脑洞盲盒」开关时允许调用；
     - **每局严格只能调用一次**，不可反复重抽；
-    - 严禁照抄原故事的未来/太空外壳或人名，仅可挑 1~2 个诡异机制“去科幻壳”降维缝合进真实历史切片（若不契合也可舍弃不用）。
+    - 严禁照抄任何现代收容组织、编号等级、未来科技/太空外壳或原故事人名，仅可提炼最凝练的底层反常机制融入真实历史切片（短/标准团最多 1 个，长团仅天然互补时最多 2 个，全不契合则全部舍弃）。
     """
     meta = _db().get_meta()
     if not bool(meta.get("useScifiSparks", False)):
         return {
             "allowed": False,
-            "reason": "玩家本局未开启「科幻脑洞盲盒」开关，请勿调用本工具，直接按纯经典克苏鲁思路构思即可。",
+            "reason": "玩家本局未开启「奇思脑洞盲盒」开关，请勿调用本工具，直接按纯经典克苏鲁思路构思即可。",
             "sparks": [],
         }
 
@@ -1880,7 +1883,7 @@ def sample_scifi_sparks(
         return {
             "allowed": False,
             "already_drawn": True,
-            "reason": "本局科幻脑洞盲盒已抽取过一次（每局硬限制仅可调用 1 次）。请直接基于已抽出的结果挑选缝合，或放弃掺入。",
+            "reason": "本局奇思脑洞盲盒已抽取过一次（每局硬限制仅可调用 1 次）。请直接基于已抽出的结果挑选缝合，或放弃掺入。",
             "previous_sparks": previous.get("sparks") or [],
         }
 
@@ -1898,10 +1901,51 @@ def sample_scifi_sparks(
         {
             "called": True,
             "requestedCount": res.get("requestedCount"),
+            "splitSummary": res.get("splitSummary"),
             "sparks": res.get("sparks") or [],
         },
     )
     return res
+
+
+@mcp.tool()
+def read_source_module(offset: int = 0, limit: int = 8000) -> dict[str, Any]:
+    """【暗仓专用】分段读取本局导入或抽中的参考 CoC 模组原文（`.internal/source_module.md`，玩家物理不可见）。
+
+    用途：
+    - 在「已有模组开团」的前传建档阶段通读原模组全貌（若 `hasMore=True`，按 `nextOffset` 续读）；
+    - 在正篇跑团中（尤其「原汁原味模式」面对长模组时）随时按需核对房间细节、原版线索措辞或 NPC 设定，确保绝不漏掉细节。
+    """
+    src_path = _cdir() / ".internal" / "source_module.md"
+    meta = _db().get_meta()
+    if not src_path.is_file():
+        return {
+            "exists": False,
+            "title": "",
+            "moduleOrigin": meta.get("moduleOrigin", "original"),
+            "moduleMode": meta.get("moduleMode", ""),
+            "text": "",
+            "totalChars": 0,
+            "hasMore": False,
+        }
+    raw = src_path.read_text(encoding="utf-8")
+    total = len(raw)
+    start = max(0, min(total, int(offset)))
+    span = max(500, min(16000, int(limit)))
+    chunk = raw[start : start + span]
+    end = start + len(chunk)
+    return {
+        "exists": True,
+        "title": str(meta.get("sourceModuleTitle") or ""),
+        "moduleOrigin": str(meta.get("moduleOrigin") or ""),
+        "moduleMode": str(meta.get("moduleMode") or ""),
+        "offset": start,
+        "endOffset": end,
+        "nextOffset": end if end < total else None,
+        "totalChars": total,
+        "hasMore": end < total,
+        "text": chunk,
+    }
 
 
 if __name__ == "__main__":

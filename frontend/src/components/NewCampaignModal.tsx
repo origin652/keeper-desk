@@ -1,9 +1,21 @@
-import { useEffect, useState } from 'react'
-import { X, Compass, Globe, Sparkles } from 'lucide-react'
-import type { AcpAuthStatus } from '../services/api'
+import { useEffect, useRef, useState } from 'react'
+import {
+  X,
+  Compass,
+  Globe,
+  Sparkles,
+  BookOpen,
+  Upload,
+  CheckCircle2,
+  Loader2,
+  ScrollText,
+} from 'lucide-react'
+import { api, type AcpAuthStatus } from '../services/api'
 
 export type CampaignScope = 'short' | 'standard' | 'long'
 export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
+export type ModuleOrigin = 'original' | 'upload' | 'online_free'
+export type ModuleMode = 'faithful' | 'reskin' | 'evolve'
 
 export interface NewCampaignOptions {
   preference: string
@@ -11,6 +23,10 @@ export interface NewCampaignOptions {
   useScifiSparks: boolean
   campaignScope: CampaignScope
   archiveRegion: ArchiveRegion
+  kpDirective: string
+  moduleOrigin: ModuleOrigin
+  moduleMode: ModuleMode
+  stagedModuleToken: string
   kpModel: string
   kpThoughtLevel: string
   npcModelTier: string
@@ -51,13 +67,44 @@ const REGION_OPTS: Array<{ value: ArchiveRegion; label: string }> = [
   { value: 'cn', label: '中国史料' },
 ]
 
+const MODULE_MODE_OPTS: Array<{ value: ModuleMode; label: string; desc: string }> = [
+  {
+    value: 'faithful',
+    label: '原汁原味',
+    desc: '仅译成中文并转 CoC 7e 规则，不改设定与真相，原稿暗仓保真',
+  },
+  {
+    value: 'reskin',
+    label: '换貌微调',
+    desc: '保留核心诡计骨架，换年代/地域/人名并严守文化肌理契合',
+  },
+  {
+    value: 'evolve',
+    label: '自由推演',
+    desc: '以模组角色为种子跑多智能体前传演化，可改人名地名与点子',
+  },
+]
+
 export function NewCampaignModal({
   open,
   acpStatus,
   onClose,
   onStart,
 }: NewCampaignModalProps) {
+  const [sourceTab, setSourceTab] = useState<'original' | 'module'>('original')
+  const [moduleSource, setModuleSource] = useState<'online_free' | 'upload'>('online_free')
+  const [moduleMode, setModuleMode] = useState<ModuleMode>('reskin')
+  const [stagedModule, setStagedModule] = useState<{
+    token: string
+    fileName: string
+    charCount: number
+  } | null>(null)
+  const [uploadingMod, setUploadingMod] = useState(false)
+  const [uploadError, setUploadError] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
   const [preference, setPreference] = useState('')
+  const [kpDirective, setKpDirective] = useState('')
   const [useRealEventSearch, setUseRealEventSearch] = useState(true)
   const [useScifiSparks, setUseScifiSparks] = useState(false)
   const [campaignScope, setCampaignScope] = useState<CampaignScope>('standard')
@@ -82,10 +129,35 @@ export function NewCampaignModal({
 
   if (!open) return null
 
+  const effectiveOrigin: ModuleOrigin = sourceTab === 'original' ? 'original' : moduleSource
+  const isFaithfulModule = sourceTab === 'module' && moduleMode === 'faithful'
+  const canStart =
+    !uploadingMod && (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token))
+
+  const handleModuleFileChange = async (file: File | undefined) => {
+    if (!file) return
+    setUploadingMod(true)
+    setUploadError('')
+    try {
+      const res = await api.extractModuleFile(file)
+      setStagedModule({
+        token: res.token,
+        fileName: res.fileName,
+        charCount: res.charCount,
+      })
+    } catch (err) {
+      setStagedModule(null)
+      setUploadError(String(err instanceof Error ? err.message : err))
+    } finally {
+      setUploadingMod(false)
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
-        className="modal-card animate-entry"
+        className="modal-card modal-card-wide animate-entry"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -101,88 +173,222 @@ export function NewCampaignModal({
         </div>
 
         <div className="modal-body">
+          {/* Mutually exclusive campaign source switcher */}
           <div className="field-group">
-            <label className="field-label">题材 / 时代偏好（可选，留空完全自由构思）</label>
+            <label className="field-label">剧本来源</label>
+            <div className="source-tab-row" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'original'}
+                className={`source-tab-btn ${sourceTab === 'original' ? 'active' : ''}`}
+                onClick={() => setSourceTab('original')}
+              >
+                <Compass size={14} />
+                <span>原创世界（默认）</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'module'}
+                className={`source-tab-btn ${sourceTab === 'module' ? 'active' : ''}`}
+                onClick={() => setSourceTab('module')}
+              >
+                <BookOpen size={14} />
+                <span>已有跑团模组开团</span>
+              </button>
+            </div>
+          </div>
+
+          {sourceTab === 'module' && (
+            <div className="module-panel">
+              <div className="field-group">
+                <label className="field-label">模组获取方式</label>
+                <div className="region-chip-row">
+                  <button
+                    type="button"
+                    className={`region-chip ${moduleSource === 'online_free' ? 'active' : ''}`}
+                    onClick={() => setModuleSource('online_free')}
+                  >
+                    在线免 Key 免费模组盲盒（670+ 篇）
+                  </button>
+                  <button
+                    type="button"
+                    className={`region-chip ${moduleSource === 'upload' ? 'active' : ''}`}
+                    onClick={() => setModuleSource('upload')}
+                  >
+                    导入本地模组文件（PDF / DOCX / MD / TXT）
+                  </button>
+                </div>
+              </div>
+
+              {moduleSource === 'upload' && (
+                <div className="field-group">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.md,.txt,.html,.htm"
+                    style={{ display: 'none' }}
+                    onChange={(e) => void handleModuleFileChange(e.target.files?.[0])}
+                  />
+                  <button
+                    type="button"
+                    className="module-upload-drop"
+                    disabled={uploadingMod}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    {uploadingMod ? (
+                      <>
+                        <Loader2 size={15} className="spin" />
+                        <span>正在提取模组正文至暗仓（防剧透不回显内容）…</span>
+                      </>
+                    ) : stagedModule ? (
+                      <>
+                        <CheckCircle2 size={15} style={{ color: 'var(--ok)' }} />
+                        <span>
+                          已暂存：{stagedModule.fileName}（约{' '}
+                          {stagedModule.charCount.toLocaleString()} 字）· 点击更换
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload size={15} />
+                        <span>点击选择本地模组文件（支持 .pdf / .docx / .md / .txt）</span>
+                      </>
+                    )}
+                  </button>
+                  {uploadError && <span className="module-upload-err">{uploadError}</span>}
+                </div>
+              )}
+
+              <div className="field-group">
+                <label className="field-label">模组改编模式</label>
+                <div className="scope-grid" role="radiogroup" aria-label="模组改编模式">
+                  {MODULE_MODE_OPTS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`scope-option ${moduleMode === opt.value ? 'active' : ''}`}
+                      onClick={() => setModuleMode(opt.value)}
+                    >
+                      <strong>{opt.label}</strong>
+                      <span>{opt.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="field-group">
+            <label className="field-label">
+              {sourceTab === 'module'
+                ? '补充方向偏好（可选，留空由模组自然决定）'
+                : '题材 / 时代偏好（可选，留空完全自由构思）'}
+            </label>
             <input
               className="field-input"
-              placeholder="例如：1980年代川渝三线旧厂、现代远洋科考船、或留空"
+              placeholder={
+                sourceTab === 'module'
+                  ? '可选填写你希望侧重的时代或氛围（原汁原味模式留空即可）'
+                  : '留空完全自由构思，或写下你偏好的时代、地域或氛围'
+              }
               value={preference}
               onChange={(e) => setPreference(e.target.value)}
             />
           </div>
 
           <div className="field-group">
-            <label className="field-label">预期体量（软控制舞台与核心角色规模）</label>
-            <div className="scope-grid" role="radiogroup" aria-label="战役体量">
-              {SCOPE_OPTS.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  className={`scope-option ${campaignScope === opt.value ? 'active' : ''}`}
-                  onClick={() => setCampaignScope(opt.value)}
-                >
-                  <strong>{opt.label}</strong>
-                  <span>{opt.desc}</span>
-                </button>
-              ))}
-            </div>
+            <label className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <ScrollText size={13} style={{ color: 'var(--warn)' }} />
+              全局 KP 指令（可选 · 贯穿整局与压缩记忆，开局后也可随时修改）
+            </label>
+            <textarea
+              className="field-input field-textarea"
+              rows={2}
+              maxLength={800}
+              placeholder="留空按默认规则带团；也可直接写下本局全程要求 KP 遵守的特别准则"
+              value={kpDirective}
+              onChange={(e) => setKpDirective(e.target.value)}
+            />
           </div>
 
-          <div
-            className="toggle-row"
-            onClick={() => setUseRealEventSearch((v) => !v)}
-            role="switch"
-            aria-checked={useRealEventSearch}
-            tabIndex={0}
-          >
-            <div>
-              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Globe size={14} style={{ color: 'var(--accent)' }} />
-                基于真实历史档案检索起步
-              </strong>
-              <span>
-                先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节
-              </span>
-            </div>
-            <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
-          </div>
-
-          {useRealEventSearch && (
-            <div className="field-group">
-              <label className="field-label">史料档案库地域倾向</label>
-              <div className="region-chip-row">
-                {REGION_OPTS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    className={`region-chip ${archiveRegion === opt.value ? 'active' : ''}`}
-                    onClick={() => setArchiveRegion(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+          {!isFaithfulModule && (
+            <>
+              <div className="field-group">
+                <label className="field-label">预期体量（软控制舞台与核心角色规模）</label>
+                <div className="scope-grid" role="radiogroup" aria-label="战役体量">
+                  {SCOPE_OPTS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`scope-option ${campaignScope === opt.value ? 'active' : ''}`}
+                      onClick={() => setCampaignScope(opt.value)}
+                    >
+                      <strong>{opt.label}</strong>
+                      <span>{opt.desc}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
 
-          <div
-            className="toggle-row"
-            onClick={() => setUseScifiSparks((v) => !v)}
-            role="switch"
-            aria-checked={useScifiSparks}
-            tabIndex={0}
-          >
-            <div>
-              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                掺入科幻短篇脑洞盲盒（每局限抽 1 次）
-              </strong>
-              <span>
-                前传可自定数量盲抽 1–6 篇冷门科幻梗概，去科幻壳后缝合进现实历史底座
-              </span>
-            </div>
-            <div className={`switch-pill ${useScifiSparks ? 'on' : ''}`} />
-          </div>
+              <div
+                className="toggle-row"
+                onClick={() => setUseRealEventSearch((v) => !v)}
+                role="switch"
+                aria-checked={useRealEventSearch}
+                tabIndex={0}
+              >
+                <div>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Globe size={14} style={{ color: 'var(--accent)' }} />
+                    基于真实历史档案检索起步
+                  </strong>
+                  <span>
+                    先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节
+                  </span>
+                </div>
+                <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
+              </div>
+
+              {useRealEventSearch && (
+                <div className="field-group">
+                  <label className="field-label">史料档案库地域倾向</label>
+                  <div className="region-chip-row">
+                    {REGION_OPTS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`region-chip ${archiveRegion === opt.value ? 'active' : ''}`}
+                        onClick={() => setArchiveRegion(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div
+                className="toggle-row"
+                onClick={() => setUseScifiSparks((v) => !v)}
+                role="switch"
+                aria-checked={useScifiSparks}
+                tabIndex={0}
+              >
+                <div>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                    开启奇思脑洞盲盒（每局限抽 1 次）
+                  </strong>
+                  <span>
+                    前传从多源奇诡故事与异闻异常档案中按 50/50 均衡抽样，代码层预剥外壳后择优缝合进现实历史
+                  </span>
+                </div>
+                <div className={`switch-pill ${useScifiSparks ? 'on' : ''}`} />
+              </div>
+            </>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <div className="field-group">
@@ -246,13 +452,18 @@ export function NewCampaignModal({
             </button>
             <button
               className="btn-primary"
+              disabled={!canStart}
               onClick={() =>
                 onStart({
                   preference,
-                  useRealEventSearch,
-                  useScifiSparks,
+                  useRealEventSearch: isFaithfulModule ? false : useRealEventSearch,
+                  useScifiSparks: isFaithfulModule ? false : useScifiSparks,
                   campaignScope,
                   archiveRegion,
+                  kpDirective: kpDirective.trim(),
+                  moduleOrigin: effectiveOrigin,
+                  moduleMode,
+                  stagedModuleToken: effectiveOrigin === 'upload' ? stagedModule?.token || '' : '',
                   kpModel,
                   kpThoughtLevel,
                   npcModelTier,
@@ -260,7 +471,13 @@ export function NewCampaignModal({
               }
             >
               <Compass size={15} />
-              开始世界演化
+              {sourceTab === 'module'
+                ? moduleMode === 'faithful'
+                  ? '载入原模组开团'
+                  : moduleMode === 'reskin'
+                    ? '换貌重构开团'
+                    : '启动模组前传演化'
+                : '开始世界演化'}
             </button>
           </div>
         </div>

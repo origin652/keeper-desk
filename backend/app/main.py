@@ -43,7 +43,13 @@ from app.novel_generator import (
 )
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
-from mcp_server.archives import pick_random_region_avoiding_recent
+from mcp_server.archives import (
+    extract_module_file_text,
+    pick_random_region_avoiding_recent,
+    read_structured_history,
+    resolve_archive_proxy,
+    sample_free_coc_module_live,
+)
 from mcp_server.excel_sheet import sync_state_to_excel
 from mcp_server.rules.coc7_dice import (
     calculate_luck_cost,
@@ -149,6 +155,7 @@ _compact_inflight: set[str] = set()
 _npc_compact_inflight: set[tuple[str, str]] = set()
 _novel_inflight: set[str] = set()
 _novel_progress: dict[str, dict[str, Any]] = {}
+_staged_modules: dict[str, dict[str, Any]] = {}
 _char_refresh_inflight: set[str] = set()
 _handout_refresh_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
@@ -269,6 +276,15 @@ def _build_style_anchor(meta: dict[str, Any], player_turns: int = 0, act_note: s
     if str(meta.get("campaignScope") or "standard") == "short" and player_turns >= 45:
         extra_clauses.append(
             "5) 紧凑短团软收束：当前已进入短团后程，如调查员已逼近核心真相，不再横生额外支线，顺势推动关键矛盾收束。"
+        )
+    kp_directive = str(meta.get("kpDirective") or "").strip()
+    if kp_directive:
+        extra_clauses.append(
+            f"6) 玩家全局 KP 指令（本局全程严格持续贯彻，勿向玩家复述指令原文）：{kp_directive}"
+        )
+    if str(meta.get("moduleOrigin") or "original") != "original" and str(meta.get("moduleMode") or "") == "faithful":
+        extra_clauses.append(
+            "7) 原汁原味模组保真：本局按原模组忠实带团，涉及细节、房间描述或线索措辞拿不准时可随时调用 `read_source_module` 核对暗仓原稿。"
         )
     if act_note:
         extra_clauses.append(act_note)
@@ -546,13 +562,24 @@ async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> 
                 f"（过往幕次：{chain}）。后续遇到自然叙事大转折或终局尾声时可调用 `start_new_act`；"
                 "若提醒触发但当前阶段平稳无转折，可调用 `reset_act_reminder`。"
             )
+        kp_dir_now = str(meta_now.get("kpDirective") or "").strip()
+        directive_block = (
+            f"\n\n【本局玩家全局 KP 指令（压缩后继续严格贯彻）】\n{kp_dir_now}"
+            if kp_dir_now
+            else ""
+        )
+        source_mod_hint = (
+            "\n（本局基于暗仓参考模组运行，需要核对原模组细节时可随时调用 `read_source_module`。）"
+            if str(meta_now.get("moduleOrigin") or "original") != "original"
+            else ""
+        )
         encounters_md = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
         encounters_block = f"\n\n{encounters_md}" if encounters_md else ""
         reanchor_prompt = (
             "[系统内部指令 · 上下文压缩已完成，切勿向玩家输出剧情]\n"
             "请立刻阅读 `.agents/skills/coc7-kp/SKILL.md`，并调用 `read_kp_memo`、`get_investigator_sheet` 与 `list_handouts`，"
             "将精确的真相档案、延迟情报队列、角色卡、明仓纸质资料以及已见面关键人物交谈脉络重新载入当前视野。"
-            f"{act_summary_block}{encounters_block}{recent_block}\n\n完成后只回复“真值已回捞”。"
+            f"{source_mod_hint}{directive_block}{act_summary_block}{encounters_block}{recent_block}\n\n完成后只回复“真值已回捞”。"
         )
         await acp_mgr.send_prompt(handle, reanchor_prompt, suppress_stream=True, timeout=180)
 
@@ -650,9 +677,57 @@ class CreateCampaignReq(BaseModel):
     useScifiSparks: bool = False
     campaignScope: str = "standard"  # 'short' | 'standard' | 'long'
     archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
+    kpDirective: str = ""            # Optional freeform global KP directive (persists entire campaign)
+    moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free'
+    moduleMode: str = "reskin"       # 'faithful' | 'reskin' | 'evolve'
+    stagedModuleToken: str = ""      # Server-side token returned by /api/modules/extract
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
+
+
+class UpdateDirectiveReq(BaseModel):
+    kpDirective: str = ""
+
+
+@app.post("/api/modules/extract")
+async def stage_uploaded_module(file: UploadFile = File(...)):
+    """Extract text from a user-uploaded module (.pdf/.docx/.md/.txt/.html) into a spoiler-free server-side staging token."""
+    raw_name = Path(file.filename or "module.txt").name
+    ext = Path(raw_name).suffix.lower()
+    if ext not in {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}:
+        raise HTTPException(status_code=400, detail="仅支持 .pdf / .docx / .md / .txt / .html 格式的模组文件")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="上传的文件为空")
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="模组文件不能超过 15 MB")
+    try:
+        text = await asyncio.to_thread(extract_module_file_text, data, raw_name, 80000)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析模组文件失败：{exc}")
+    if len(text.strip()) < 80:
+        raise HTTPException(status_code=400, detail="未能从该文件中提取出足够的有效正文（若为纯扫描图片 PDF 请先 OCR）")
+    token = f"mod-{uuid.uuid4().hex[:10]}"
+    title = Path(raw_name).stem
+    # Keep staged cache bounded
+    if len(_staged_modules) > 12:
+        oldest = next(iter(_staged_modules))
+        _staged_modules.pop(oldest, None)
+    _staged_modules[token] = {"fileName": raw_name, "title": title, "text": text}
+    # Never echo module text back to browser to avoid spoiling the player!
+    return {"ok": True, "token": token, "fileName": raw_name, "title": title, "charCount": len(text)}
+
+
+@app.put("/api/campaigns/{campaign_id}/directive")
+async def update_campaign_directive(campaign_id: str, req: UpdateDirectiveReq):
+    """Update this campaign's optional global KP directive at any time."""
+    db = campaign_mgr.get_db(campaign_id)
+    cleaned = req.kpDirective.strip()[:800]
+    meta = db.update_meta({"kpDirective": cleaned})
+    await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+    return {"saved": True, "kpDirective": cleaned, "meta": meta}
 
 
 @app.get("/api/campaigns")
@@ -733,10 +808,43 @@ async def _run_prequel_background(
     campaign_scope: str = "standard",
     archive_region: str = "any",
     use_scifi_sparks: bool = False,
+    kp_directive: str = "",
+    module_origin: str = "original",
+    module_mode: str = "reskin",
 ) -> None:
     _prequel_inflight.add(campaign_id)
     try:
         db = campaign_mgr.get_db(campaign_id)
+        cdir = campaign_mgr.campaign_dir(campaign_id)
+        origin = module_origin if module_origin in {"original", "upload", "online_free"} else "original"
+        m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
+
+        # If drawing from zero-key online free module pool, fetch & store into dark vault before starting ACP
+        if origin == "online_free":
+            hist = read_structured_history(campaign_mgr.history_file, exclude_campaign_id=campaign_id)
+            excl = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
+            proxy = resolve_archive_proxy(campaign_mgr.history_file)
+            fetched = await asyncio.to_thread(
+                sample_free_coc_module_live,
+                mode=m_mode,
+                exclude_titles=excl,
+                proxy_url=proxy,
+            )
+            if not fetched.get("ok") or not fetched.get("module"):
+                raise RuntimeError(str(fetched.get("error") or "无法从在线免费模组库抽取模组，请检查网络或改用本地导入。"))
+            mod = fetched["module"]
+            header = f"# {mod['title']}\n\n- 来源：{mod.get('source', '')}\n\n---\n\n"
+            (cdir / ".internal" / "source_module.md").write_text(
+                header + str(mod.get("text") or "").strip() + "\n",
+                encoding="utf-8",
+            )
+            db.update_meta(
+                {
+                    "sourceModuleTitle": str(mod.get("title") or ""),
+                    "sourceModuleKey": str(mod.get("internalKey") or mod.get("title") or ""),
+                }
+            )
+
         handle = await _ensure_campaign_session(campaign_id)
 
         # Apply user's selected KP model and thinking level BEFORE prequel evolution starts!
@@ -798,34 +906,91 @@ async def _run_prequel_background(
             )
 
         pref_clause = f"玩家给出的方向偏好：「{preference}」" if preference else "玩家未指定偏好，请自由构思。"
-        if use_scifi_sparks:
+        clean_directive = str(kp_directive or "").strip()
+        directive_clause = (
+            f"【玩家本局全局 KP 指令（创世与后续全团均须严格贯彻，勿向玩家复述原文）】：{clean_directive}"
+            if clean_directive
+            else ""
+        )
+        directive_line = f"- {directive_clause}\n" if directive_clause else ""
+
+        if use_scifi_sparks and not (origin != "original" and m_mode == "faithful"):
             spark_merge_rule = (
-                "本局为长篇沙盒：默认提炼 1 个核心机制，仅当抽中 2 个底层逻辑天然互补、兼容性极高的点子时才可审慎融合（没有合适组合绝不硬缝）"
+                "本局为长篇沙盒：默认提炼 1 个核心机制，仅当抽中 2 个底层逻辑天然互补、兼容性极高的内核时才可审慎融合（没有合适组合绝不硬缝）"
                 if scope == "long"
-                else "本局最多只提炼 1 个最凝练的核心点子（绝不硬凑多个不搭的异常机制）"
+                else "本局最多只提炼 1 个最凝练的核心内核（绝不硬凑多个不搭的异常机制）"
             )
             spark_clause = (
-                f"玩家已开启【掺入科幻脑洞盲盒】：请调用 `sample_scifi_sparks(count=..., topic_hint=...)`（`count` 1~6 由你自由决定，**但本局仅可调用 1 次**）。"
-                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，也严禁照抄原故事人名或未来太空外壳；{spark_merge_rule}，将其“去科幻壳”降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
+                f"玩家已开启【奇思脑洞盲盒】：请调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按 50/50 均衡分层抽样并预剥外壳，**本局仅可调用 1 次**）。"
+                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，更严禁照搬任何现代收容组织、编号等级、未来太空外壳或原故事人名；{spark_merge_rule}，将其彻底去壳降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
             )
         else:
-            spark_clause = "玩家本局未开启科幻脑洞盲盒，请勿调用 `sample_scifi_sparks`，直接独立构思克苏鲁超自然核心即可。"
+            spark_clause = "本局未开启奇思脑洞盲盒，请勿调用 `sample_scifi_sparks`。"
 
-        # Session #1 (disposable prequel session): research + worldbuilding + core NPC prequel evolution + archive to SQLite
-        prequel_prompt = (
-            "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
-            "现在开始【静默创世与前传演化】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
-            f"- {pref_clause}\n"
-            f"- {scope_clause}\n"
-            f"- {real_clause}\n"
-            f"- {spark_clause}\n"
-            "请按以下流程静默完成前传准备并落盘：\n"
-            "1. 调用 `read_play_history()` 检查过往四维避重记录，主动避开最近已用过的时空、行业舞台、异常机制与矛盾骨架。\n"
-            "2. 确定具体舞台、年代通讯条件与严格咬合的双层真相（`truth_archive` 必须显式写清【世俗表象与人类隐瞒】与【不可归约的超自然核心】）。\n"
-            "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
-            "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
-            "全部落盘完成后，只回复“前传归档完成”即可。"
-        )
+        # Session #1 (disposable prequel session) — branches cleanly for Original vs 3 Module Modes
+        if origin != "original" and m_mode == "faithful":
+            prequel_prompt = (
+                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`。\n\n"
+                "现在开始【已有模组 · 原汁原味模式建档】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                f"- {pref_clause}\n"
+                f"{directive_line}"
+                "- **严格遵守「原汁原味」原则**：\n"
+                "  1. 先调用 `read_source_module(offset=0, limit=8000)` 通读本局暗仓参考模组全文（若 `hasMore=True`，请按 `nextOffset` 分段读完）；\n"
+                "  2. 除了自然翻译/本地化为地道中文、并将数值/技能检定无缝适配为 CoC 7e 规则外，**严禁改动原模组的时代、地点、人名、核心真相、事件链与人物立场**；\n"
+                "  3. **无需跑蝴蝶效应式前传改写**（不要调用 `consult_core_npc(..., mode='prequel')` 篡改原剧本开局状态），直接调用 `register_core_npc` 忠实登记原模组中的核心人物档案、贴合其身份年代的 `voice_profile` 与开局初始第一人称记忆/计划；\n"
+                "  4. 若原模组带有开局即应交给玩家的公开背景文档/信件，可在正式开演后再发，或先将原模组完整脉络、关键场景细节、全部线索与双层真相写入 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)`（正篇带团时若需核对细枝末节，可随时再调用 `read_source_module` 回查原稿）；\n"
+                "  5. 调用 `update_campaign_meta(...)` 填好中文译名标题、原模组时代、地点、起始游戏时间、天气、贴合原模组时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 记录本局摘要以防未来重复抽取。\n"
+                "全部落盘完成后，只回复“前传归档完成”即可。"
+            )
+        elif origin != "original" and m_mode == "reskin":
+            prequel_prompt = (
+                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+                "现在开始【已有模组 · 换貌微调模式建档】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                f"- {pref_clause}\n"
+                f"{directive_line}"
+                f"- {scope_clause}\n"
+                f"- {real_clause}\n"
+                f"- {spark_clause}\n"
+                "请按以下流程完成换貌重构并落盘：\n"
+                "1. 调用 `read_play_history()` 检查避重记录，并调用 `read_source_module(offset=0, limit=8000)`（若 `hasMore=True` 分段读完）吃透参考模组的核心谜题骨架、线索链、人物张力与超自然核心。\n"
+                "2. **保留原模组的核心诡计骨架与真相机制，彻底更换时代、地点、人名与外壳面貌**，并结合真实历史档案重新锚定 90% 现实底座：\n"
+                "   - **硬性文化肌理对齐原则（严禁生搬硬套）**：新选的时代、地域、宗教信仰、行业制度与社会肌理必须与原模组骨架**天然严丝合缝**；若原模组具有强烈欧美宗教/殖民/特定机构底色，应在同文化圈内更换恰当的时代与地域，**绝不强行嫁接到文化肌理对不上的地区（例如硬把欧美教区模组生搬到中国民国）**；仅当底层机制具有普适性且能自然严丝合缝落地时，才可跨文化移栽。\n"
+                "3. 按换貌后的新人物表调用 `register_core_npc` 登记核心角色档案、专属 `voice_profile` 与初始第一人称记忆（保持原模组核心冲突清晰，不破坏原谜题结构）。\n"
+                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘换貌后的双层真相与开局现状；调用 `update_campaign_meta(...)` 填好全新标题、时代、地点、起始游戏时间、天气、贴合新舞台的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 记录四维避重标签。\n"
+                "全部落盘完成后，只回复“前传归档完成”即可。"
+            )
+        elif origin != "original" and m_mode == "evolve":
+            prequel_prompt = (
+                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+                "现在开始【已有模组 · 自由推演演化模式】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                f"- {pref_clause}\n"
+                f"{directive_line}"
+                f"- {scope_clause}\n"
+                f"- {real_clause}\n"
+                f"- {spark_clause}\n"
+                "请按以下流程以参考模组为初始种子开展自由前传演化并落盘：\n"
+                "1. 调用 `read_play_history()` 检查避重记录，并调用 `read_source_module(offset=0, limit=8000)`（若 `hasMore=True` 分段读完）吸收参考模组的设定、角色关系与暗流。\n"
+                "2. **最高自由度改编（允许但不强制）**：你可以把原模组剧本和角色直接作为前传起点，也可以按需更换地名、人名、时代，甚至在结合真实史料或脑洞盲盒时调整、替换原模组的部分点子（前提是舞台文化肌理自然自洽；原设定若已足够精彩则无需硬改）。\n"
+                "3. **启动真正的多智能体前传自治演化**：调用 `register_core_npc` 登记各位核心角色与初始第一人称记忆后，必须调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 让角色们在物理隔离通道里按各自本性与有限视野自由推演 2~4 拍碰撞，由你客观结算意料之外的蝴蝶效应、现实痕迹与自然浮现的调查员切入裂口。\n"
+                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘演化定稿后的前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、贴合舞台的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 写入四维避重标签。\n"
+                "全部落盘完成后，只回复“前传归档完成”即可。"
+            )
+        else:
+            prequel_prompt = (
+                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+                "现在开始【静默创世与前传演化】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                f"- {pref_clause}\n"
+                f"{directive_line}"
+                f"- {scope_clause}\n"
+                f"- {real_clause}\n"
+                f"- {spark_clause}\n"
+                "请按以下流程静默完成前传准备并落盘：\n"
+                "1. 调用 `read_play_history()` 检查过往四维避重记录，主动避开最近已用过的时空、行业舞台、异常机制与矛盾骨架。\n"
+                "2. 确定具体舞台、年代通讯条件与严格咬合的双层真相（`truth_archive` 必须显式写清【世俗表象与人类隐瞒】与【不可归约的超自然核心】）。\n"
+                "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
+                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
+                "全部落盘完成后，只回复“前传归档完成”即可。"
+            )
 
         # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
         # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
@@ -857,9 +1022,15 @@ async def _run_prequel_background(
                 pass
         fresh_handle.is_fresh_session = False
 
+        brief_dir_note = (
+            f"\n（本局玩家全局 KP 指令，请暗中记入执业准则并体现在车卡与后续带团中，勿向玩家复述原文：{clean_directive}）\n"
+            if clean_directive
+            else ""
+        )
         briefing_prompt = (
             "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并调用 `read_kp_memo` 恢复本局已落盘的前传真相、现场现状与核心角色名册。\n"
-            "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。\n"
+            "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。"
+            f"{brief_dir_note}\n"
             "现在请直接向刚入局的玩家输出：\n"
             "1. 一段克制平实、有真实年代质感的无剧透开局背景简报（时代、地点、气候与把调查员卷入其中的自然契机）；\n"
             "2. 结合本局表层舞台与开局处境，给出简短无剧透的【车卡参考与入局边界】：若本局开局处境对调查员的在场身份前提、随身携带范围或外部联络存在客观限制，务必在车卡前如实说清（导入老卡时说明暂不便随身的大件可先归入「存放他处」），无特殊限制则简略带过；顺带提供若干贴合表层舞台的职业方向软建议（不锁死，亦完全欢迎自由车卡或导入已有 `.xlsx` 车卡）；\n"
@@ -908,27 +1079,52 @@ async def _run_prequel_background(
 
 @app.post("/api/campaigns")
 async def create_campaign(req: CreateCampaignReq):
+    origin = req.moduleOrigin if req.moduleOrigin in {"original", "upload", "online_free"} else "original"
+    m_mode = req.moduleMode if req.moduleMode in {"faithful", "reskin", "evolve"} else "reskin"
+    src_title = ""
+    src_text = ""
+    src_key = ""
+    if origin == "upload":
+        staged = _staged_modules.pop(req.stagedModuleToken.strip(), None)
+        if not staged:
+            raise HTTPException(status_code=400, detail="请先上传并解析本地模组文件（或重新上传后再建团）")
+        src_title = str(staged.get("title") or "")
+        src_text = str(staged.get("text") or "")
+        src_key = f"upload:{staged.get('fileName') or src_title}"
+
+    effective_use_real = False if (origin != "original" and m_mode == "faithful") else req.useRealEventSearch
+    effective_use_sparks = False if (origin != "original" and m_mode == "faithful") else req.useScifiSparks
+
     meta = campaign_mgr.create_campaign(
         preference=req.preference,
-        use_real_event_search=req.useRealEventSearch,
+        use_real_event_search=effective_use_real,
         kp_model=req.kpModel,
         kp_thought_level=req.kpThoughtLevel,
         npc_model_tier=req.npcModelTier,
         campaign_scope=req.campaignScope,
         archive_region=req.archiveRegion,
-        use_scifi_sparks=req.useScifiSparks,
+        use_scifi_sparks=effective_use_sparks,
+        kp_directive=req.kpDirective,
+        module_origin=origin,
+        module_mode=m_mode if origin != "original" else "",
+        source_module_title=src_title,
+        source_module_text=src_text,
+        source_module_key=src_key,
     )
     asyncio.create_task(
         _run_prequel_background(
             meta["id"],
             req.preference,
-            req.useRealEventSearch,
+            effective_use_real,
             req.kpModel,
             req.kpThoughtLevel,
             req.npcModelTier,
             req.campaignScope,
             req.archiveRegion,
-            req.useScifiSparks,
+            effective_use_sparks,
+            req.kpDirective,
+            origin,
+            m_mode,
         )
     )
     return {"campaign": meta}

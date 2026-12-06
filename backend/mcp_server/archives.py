@@ -12,10 +12,13 @@ Never forces fixed topic keywords—KP chooses queries freely and may always sup
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import random
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -428,7 +431,8 @@ _STORY_LEAD_OK_RE = re.compile(
 _STORY_LEAD_BAD_RE = re.compile(
     r"(comic\s+book|crossover\s+storyline|limited\s+series|is\s+a\s+\d{4}\s+.*film|"
     r"television\s+episode|statistical\s+hypothesis|probability\s+distribution|research\s+design|"
-    r"short\s+story\s+collection|collection\s+of\s+(?:science\s+fiction|short)\s+stories|is\s+an?\s+anthology)",
+    r"short\s+story\s+collection|collection\s+of\s+(?:science\s+fiction|short)\s+stories|"
+    r"\b(?:anthology|compilation)\s+(?:edited|of|by)\b|\bfantasy\s+anthology\b|is\s+an?\s+anthology)",
     re.IGNORECASE,
 )
 
@@ -444,16 +448,123 @@ def _is_valid_scifi_story(title: str, full_extract: str) -> bool:
     return bool(_STORY_LEAD_OK_RE.search(lead))
 
 
+def split_balanced_counts(total: int) -> tuple[int, int]:
+    """Split `total` evenly across two spark pools; for odd numbers, assign the extra 1 via unbiased 50/50 coin flip."""
+    n = max(1, int(total))
+    half = n // 2
+    if n % 2 == 0:
+        return half, half
+    if random.choice((True, False)):
+        return half + 1, half
+    return half, half + 1
+
+
+_ANOMALY_BAD_RE = re.compile(
+    r"(this\s+page\s+doesn'?t\s+exist|access\s+denied|joke\s+entry|"
+    r"narrative\s+layer|pataphysics|swann\s+entity|meta-?narrative)",
+    re.IGNORECASE,
+)
+_ANOMALY_ID_RE = re.compile(r"\bSCP-\d+(?:-[A-Z0-9]+)?\b", re.IGNORECASE)
+_ANOMALY_ORG_RE = re.compile(
+    r"\b(?:the\s+)?(?:SCP\s+)?Foundation\b|\bSite-\d+\b|\bArea-\d+\b|"
+    r"\bMTF\s+[A-Za-z0-9\-]+\b|\bMobile\s+Task\s+Force\b|\bD-Class\b|\bClass-D\b|"
+    r"\bO5(?:\s+Council)?\b|\b(?:amnestics?|class-[A-F]\s+amnestics?)\b",
+    re.IGNORECASE,
+)
+_ANOMALY_REDACT_RE = re.compile(r"\[(?:REDACTED|DATA\s+EXPUNGED|EXPUNGED)\]|█{2,}", re.IGNORECASE)
+
+
+def _strip_anomaly_shell(page_html: str, max_len: int = 440) -> str:
+    """Extract ONLY the core phenomenon description and strip all modern containment/organization shell."""
+    m_pc = re.search(r'id="page-content"([\s\S]*?)<div class="page-tags"', page_html)
+    raw_block = m_pc.group(1) if m_pc else page_html
+    # Remove script/style/rating bars/image caption boxes
+    raw_block = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", raw_block, flags=re.I)
+    raw_block = re.sub(r'<div class="page-rate-widget-box"[\s\S]*?</div>', " ", raw_block, flags=re.I)
+    raw_block = re.sub(r'<div class="scp-image-block[\s\S]*?</div>\s*</div>', " ", raw_block, flags=re.I)
+    text = html.unescape(_HTML_TAG_RE.sub(" ", raw_block))
+    text = _WS_RE.sub(" ", text).strip()
+    if len(text) < 260 or _ANOMALY_BAD_RE.search(text[:900]):
+        return ""
+
+    # Jump straight to Description: (skipping Item #, Object Class, Special Containment Procedures)
+    m_desc = re.search(r"\bDescription\s*:\s*", text, re.IGNORECASE)
+    if not m_desc:
+        return ""
+    desc = text[m_desc.end() :].strip()
+    # Stop before Addendum / Incident / Experiment Log / Footnotes
+    m_stop = re.search(
+        r"\b(?:Addendum|Incident\s+Report|Experiment\s+Log|Interview\s+Log|Discovery\s+Log|Footnotes?)\b",
+        desc,
+        re.IGNORECASE,
+    )
+    if m_stop and m_stop.start() >= 140:
+        desc = desc[: m_stop.start()].strip()
+
+    # Strip all SCP branding, containment orgs, and redaction clutter at code layer
+    desc = _ANOMALY_ID_RE.sub("该异常存在", desc)
+    desc = _ANOMALY_ORG_RE.sub("调查者", desc)
+    desc = _ANOMALY_REDACT_RE.sub("（不明）", desc)
+    desc = _WS_RE.sub(" ", desc).strip()
+    if len(desc) < 120:
+        return ""
+    return clean_text(desc, max_len=max_len)
+
+
+def _fetch_anomaly_sparks(
+    client: httpx.Client,
+    target_n: int,
+    excluded: set[str],
+) -> list[dict[str, str]]:
+    """Sample `target_n` random de-shelled anomaly descriptions from open CC anomaly archive (zero key)."""
+    if target_n <= 0:
+        return []
+    results: list[dict[str, str]] = []
+    tried: set[int] = set()
+    max_attempts = max(6, target_n * 4)
+    for _ in range(max_attempts):
+        if len(results) >= target_n:
+            break
+        num = random.randint(2, 5999)
+        if num in tried:
+            continue
+        tried.add(num)
+        key = f"anom:{num:03d}"
+        if _norm_title(key) in excluded:
+            continue
+        slug = f"scp-{num:03d}"
+        try:
+            r = client.get(f"https://scp-wiki.wikidot.com/{slug}", follow_redirects=True)
+            if r.status_code != 200:
+                continue
+            desc = _strip_anomaly_shell(r.text, max_len=440)
+            if not desc:
+                continue
+            results.append(
+                {
+                    "title": f"异闻异常内核 #{len(results) + 1}",
+                    "internalKey": key,
+                    "source": "异闻异常档案（已预剥外壳）",
+                    "url": "",
+                    "plot": desc,
+                }
+            )
+        except Exception:
+            continue
+    return results
+
+
 def sample_scifi_sparks_live(
-    count: int = 3,
+    count: int = 6,
     topic_hint: str = "",
     exclude_titles: set[str] | None = None,
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
-    """Draw `count` (1..6) random obscure sci-fi / weird short-story plot summaries from Wikipedia (no API key)."""
+    """Draw `count` (1..6) balanced inspiration sparks: 50/50 split between obscure sci-fi short stories and de-shelled anomaly kernels (no API key)."""
     target_n = max(1, min(6, int(count)))
     hint = str(topic_hint or "").strip()
     excluded = {_norm_title(t) for t in (exclude_titles or set()) if t}
+    scifi_quota, anomaly_quota = split_balanced_counts(target_n)
     use_zh = bool(hint and _CJK_RE.search(hint))
     host = "zh.wikipedia.org" if use_zh else "en.wikipedia.org"
 
@@ -465,7 +576,9 @@ def sample_scifi_sparks_live(
         search_q = f"{base_q} {hint}" if hint else base_q
         offset = random.randint(0, 60) if hint else random.randint(0, 1400)
 
-    def _run(client: httpx.Client) -> list[dict[str, str]]:
+    def _fetch_scifi(client: httpx.Client, want: int) -> list[dict[str, str]]:
+        if want <= 0:
+            return []
         # Pull from two independent random offsets to prevent single-author clustering in Wikipedia deepcat results
         if hint or use_zh:
             offsets = [offset]
@@ -476,7 +589,7 @@ def sample_scifi_sparks_live(
 
         hits: list[dict[str, Any]] = []
         seen_pids: set[int] = set()
-        per_batch = min(20, max(10, target_n * 3))
+        per_batch = min(20, max(10, want * 3))
         for off in offsets:
             r = client.get(
                 f"https://{host}/w/api.php",
@@ -496,7 +609,7 @@ def sample_scifi_sparks_live(
                     seen_pids.add(pid)
                     hits.append(h)
 
-        if len(hits) < target_n and offsets[0] > 0:
+        if len(hits) < want and offsets[0] > 0:
             r = client.get(
                 f"https://{host}/w/api.php",
                 params={
@@ -527,7 +640,7 @@ def sample_scifi_sparks_live(
         random.shuffle(candidates)
         results: list[dict[str, str]] = []
         for h in candidates:
-            if len(results) >= target_n:
+            if len(results) >= want:
                 break
             pid = str(h["pageid"])
             r2 = client.get(
@@ -555,41 +668,294 @@ def sample_scifi_sparks_live(
             results.append(
                 {
                     "title": title,
-                    "source": "ZH Wikipedia 科幻库" if use_zh else "EN Wikipedia Sci-Fi Short Stories",
+                    "internalKey": title,
+                    "source": "ZH Wikipedia 科幻短篇" if use_zh else "EN Wikipedia Sci-Fi Short Stories",
                     "url": f"https://{host}/wiki/{title.replace(' ', '_')}",
                     "plot": plot,
                 }
             )
         return results
 
-    sparks: list[dict[str, str]] = []
-    err_msg = ""
-    try:
-        with _make_client(proxy_url, timeout=10.0) as client:
-            sparks = _run(client)
-    except Exception as exc:
-        if proxy_url:
+    def _run_both(p_url: str | None) -> tuple[list[dict[str, str]], list[dict[str, str]], list[str]]:
+        scifi_out: list[dict[str, str]] = []
+        anom_out: list[dict[str, str]] = []
+        errs: list[str] = []
+
+        def _do_scifi() -> list[dict[str, str]]:
+            with _make_client(p_url, timeout=10.0) as c:
+                return _fetch_scifi(c, scifi_quota)
+
+        def _do_anom() -> list[dict[str, str]]:
+            with _make_client(p_url, timeout=10.0) as c:
+                return _fetch_anomaly_sparks(c, anomaly_quota, excluded)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sf = pool.submit(_do_scifi)
+            f_an = pool.submit(_do_anom)
             try:
-                with _make_client(None, timeout=8.0) as client:
-                    sparks = _run(client)
-            except Exception as exc2:
-                err_msg = f"{type(exc2).__name__}"
-        else:
-            err_msg = f"{type(exc).__name__}"
+                scifi_out = f_sf.result()
+            except Exception as exc:
+                errs.append(f"scifi:{type(exc).__name__}")
+            try:
+                anom_out = f_an.result()
+            except Exception as exc:
+                errs.append(f"anomaly:{type(exc).__name__}")
+
+        # Cross-backfill if one pool returned short due to transient network error
+        deficit = target_n - (len(scifi_out) + len(anom_out))
+        if deficit > 0:
+            if len(scifi_out) < scifi_quota and anomaly_quota > 0:
+                try:
+                    used_anom = excluded | {_norm_title(x.get("internalKey", "")) for x in anom_out}
+                    with _make_client(p_url, timeout=8.0) as c:
+                        anom_out.extend(_fetch_anomaly_sparks(c, deficit, used_anom))
+                except Exception:
+                    pass
+            elif len(anom_out) < anomaly_quota and scifi_quota > 0:
+                try:
+                    used_sf = excluded | {_norm_title(x.get("title", "")) for x in scifi_out}
+                    with _make_client(p_url, timeout=8.0) as c:
+                        extra = _fetch_scifi(c, deficit)
+                        scifi_out.extend([x for x in extra if _norm_title(x.get("title", "")) not in used_sf][:deficit])
+                except Exception:
+                    pass
+        return scifi_out, anom_out, errs
+
+    scifi_items, anomaly_items, errors = _run_both(proxy_url)
+    if not scifi_items and not anomaly_items and proxy_url:
+        scifi_items, anomaly_items, errors = _run_both(None)
+
+    sparks = scifi_items + anomaly_items
+    random.shuffle(sparks)
+    err_msg = "; ".join(errors) if (not sparks and errors) else ""
 
     return {
         "allowed": True,
         "requestedCount": target_n,
         "count": len(sparks),
+        "splitSummary": {
+            "requestedScifi": scifi_quota,
+            "requestedAnomaly": anomaly_quota,
+            "scifi": len(scifi_items),
+            "anomaly": len(anomaly_items),
+        },
         "topicHint": hint,
         "sparks": sparks,
         "error": err_msg,
         "guidance": (
-            "本局科幻脑洞盲盒已抽取完毕（限 1 次）。多抽几篇仅用于扩大挑选面，严禁为了“不浪费”把抽到的多篇硬凑在一起，"
-            "更严禁照抄原故事的未来/太空外壳或人名：短团与标准团最多只取 1 个核心点子“去科幻壳”降维缝合；"
-            "仅长篇沙盒在两项点子逻辑天然互补时才可合并最多 2 个（没有合适组合绝不硬缝）；若均不契合请直接全部舍弃。"
+            "本局奇思脑洞盲盒已按均衡比例抽取完毕（限 1 次）。多抽几篇仅用于扩大挑选面，严禁为了“不浪费”把多篇硬凑在一起，"
+            "更严禁照搬任何现代收容组织、编号等级、未来科技或太空外壳与原人名：将其彻底“去壳”还原为该历史时代里尚未被命名的野生未知异象。"
+            "短团与标准团最多只取 1 个核心内核融入真实历史；仅长篇沙盒在两项内核底层逻辑天然互补时才可合并最多 2 个（没有合适组合绝不硬缝）；若均不契合请直接全部舍弃。"
         ),
     }
+
+
+# =========================================================================
+# Existing CoC Module File Extraction & Zero-Key Free Scenario Pool
+# =========================================================================
+
+def extract_module_file_text(
+    file_bytes: bytes,
+    file_name: str,
+    max_chars: int = 80000,
+) -> str:
+    """Extract clean plain/markdown text from user-uploaded .pdf, .docx, .md, .txt, or .html module files."""
+    ext = Path(str(file_name or "")).suffix.lower()
+    text = ""
+    if ext == ".pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages: list[str] = []
+        for page in reader.pages:
+            try:
+                pt = page.extract_text() or ""
+                if pt.strip():
+                    pages.append(pt.strip())
+            except Exception:
+                continue
+        text = "\n\n".join(pages)
+    elif ext == ".docx":
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        paras: list[str] = []
+        for p in root.findall(".//w:p", ns):
+            runs = [t.text for t in p.findall(".//w:t", ns) if t.text]
+            line = "".join(runs).strip()
+            if line:
+                paras.append(line)
+        text = "\n\n".join(paras)
+    else:
+        for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+            try:
+                text = file_bytes.decode(enc)
+                break
+            except Exception:
+                continue
+        if ext in (".html", ".htm"):
+            text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+
+    # Normalize excessive blank lines while preserving paragraph breaks
+    text = re.sub(r"\r\n?", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "\n\n……（原文过长，后段已截断）"
+    return text
+
+
+_FAIRFIELD_NAV_SLUGS = {
+    "/contact",
+    "/organizations",
+    "/items",
+    "/places",
+    "/timeline",
+    "/pro-fiction",
+    "/green-boxes",
+    "/handouts",
+    "/pregens",
+    "/links",
+    "/start",
+    "/join",
+    "/forum",
+    "/search",
+    "/agents",
+    "/threats",
+    "/tomes",
+    "/rituals",
+    "/scenarios",
+    "/shotgun-scenarios",
+    "/system:list-all-pages",
+}
+
+
+def _fetch_reckoning_one_page_module(
+    client: httpx.Client,
+    excluded: set[str],
+) -> dict[str, Any] | None:
+    """Draw 1 random free pure-CoC One-Page Scenario PDF from Reckoning of the Dead."""
+    r = client.get("https://reckoningofthedead.wordpress.com/one-page-scenarios/", follow_redirects=True)
+    r.raise_for_status()
+    pdf_urls = list(dict.fromkeys(re.findall(r'href="(https?://[^"]+\.pdf)"', r.text, re.I)))
+    if not pdf_urls:
+        return None
+    random.shuffle(pdf_urls)
+    for url in pdf_urls[:12]:
+        stem = Path(url.split("?")[0]).stem
+        pretty_title = re.sub(r"[-_]+", " ", stem).strip().title()
+        if _norm_title(pretty_title) in excluded or _norm_title(f"mod:{stem}") in excluded:
+            continue
+        try:
+            rp = client.get(url, follow_redirects=True)
+            if rp.status_code != 200 or len(rp.content) < 1000:
+                continue
+            text = extract_module_file_text(rp.content, f"{stem}.pdf", max_chars=24000)
+            if len(text) < 350:
+                continue
+            return {
+                "title": pretty_title,
+                "internalKey": f"mod:reckoning:{stem}",
+                "source": "Reckoning of the Dead (Free CoC One-Page Scenario)",
+                "url": url,
+                "text": text,
+                "charCount": len(text),
+            }
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_fairfield_shotgun_module(
+    client: httpx.Client,
+    excluded: set[str],
+) -> dict[str, Any] | None:
+    """Draw 1 random free complete Lovecraftian investigation scenario from Fairfield Project Shotgun Scenarios."""
+    r = client.get("https://fairfieldproject.wikidot.com/shotgun-scenarios", follow_redirects=True)
+    r.raise_for_status()
+    m_pc = re.search(r'id="page-content"([\s\S]*?)<div class="page-tags"', r.text)
+    pc = m_pc.group(1) if m_pc else r.text
+    raw_links = re.findall(r'<a[^>]+href="(/[a-z0-9][a-z0-9\-]{2,})"[^>]*>([^<]{2,90})</a>', pc, re.I)
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for slug, label in raw_links:
+        low = slug.lower()
+        if low in seen or low in _FAIRFIELD_NAV_SLUGS or low.startswith(("/shotgun-", "/system:", "/nav:", "/forum")):
+            continue
+        title = clean_text(label, max_len=100)
+        if not title or _norm_title(title) in excluded or _norm_title(f"mod:shotgun:{low}") in excluded:
+            continue
+        seen.add(low)
+        candidates.append((slug, title))
+
+    random.shuffle(candidates)
+    for slug, title in candidates[:12]:
+        try:
+            rs = client.get(f"https://fairfieldproject.wikidot.com{slug}", follow_redirects=True)
+            if rs.status_code != 200:
+                continue
+            m2 = re.search(r'id="page-content"([\s\S]*?)<div class="page-tags"', rs.text)
+            block = m2.group(1) if m2 else rs.text
+            block = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", block, flags=re.I)
+            block = re.sub(r"</(p|div|li|h[1-6]|tr|br)>", "\n", block, flags=re.I)
+            text = html.unescape(_HTML_TAG_RE.sub(" ", block))
+            text = re.sub(r"[ \t]+", " ", text)
+            text = re.sub(r"\n{3,}", "\n\n", text).strip()
+            if len(text) < 1200:
+                continue
+            return {
+                "title": title,
+                "internalKey": f"mod:shotgun:{slug.lower()}",
+                "source": "Fairfield Project Shotgun Scenarios (Free Lovecraftian Investigation)",
+                "url": f"https://fairfieldproject.wikidot.com{slug}",
+                "text": text[:30000],
+                "charCount": len(text[:30000]),
+            }
+        except Exception:
+            continue
+    return None
+
+
+def sample_free_coc_module_live(
+    mode: str = "faithful",
+    exclude_titles: set[str] | None = None,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch 1 complete zero-key free CoC/Lovecraftian scenario.
+
+    - `mode == "faithful"`: prioritizes pure CoC One-Page Scenarios (Reckoning of the Dead, 73 scenarios) first.
+    - `mode in ("reskin", "evolve")`: draws across both Reckoning of the Dead and Fairfield Shotgun Scenarios (670+ total).
+    """
+    excluded = {_norm_title(t) for t in (exclude_titles or set()) if t}
+    m = (mode or "faithful").strip().lower()
+
+    if m == "faithful":
+        order = [_fetch_reckoning_one_page_module, _fetch_fairfield_shotgun_module]
+    else:
+        # Weighted slightly toward the larger 600+ pool while keeping classic CoC well-represented
+        order = (
+            [_fetch_fairfield_shotgun_module, _fetch_reckoning_one_page_module]
+            if random.random() < 0.65
+            else [_fetch_reckoning_one_page_module, _fetch_fairfield_shotgun_module]
+        )
+
+    def _try(p_url: str | None) -> dict[str, Any] | None:
+        with _make_client(p_url, timeout=14.0) as client:
+            for fn in order:
+                try:
+                    res = fn(client, excluded)
+                    if res:
+                        return res
+                except Exception:
+                    continue
+        return None
+
+    picked = _try(proxy_url)
+    if not picked and proxy_url:
+        picked = _try(None)
+    if not picked:
+        return {"ok": False, "error": "未能从免费公开模组源获取有效模组，请检查网络或改用本地导入。"}
+    return {"ok": True, "module": picked}
 
 
 # =========================================================================

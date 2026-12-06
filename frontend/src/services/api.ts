@@ -260,7 +260,11 @@ export const api = {
     npcModelTier = 'inherit',
     campaignScope: 'short' | 'standard' | 'long' = 'standard',
     archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any',
-    useScifiSparks = false
+    useScifiSparks = false,
+    kpDirective = '',
+    moduleOrigin: 'original' | 'upload' | 'online_free' = 'original',
+    moduleMode: 'faithful' | 'reskin' | 'evolve' = 'reskin',
+    stagedModuleToken = ''
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -273,8 +277,47 @@ export const api = {
         campaignScope,
         archiveRegion,
         useScifiSparks,
+        kpDirective,
+        moduleOrigin,
+        moduleMode,
+        stagedModuleToken,
       }),
     }),
+
+  extractModuleFile: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch(apiUrl('/api/modules/extract'), {
+      method: 'POST',
+      body: fd,
+    })
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { detail?: string }
+        if (j.detail) detail = j.detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+    return (await res.json()) as {
+      ok: boolean
+      token: string
+      fileName: string
+      title: string
+      charCount: number
+    }
+  },
+
+  updateDirective: (id: string, kpDirective: string) =>
+    apiJson<{ saved: boolean; kpDirective: string; meta: CampaignSummary }>(
+      `/api/campaigns/${id}/directive`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ kpDirective }),
+      }
+    ),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),
 
   sendMessage: (

@@ -19,6 +19,7 @@ import {
   BookOpen,
   ChevronDown,
   Feather,
+  ScrollText,
   X,
   Cloud,
   CloudOff,
@@ -167,6 +168,9 @@ export function App() {
   const [novelGenerating, setNovelGenerating] = useState(false)
   const [novelProgress, setNovelProgress] = useState<NovelProgress | null>(null)
   const [lastReadyNovelId, setLastReadyNovelId] = useState<string | null>(null)
+  const [directiveModalOpen, setDirectiveModalOpen] = useState(false)
+  const [directiveDraft, setDirectiveDraft] = useState('')
+  const [savingDirective, setSavingDirective] = useState(false)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -1234,7 +1238,11 @@ export function App() {
           opts.npcModelTier,
           opts.campaignScope,
           opts.archiveRegion,
-          opts.useScifiSparks
+          opts.useScifiSparks,
+          opts.kpDirective,
+          opts.moduleOrigin,
+          opts.moduleMode,
+          opts.stagedModuleToken
         )
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])
@@ -1885,6 +1893,23 @@ export function App() {
               </>
             )}
 
+            {isLiveCampaign && (
+              <button
+                className={`ghost-top-btn ${directiveModalOpen ? 'active' : ''}`}
+                onClick={() => {
+                  setDirectiveDraft(activeCampaign.kpDirective ?? '')
+                  setDirectiveModalOpen(true)
+                }}
+                title="查看或修改本局全局 KP 指令（无预设，自由定制带团准则）"
+              >
+                <ScrollText size={14} />
+                <span>KP 指令</span>
+                {Boolean(activeCampaign.kpDirective?.trim()) && (
+                  <span className="directive-active-dot" />
+                )}
+              </button>
+            )}
+
             {isLiveCampaign && activeCampaign.status === 'archived' && (
               <button
                 className={`ghost-top-btn novel-top-btn ${novelModalOpen ? 'active' : ''}`}
@@ -2424,6 +2449,77 @@ export function App() {
         }}
         onToast={showToast}
       />
+
+      {directiveModalOpen && (
+        <div className="modal-backdrop" onClick={() => setDirectiveModalOpen(false)}>
+          <div
+            className="modal-card animate-entry"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="modal-header">
+              <div>
+                <div className="modal-kicker">GLOBAL KP DIRECTIVE · 全局指令</div>
+                <h2 className="modal-title">本局全局 KP 指令</h2>
+              </div>
+              <button className="icon-btn" onClick={() => setDirectiveModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field-group">
+                <label className="field-label">
+                  留空则按默认 CoC 7e 规则带团；填写后将持续作用于本局每一轮与上下文压缩回捞
+                </label>
+                <textarea
+                  className="field-input field-textarea"
+                  rows={5}
+                  maxLength={800}
+                  placeholder="输入希望本局 KP 全程遵守的特别指令…"
+                  value={directiveDraft}
+                  onChange={(e) => setDirectiveDraft(e.target.value)}
+                />
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'right' }}>
+                  {directiveDraft.length} / 800
+                </span>
+              </div>
+              <div className="modal-actions-row">
+                <button
+                  className="btn-ghost"
+                  onClick={() => setDirectiveModalOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  className="btn-primary"
+                  disabled={savingDirective}
+                  onClick={async () => {
+                    if (!activeCampaignId) return
+                    setSavingDirective(true)
+                    try {
+                      const res = await api.updateDirective(activeCampaignId, directiveDraft)
+                      setCampaigns((prev) =>
+                        prev.map((c) =>
+                          c.id === activeCampaignId ? { ...c, kpDirective: res.kpDirective } : c
+                        )
+                      )
+                      setDirectiveModalOpen(false)
+                      showToast(res.kpDirective ? '已保存本局全局 KP 指令' : '已清空全局 KP 指令')
+                    } catch (err) {
+                      showToast(`保存失败：${String(err)}`)
+                    } finally {
+                      setSavingDirective(false)
+                    }
+                  }}
+                >
+                  {savingDirective ? '保存中…' : '保存指令'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast-pill animate-entry">{toast}</div>}
     </div>

@@ -4836,3 +4836,99 @@
     padding: 18px 18px 32px;
   }
 }
+
+
+/* =========================================================
+   Existing Module Setup & Global KP Directive Controls
+   ========================================================= */
+.modal-card-wide {
+  width: min(600px, 94vw);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.source-tab-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.source-tab-btn {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.source-tab-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.source-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.module-panel {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.module-upload-drop {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.module-upload-drop:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.module-upload-err {
+  font-size: 11.5px;
+  color: var(--danger);
+}
+
+.field-textarea {
+  height: auto;
+  min-height: 60px;
+  padding: 8px 11px;
+  resize: vertical;
+  line-height: 1.55;
+  font-family: inherit;
+}
+
+.directive-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}

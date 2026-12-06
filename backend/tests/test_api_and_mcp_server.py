@@ -2183,10 +2183,21 @@ def test_scheme_b_alarms_and_presence_freeze_state_machine(tmp_path: Path):
         assert len(adv2["due_npc_alarms"]) == 1
         assert adv2["due_npc_alarms"][0]["npc_id"] == "vance"
         assert "个人行动闹钟到期" in (adv2["next_suggested_action"] or "")
+        assert "到期二次自检与可拦截窗口" in (adv2["next_suggested_action"] or "")
         assert adv2["offstage_pulse_triggered"] is True
         # Offstage pulse should list absent NPCs (pendleton/bates), NOT in-scene companion vance!
         assert "彭德尔顿" in (adv2["next_suggested_action"] or "")
         assert "贝茨" in (adv2["next_suggested_action"] or "")
+
+        # KP-side silent cancellation of a pending NPC alarm (e.g. player physically stopped or persuaded them early)
+        with npc_mem.use_npc_context(db, "vance"):
+            alm2 = npc_mem.set_my_alarm(after_minutes=30, intention="半小时后偷偷出门", urgency="normal")
+        memo_view = mcp_srv.read_kp_memo()
+        assert any(a["alarm_id"] == alm2["alarm_id"] for a in memo_view["pending_npc_alarms"])
+        canc = mcp_srv.cancel_npc_alarm("vance", alarm_id=alm2["alarm_id"], reason="被调查员说服并留了下来")
+        assert canc["cancelled_count"] == 1
+        adv3 = mcp_srv.advance_time(minutes=40)
+        assert adv3["due_npc_alarms"] == []
 
 
 def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_path: Path, monkeypatch):

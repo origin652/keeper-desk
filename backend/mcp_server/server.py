@@ -1592,6 +1592,17 @@ def cancel_intel(intel_id: str, reason: str = "被调查员截断") -> dict[str,
     return {"cancelled": ok, "intel_id": intel_id, "reason": reason}
 
 
+@mcp.tool()
+def cancel_npc_alarm(
+    npc_id: str,
+    alarm_id: str = "",
+    reason: str = "已被调查员劝阻或客观条件改变",
+) -> dict[str, Any]:
+    """【暗仓】当调查员通过检定劝留、提前化解诱因或物理阻断（如锁门、扣钥匙）使某核心角色未到期的个人行动闹钟客观失效时，由 KP 静默取消该闹钟（`alarm_id` 留空则取消该角色全部待触发闹钟）。"""
+    count = _db().cancel_npc_alarms(npc_id.strip(), alarm_id=alarm_id.strip() or None)
+    return {"cancelled_count": count, "npc_id": npc_id, "alarm_id": alarm_id or None, "reason": reason}
+
+
 OFFSTAGE_PULSE_MINUTES = 90
 
 
@@ -1669,7 +1680,7 @@ def advance_time(
         action_parts.append(
             f"⏰ 已有 {len(due_alarms)} 条核心角色个人行动闹钟到期！\n"
             + "\n".join(f"- {ln}" for ln in alarm_lines)
-            + "\n（若在场角色因此决定分头离开或离场角色赶来汇合，请同步调用 `set_scene_presence`；若属幕后行动切勿向玩家提前剧透。）"
+            + "\n（到期二次自检与可拦截窗口：唤醒角色时请中性询问其“结合刚才这段时间实际发生的事，是仍打算按原计划行动，还是已打消念头/改主意”；若**在场**角色仍决定动身离开或采取行动，须先演出其起身表态或起手动作，把当场劝留、质问、掷说服/阻拦骰的反应窗口留给玩家，绝不一声不吭把人写没；若角色最终离场或赶来汇合，同步调 `set_scene_presence`；若属幕后行动切勿向玩家提前剧透。）"
         )
     if due_intels:
         action_parts.append(
@@ -1899,11 +1910,12 @@ def update_kp_memo(memo_markdown: str, truth_archive_markdown: str | None = None
 
 @mcp.tool()
 def read_kp_memo() -> dict[str, Any]:
-    """【暗仓】读取 KP 活备忘录、前传真相档案、挂起延迟情报、核心角色瘦名册及极薄的已见面人物初见名录（具体某角色的详细过往交谈与幕后暗线请按需调用 `get_npc_history(npc_ids=[...])` 或在首次 `consult_core_npc` 时自动获取）。"""
+    """【暗仓】读取 KP 活备忘录、前传真相档案、挂起延迟情报、待触发个人闹钟、核心角色瘦名册及极薄的已见面人物初见名录（具体某角色的详细过往交谈与幕后暗线请按需调用 `get_npc_history(npc_ids=[...])` 或在首次 `consult_core_npc` 时自动获取）。"""
     return {
         "kp_memo": _db().get_kv("kp_memo", ""),
         "truth_archive": _db().get_kv("truth_archive", ""),
         "pending_intels": _db().list_pending_intel(),
+        "pending_npc_alarms": _db().list_npc_alarms(status="pending"),
         "core_npcs": _db().list_core_npcs_slim(),
         "met_characters": _db().list_met_characters_slim(),
         "meta": _db().get_meta(),

@@ -3171,6 +3171,146 @@ async def remove_campaign_novel(campaign_id: str, novel_id: str):
     return {"deleted": True, "id": novel_id}
 
 
+_PLACEHOLDER_INVESTIGATOR_NAMES = {"", "待定", "未命名", "未命名调查员", "新调查员", "调查员"}
+
+
+def _extract_mythos_skill_value(sheet: dict[str, Any]) -> int:
+    skills = sheet.get("skills")
+    if isinstance(skills, list):
+        for s in skills:
+            if not isinstance(s, dict):
+                continue
+            nm = str(s.get("name") or "").strip().lower()
+            if "克苏鲁神话" in nm or "cthulhu mythos" in nm:
+                try:
+                    return int(s.get("value") or 0)
+                except Exception:
+                    return 0
+    return 0
+
+
+def _build_excel_review_prompt(safe_name: str, source_note: str) -> str:
+    return (
+        f"[玩家关联/上传了已有调查员车卡] `{safe_name}`（{source_note}）已复制到本局明仓目录（不会改动原存档文件）。\n"
+        f"请先调用 `inspect_excel_file(relative_path='{safe_name}')` 完整核对这份车卡的年代、身份、属性、技能、SAN、克苏鲁神话、背景经历与随身装备，"
+        "**先由你作为守秘人客观判断这位调查员是否适合本局跑团，切勿盲目覆盖导入**：\n"
+        "1. **年代与时空适配**：核对原卡年代与本局时代舞台是否吻合或可合理顺延（如年代接近需说明合理年龄递增；若跨度极大则坦诚指出冲突，不可硬塞）；\n"
+        "2. **地域、语言与入局边界**：核对国籍/常住地/职业/语言能否自然切入本局舞台，以及哪些不合本局开局边界的旧随身物品应先归入「存放他处」；\n"
+        "3. **数值与氛围契合度**：检查老卡的 SAN、克苏鲁神话技能、核心技能强度或过往经历是否会破坏本局基调或需要微调；\n"
+        "4. **向玩家给出清晰评估与确认**：若完全适配，说明评估要点（含需暂存他处的旧物/年龄微调建议）并询问是否确认以此卡落盘开局（或先确认后再调 `update_investigator_sheet` 写入本局 `investigator.xlsx`）；若明显不适合，如实说明原因并给出「按本局年代改建平行变体」或「另车新卡」的建议，把最终决定权交给玩家。"
+    )
+
+
+@app.get("/api/investigators/existing")
+async def list_existing_investigators(excludeCampaignId: str = ""):
+    """List existing local campaigns' investigator Excel sheets for one-click linking during chargen (spoiler-free)."""
+    excl = excludeCampaignId.strip()
+    items: list[dict[str, Any]] = []
+    for meta in campaign_mgr.list_campaigns():
+        cid = str(meta.get("id") or "").strip()
+        if not cid or cid == excl:
+            continue
+        try:
+            db = campaign_mgr.get_db(cid)
+            sheet = db.get_kv("investigator_sheet")
+        except Exception:
+            continue
+        if not isinstance(sheet, dict):
+            continue
+        name = str(sheet.get("name") or "").strip()
+        if name in _PLACEHOLDER_INVESTIGATOR_NAMES:
+            continue
+        cdir = campaign_mgr.campaign_dir(cid)
+        excel_name = str(sheet.get("excelFileName") or "investigator.xlsx").strip() or "investigator.xlsx"
+        xlsx_path = cdir / excel_name
+        if not xlsx_path.is_file():
+            fallback = cdir / "investigator.xlsx"
+            if fallback.is_file():
+                excel_name = "investigator.xlsx"
+                xlsx_path = fallback
+            else:
+                continue
+        vitals = sheet.get("vitals") if isinstance(sheet.get("vitals"), dict) else {}
+        mtime = xlsx_path.stat().st_mtime
+        items.append(
+            {
+                "campaignId": cid,
+                "campaignTitle": str(meta.get("title") or cid),
+                "campaignStatus": str(meta.get("status") or "active"),
+                "campaignEra": str(meta.get("era") or ""),
+                "campaignLocation": str(meta.get("location") or ""),
+                "shelved": bool(meta.get("shelved", False)),
+                "name": name,
+                "occupation": str(sheet.get("occupation") or ""),
+                "age": sheet.get("age"),
+                "era": str(sheet.get("era") or meta.get("era") or ""),
+                "residence": str(sheet.get("residence") or ""),
+                "san": vitals.get("san"),
+                "sanMax": vitals.get("sanMax"),
+                "hp": vitals.get("hp"),
+                "hpMax": vitals.get("hpMax"),
+                "mythos": _extract_mythos_skill_value(sheet),
+                "excelFileName": excel_name,
+                "updatedAt": mtime,
+            }
+        )
+    # Archived (completed veteran) cards first, then most recently updated
+    items.sort(key=lambda x: (0 if x["campaignStatus"] == "archived" else 1, -float(x["updatedAt"])))
+    return {"investigators": items}
+
+
+class LinkInvestigatorReq(BaseModel):
+    sourceCampaignId: str
+
+
+@app.post("/api/campaigns/{campaign_id}/link-investigator")
+async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq):
+    """Copy an existing campaign's investigator `.xlsx` into this campaign and ask KP to review suitability."""
+    source_id = req.sourceCampaignId.strip()
+    if not source_id or source_id == campaign_id:
+        raise HTTPException(status_code=400, detail="请选择其他存档中的已有调查员车卡")
+    src_dir = campaign_mgr.campaign_dir(source_id)
+    if not (src_dir / ".internal" / "state.db").is_file():
+        raise HTTPException(status_code=404, detail="未找到来源存档")
+
+    src_db = campaign_mgr.get_db(source_id)
+    src_meta = src_db.get_meta()
+    src_sheet = src_db.get_kv("investigator_sheet") or {}
+    excel_name = str(src_sheet.get("excelFileName") or "investigator.xlsx").strip() or "investigator.xlsx"
+    src_xlsx = src_dir / excel_name
+    if not src_xlsx.is_file():
+        src_xlsx = src_dir / "investigator.xlsx"
+        excel_name = "investigator.xlsx"
+    if not src_xlsx.is_file():
+        raise HTTPException(status_code=404, detail="来源存档中未找到有效的 .xlsx 调查员车卡")
+
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    safe_name = f"linked_{source_id}_{Path(excel_name).name}"
+    dst = cdir / safe_name
+    dst.write_bytes(src_xlsx.read_bytes())
+
+    inv_name = str(src_sheet.get("name") or "已有调查员").strip()
+    inv_occ = str(src_sheet.get("occupation") or "").strip()
+    src_title = str(src_meta.get("title") or source_id).strip()
+    src_era = str(src_meta.get("era") or src_sheet.get("era") or "").strip()
+    occ_part = f"（{inv_occ}）" if inv_occ else ""
+
+    db = campaign_mgr.get_db(campaign_id)
+    player_entry = {
+        "id": f"player-{uuid.uuid4().hex[:8]}",
+        "type": "player_action",
+        "timestamp": _current_time_str(campaign_id),
+        "content": f"关联已有调查员车卡：{inv_name}{occ_part}（来自《{src_title}》· {excel_name}），请守秘人审阅其是否适合本局。",
+    }
+    db.append_stream_entry(player_entry)
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+
+    source_note = f"来自本机已有存档《{src_title}》{(' · ' + src_era) if src_era else ''}，角色：{inv_name}{occ_part}"
+    kp_msg = _build_excel_review_prompt(safe_name, source_note)
+    asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
+    return {"linked": True, "fileName": safe_name, "playerEntry": player_entry}
+
+
 @app.post("/api/campaigns/{campaign_id}/import-excel")
 async def import_excel_sheet(campaign_id: str, file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
@@ -3180,13 +3320,19 @@ async def import_excel_sheet(campaign_id: str, file: UploadFile = File(...)):
     dst = cdir / safe_name
     dst.write_bytes(await file.read())
 
-    # Notify KP to inspect and import the player's uploaded Excel sheet
-    kp_msg = (
-        f"[玩家上传了外部车卡文件] `{safe_name}` 已放入当前存档明仓目录。"
-        f"请调用 `inspect_excel_file(relative_path='{safe_name}')` 扫描内容，核对属性与技能点后调用 `update_investigator_sheet` 导入并同步到本局 `investigator.xlsx`，然后向玩家确认导入结果。"
-    )
+    db = campaign_mgr.get_db(campaign_id)
+    player_entry = {
+        "id": f"player-{uuid.uuid4().hex[:8]}",
+        "type": "player_action",
+        "timestamp": _current_time_str(campaign_id),
+        "content": f"上传外部调查员车卡：{Path(file.filename).name}，请守秘人审阅其是否适合本局。",
+    }
+    db.append_stream_entry(player_entry)
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+
+    kp_msg = _build_excel_review_prompt(safe_name, f"外部上传文件 {Path(file.filename).name}")
     asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
-    return {"uploaded": True, "fileName": safe_name}
+    return {"uploaded": True, "fileName": safe_name, "playerEntry": player_entry}
 
 
 class McpEventPayload(BaseModel):

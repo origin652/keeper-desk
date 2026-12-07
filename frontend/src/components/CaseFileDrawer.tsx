@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   Upload,
+  Link2,
   Check,
   Newspaper,
   FileText,
@@ -64,6 +65,7 @@ interface CaseFileDrawerProps {
   onToggleHandoutPossession: (id: string, next: 'held' | 'returned') => void
   onOpenLocalFile: (relativePath: string) => void
   onImportExcel: (file: File) => void
+  onOpenLinkInvestigator: () => void
   onAddFreeNote: (text: string) => void
   onUpdateNoteComment: (noteId: string, comment: string) => void
   onDeleteNote: (noteId: string) => void
@@ -277,6 +279,7 @@ export function CaseFileDrawer({
   onToggleHandoutPossession,
   onOpenLocalFile,
   onImportExcel,
+  onOpenLinkInvestigator,
   onAddFreeNote,
   onUpdateNoteComment,
   onDeleteNote,
@@ -1127,10 +1130,18 @@ export function CaseFileDrawer({
             </button>
             <button
               className="btn-secondary"
+              onClick={onOpenLinkInvestigator}
+              title="从本机已有存档中关联调查员 .xlsx 交由 KP 审阅适配性"
+            >
+              <Link2 size={14} />
+              关联已有车卡
+            </button>
+            <button
+              className="btn-secondary"
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={14} />
-              导入 .xlsx 车卡
+              上传 .xlsx
             </button>
           </div>
 

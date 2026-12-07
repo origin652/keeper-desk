@@ -2388,6 +2388,71 @@ def test_account_switch_drops_stale_acp_and_self_heals_quota_text(tmp_path: Path
     assert res["entry"]["content"] == "你推开书房木门，壁炉里的木柴正噼啪作响。"
 
 
+def test_list_and_link_existing_investigator_with_kp_fit_review(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    # 1. Completed veteran campaign with real investigator.xlsx
+    m_vet = cm.create_campaign(preference="1924剑桥老团")
+    vet_id = m_vet["id"]
+    db_vet = cm.get_db(vet_id)
+    db_vet.update_meta({"status": "archived", "title": "普里克威洛的冬水", "era": "1924年11月 · 英国剑桥郡"})
+    vet_sheet = db_vet.get_kv("investigator_sheet")
+    vet_sheet["name"] = "奥利·冯"
+    vet_sheet["occupation"] = "医学院教授"
+    vet_sheet["age"] = 35
+    vet_sheet["vitals"]["san"] = 72
+    vet_sheet["skills"] = [{"name": "克苏鲁神话", "value": 2}, {"name": "医学", "value": 75}]
+    db_vet.set_kv("investigator_sheet", vet_sheet)
+    vet_xlsx = cm.campaign_dir(vet_id) / "investigator.xlsx"
+    vet_xlsx.write_bytes(b"PK-FAKE-XLSX-VETERAN-CONTENT")
+
+    # 2. Target new campaign in chargen (placeholder name should be skipped by list endpoint)
+    m_new = cm.create_campaign(preference="新开1926调查")
+    new_id = m_new["id"]
+    db_new = cm.get_db(new_id)
+    db_new.update_meta({"status": "chargen", "title": "雾港旧案", "era": "1926年 · 苏格兰"})
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    captured: list[str] = []
+
+    async def _capture_kp(campaign_id: str, prompt: str, *args, **kwargs):
+        captured.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _capture_kp)
+    client = TestClient(app_main.app)
+
+    r_list = client.get(f"/api/investigators/existing?excludeCampaignId={new_id}")
+    assert r_list.status_code == 200
+    invs = r_list.json()["investigators"]
+    assert len(invs) == 1
+    assert invs[0]["campaignId"] == vet_id
+    assert invs[0]["name"] == "奥利·冯"
+    assert invs[0]["mythos"] == 2
+    assert invs[0]["campaignStatus"] == "archived"
+
+    # Link veteran card into new campaign -> non-destructive copy + KP suitability review prompt!
+    r_link = client.post(
+        f"/api/campaigns/{new_id}/link-investigator",
+        json={"sourceCampaignId": vet_id},
+    )
+    assert r_link.status_code == 200
+    ldata = r_link.json()
+    assert ldata["linked"] is True
+    copied_xlsx = cm.campaign_dir(new_id) / ldata["fileName"]
+    assert copied_xlsx.is_file()
+    assert copied_xlsx.read_bytes() == b"PK-FAKE-XLSX-VETERAN-CONTENT"
+    # Source file completely untouched
+    assert vet_xlsx.read_bytes() == b"PK-FAKE-XLSX-VETERAN-CONTENT"
+    assert len(captured) == 1
+    assert "inspect_excel_file" in captured[0]
+    assert "是否适合本局跑团，切勿盲目覆盖导入" in captured[0]
+    assert "奥利·冯" in captured[0]
+
+
+
 
 
 

@@ -26,6 +26,8 @@ import {
   CloudOff,
   AlertTriangle,
   RefreshCw,
+  Link2,
+  Upload,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { ChatStream } from './components/ChatStream'
@@ -35,6 +37,7 @@ import { PrequelLoader } from './components/PrequelLoader'
 import { AcpAuthModal } from './components/AcpAuthModal'
 import { SyncModal } from './components/SyncModal'
 import { NovelModal } from './components/NovelModal'
+import { LinkInvestigatorModal } from './components/LinkInvestigatorModal'
 import { SelectionNotePopover } from './components/SelectionNotePopover'
 import {
   DEMO_CAMPAIGNS,
@@ -170,6 +173,8 @@ export function App() {
   const [novelProgress, setNovelProgress] = useState<NovelProgress | null>(null)
   const [lastReadyNovelId, setLastReadyNovelId] = useState<string | null>(null)
   const [directiveModalOpen, setDirectiveModalOpen] = useState(false)
+  const [linkInvModalOpen, setLinkInvModalOpen] = useState(false)
+  const chargenUploadRef = useRef<HTMLInputElement>(null)
   const [directiveDraft, setDirectiveDraft] = useState('')
   const [savingDirective, setSavingDirective] = useState(false)
 
@@ -1368,9 +1373,22 @@ export function App() {
     }
     try {
       const res = await api.importExcel(activeCampaignId, file)
-      showToast(`已上传 ${res.fileName}，KP 正在扫描核验…`)
+      showToast(`已上传 ${res.fileName}，KP 正在审阅是否适配本局…`)
     } catch (err) {
       showToast(`上传失败：${String(err)}`)
+    }
+  }
+
+  const handleLinkExistingInvestigator = async (sourceCampaignId: string, invName: string) => {
+    if (!isLiveCampaign) {
+      showToast('请先点击左侧「新开一局」创建真实存档后再关联已有车卡')
+      return
+    }
+    try {
+      await api.linkExistingInvestigator(activeCampaignId, sourceCampaignId)
+      showToast(`已关联「${invName}」车卡，KP 正在审阅是否适配本局…`)
+    } catch (err) {
+      showToast(`关联失败：${String(err)}`)
     }
   }
 
@@ -2159,6 +2177,46 @@ export function App() {
               </div>
             ) : (
               <>
+                {isLiveCampaign && activeCampaign?.status === 'chargen' && (
+                  <div className="chargen-link-bar animate-entry">
+                    <span className="chargen-link-bar-left">
+                      <Link2 size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                      <span>车卡阶段 · 可直接对话建卡，或关联已有调查员 .xlsx 交由 KP 审阅适配性</span>
+                    </span>
+                    <span className="chargen-link-bar-actions">
+                      <button
+                        type="button"
+                        className="chargen-link-btn"
+                        disabled={Boolean(focusStatus) || Boolean(streamingKp)}
+                        onClick={() => setLinkInvModalOpen(true)}
+                      >
+                        <Link2 size={12} />
+                        关联已有车卡
+                      </button>
+                      <button
+                        type="button"
+                        className="chargen-link-btn"
+                        disabled={Boolean(focusStatus) || Boolean(streamingKp)}
+                        onClick={() => chargenUploadRef.current?.click()}
+                      >
+                        <Upload size={12} />
+                        上传 .xlsx
+                      </button>
+                      <input
+                        ref={chargenUploadRef}
+                        type="file"
+                        accept=".xlsx"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0]
+                          if (f) void handleImportExcel(f)
+                          e.target.value = ''
+                        }}
+                      />
+                    </span>
+                  </div>
+                )}
+
                 {attachedHandouts.length > 0 && (
                   <div className="attached-notes-bar attached-handouts-bar animate-entry">
                     <span className="attached-notes-label">
@@ -2364,6 +2422,13 @@ export function App() {
         onToggleHandoutPossession={(id, next) => void handleToggleHandoutPossession(id, next)}
         onOpenLocalFile={handleOpenLocalFile}
         onImportExcel={handleImportExcel}
+        onOpenLinkInvestigator={() => {
+          if (!isLiveCampaign) {
+            showToast('请先点击左侧「新开一局」创建真实存档后再关联已有车卡')
+            return
+          }
+          setLinkInvModalOpen(true)
+        }}
         onAddFreeNote={handleAddFreeNote}
         onUpdateNoteComment={handleUpdateNoteComment}
         onDeleteNote={handleDeleteNote}
@@ -2572,6 +2637,18 @@ export function App() {
       )}
 
       {toast && <div className="toast-pill animate-entry">{toast}</div>}
+
+      <LinkInvestigatorModal
+        open={linkInvModalOpen}
+        campaignId={activeCampaignId}
+        campaignTitle={activeCampaign?.title ?? '当前调查团'}
+        campaignEra={activeCampaign?.era ?? ''}
+        busy={Boolean(focusStatus) || Boolean(streamingKp)}
+        onClose={() => setLinkInvModalOpen(false)}
+        onLinked={handleLinkExistingInvestigator}
+        onUploadExcel={(f) => void handleImportExcel(f)}
+        onToast={showToast}
+      />
     </div>
   )
 }

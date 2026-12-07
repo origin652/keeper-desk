@@ -190,6 +190,27 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+export interface ExistingInvestigatorOption {
+  campaignId: string
+  campaignTitle: string
+  campaignStatus: string
+  campaignEra: string
+  campaignLocation: string
+  shelved: boolean
+  name: string
+  occupation: string
+  age: number | null
+  era: string
+  residence: string
+  san: number | null
+  sanMax: number | null
+  hp: number | null
+  hpMax: number | null
+  mythos: number
+  excelFileName: string
+  updatedAt: number
+}
+
 export interface NovelRecord {
   id: string
   title: string
@@ -531,6 +552,20 @@ export const api = {
     apiJson<{ deleted: boolean; id: string }>(
       `/api/campaigns/${id}/novels/${encodeURIComponent(novelId)}`,
       { method: 'DELETE' }
+    ),
+
+  listExistingInvestigators: (excludeCampaignId = '') =>
+    apiJson<{ investigators: ExistingInvestigatorOption[] }>(
+      `/api/investigators/existing${excludeCampaignId ? `?excludeCampaignId=${encodeURIComponent(excludeCampaignId)}` : ''}`
+    ),
+
+  linkExistingInvestigator: (campaignId: string, sourceCampaignId: string) =>
+    apiJson<{ linked: boolean; fileName: string; playerEntry?: unknown }>(
+      `/api/campaigns/${campaignId}/link-investigator`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ sourceCampaignId }),
+      }
     ),
 
   importExcel: async (id: string, file: File) => {

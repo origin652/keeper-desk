@@ -26,6 +26,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import type {
+  CampaignSummary,
   CharacterBoard,
   HandoutCategory,
   HandoutItem,
@@ -53,6 +54,7 @@ interface CaseFileDrawerProps {
   characterRefreshing?: boolean
   handoutRefreshing?: boolean
   liveMode?: boolean
+  campaignStatus?: CampaignSummary['status']
   mapBoard: MapBoard
   mapSupplementing?: boolean
   mapChat: MapChatMessage[]
@@ -284,6 +286,7 @@ export function CaseFileDrawer({
   characterRefreshing,
   handoutRefreshing,
   liveMode,
+  campaignStatus,
   mapBoard,
   mapSupplementing,
   mapChat,
@@ -1064,41 +1067,45 @@ export function CaseFileDrawer({
         />
       ) : (
         <div className="aux-body">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".xlsx"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) onImportExcel(f)
-              e.target.value = ''
-            }}
-          />
-          <div className="sheet-actions">
-            <button
-              className="btn-secondary"
-              onClick={() => onOpenLocalFile(investigator.excelFileName)}
-            >
-              <FileSpreadsheet size={14} />
-              在 Excel 中打开
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={onOpenLinkInvestigator}
-              title="从本机已有存档中关联调查员 .xlsx 交由 KP 审阅适配性"
-            >
-              <Link2 size={14} />
-              关联已有车卡
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload size={14} />
-              上传 .xlsx
-            </button>
-          </div>
+          {campaignStatus === 'chargen' && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  if (f) onImportExcel(f)
+                  e.target.value = ''
+                }}
+              />
+              <div className="sheet-actions">
+                <button
+                  className="btn-secondary"
+                  onClick={() => onOpenLocalFile(investigator.excelFileName)}
+                >
+                  <FileSpreadsheet size={14} />
+                  在 Excel 中打开
+                </button>
+                <button
+                  className="btn-secondary"
+                  onClick={onOpenLinkInvestigator}
+                  title="从本机已有存档中关联调查员 .xlsx 交由 KP 审阅适配性"
+                >
+                  <Link2 size={14} />
+                  关联已有车卡
+                </button>
+                <button
+                  className="btn-secondary"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload size={14} />
+                  上传 .xlsx
+                </button>
+              </div>
+            </>
+          )}
 
           <div
             style={{

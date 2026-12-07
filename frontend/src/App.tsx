@@ -2692,6 +2692,7 @@ export function App() {
         characterRefreshing={characterRefreshing}
         handoutRefreshing={handoutRefreshing}
         liveMode={isLiveCampaign}
+        campaignStatus={activeCampaign.status}
         mapBoard={mapBoard}
         mapSupplementing={mapSupplementing}
         mapChat={mapChat}

@@ -92,6 +92,19 @@ interface CaseFileDrawerProps {
   onRefreshHandouts?: (hint?: string) => void
 }
 
+function formatHandoutParagraphs(paragraphs: string[] | undefined): string {
+  return (paragraphs ?? [])
+    .map((p) => {
+      const normalized = String(p ?? '')
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '  ')
+      // Preserve intentional single line breaks (e.g. business cards, poems, addresses)
+      return normalized.replace(/([^\n])\n(?!\n|[-*>] |\d+\. |\|)/g, '$1  \n')
+    })
+    .join('\n\n')
+}
+
 function normalizeSvgMarkup(raw: string): string {
   return raw.replace(/<svg\b([^>]*)>/i, (full, attrs: string) => {
     if (/viewBox\s*=/i.test(attrs)) return full
@@ -732,7 +745,7 @@ export function CaseFileDrawer({
                   <h3 className="paper-headline">{selectedHandout.title}</h3>
                   <div className="paper-body">
                     <MarkdownContent
-                      content={(selectedHandout.paragraphs ?? []).join('\n\n')}
+                      content={formatHandoutParagraphs(selectedHandout.paragraphs)}
                     />
                   </div>
                   {selectedHandout.marginalia && (
@@ -764,7 +777,7 @@ export function CaseFileDrawer({
                   </div>
                   <div className="paper-body">
                     <MarkdownContent
-                      content={(selectedHandout.paragraphs ?? []).join('\n\n')}
+                      content={formatHandoutParagraphs(selectedHandout.paragraphs)}
                     />
                   </div>
                   {selectedHandout.marginalia && (

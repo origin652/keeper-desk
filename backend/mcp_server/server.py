@@ -1950,6 +1950,17 @@ def deliver_handout(
     风格要求（极重要）：
     - 内容必须像现实世界的平实原件：报纸克制简练、账本以平淡日常流水为主（绝不自带红字解说指出破绽）、信件/日志符合写作者真实身份与年代语境，切忌过度戏剧化或把真相直接塞进旁注里。
     """
+    def _clean_handout_str(val: str) -> str:
+        return str(val or "").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "  ")
+
+    summary = _clean_handout_str(summary)
+    masthead = _clean_handout_str(masthead)
+    dateline = _clean_handout_str(dateline)
+    byline = _clean_handout_str(byline)
+    sender = _clean_handout_str(sender)
+    marginalia = _clean_handout_str(marginalia)
+    clean_paragraphs = [_clean_handout_str(p) for p in (paragraphs or [])]
+
     safe_name = Path(file_name).name
     handout_id = f"ho-{uuid.uuid4().hex[:8]}"
     acquired_at = _db().get_meta().get("inGameTime", "当前")
@@ -1990,7 +2001,7 @@ def deliver_handout(
         out_path.write_text(svg_markup, encoding="utf-8")
         payload["svgMarkup"] = svg_markup
     else:
-        # Newspaper or letter/diary saved as crisp Markdown
+        # Newspaper or letter/diary saved as crisp Markdown (preserve intentional single line breaks)
         lines = [f"# {title}", ""]
         if masthead:
             lines.append(f"**{masthead}**")
@@ -1999,17 +2010,17 @@ def deliver_handout(
         if sender:
             lines.append(f"署名/笔迹：{sender}")
         lines.append("")
-        for p in paragraphs or []:
-            lines.append(p)
+        for p in clean_paragraphs:
+            lines.append("  \n".join(p.split("\n")))
             lines.append("")
         if marginalia:
-            lines.append(f"> {marginalia}")
+            lines.append("> " + "\n> ".join(marginalia.split("\n")))
         out_path.write_text("\n".join(lines), encoding="utf-8")
         payload["masthead"] = masthead or None
         payload["dateline"] = dateline or None
         payload["byline"] = byline or None
         payload["sender"] = sender or None
-        payload["paragraphs"] = paragraphs or []
+        payload["paragraphs"] = clean_paragraphs
         payload["marginalia"] = marginalia or None
 
     _db().save_handout(payload)

@@ -229,7 +229,15 @@ export function MapBoardView({
 
   // Local drag positions for smooth 60fps dragging
   const [dragPos, setDragPos] = useState<Record<string, { x: number; y: number }>>({})
-  const draggingNodeRef = useRef<{ id: string; dx: number; dy: number; moved: boolean } | null>(null)
+  const draggingNodeRef = useRef<{
+    id: string
+    dx: number
+    dy: number
+    startClientX: number
+    startClientY: number
+    moved: boolean
+    lastPos?: { x: number; y: number }
+  } | null>(null)
   const panningRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
 
   // Targeted supplement input (NO 1-click full generate!)
@@ -415,36 +423,46 @@ export function MapBoardView({
     }
 
     const onSvgPointerMove = (ev: React.PointerEvent<SVGSVGElement>) => {
-      if (draggingNodeRef.current && !activeBuilding) {
+      const drag = draggingNodeRef.current
+      if (drag && !activeBuilding) {
+        if (!drag.moved) {
+          const dist = Math.hypot(ev.clientX - drag.startClientX, ev.clientY - drag.startClientY)
+          if (dist < 4) return
+          drag.moved = true
+        }
         const pt = clientToSvg(ev.currentTarget, ev.clientX, ev.clientY)
-        const nx = Math.round(Math.max(70, Math.min(750, pt.x + draggingNodeRef.current.dx)))
-        const ny = Math.round(Math.max(44, Math.min(476, pt.y + draggingNodeRef.current.dy)))
-        draggingNodeRef.current.moved = true
-        setDragPos((prev) => ({ ...prev, [draggingNodeRef.current!.id]: { x: nx, y: ny } }))
+        const nx = Math.round(Math.max(70, Math.min(750, pt.x + drag.dx)))
+        const ny = Math.round(Math.max(44, Math.min(476, pt.y + drag.dy)))
+        const dragId = drag.id
+        const nextPt = { x: nx, y: ny }
+        drag.lastPos = nextPt
+        setDragPos((prev) => ({ ...prev, [dragId]: nextPt }))
       } else if (panningRef.current) {
+        const panState = panningRef.current
         const r = ev.currentTarget.getBoundingClientRect()
         const scaleX = 820 / Math.max(1, r.width)
         const scaleY = 520 / Math.max(1, r.height)
         setPan({
-          x: panningRef.current.origX + (ev.clientX - panningRef.current.startX) * scaleX,
-          y: panningRef.current.origY + (ev.clientY - panningRef.current.startY) * scaleY,
+          x: panState.origX + (ev.clientX - panState.startX) * scaleX,
+          y: panState.origY + (ev.clientY - panState.startY) * scaleY,
         })
       }
     }
 
     const onSvgPointerUp = (ev: React.PointerEvent<SVGSVGElement>) => {
-      if (draggingNodeRef.current) {
-        const { id, moved } = draggingNodeRef.current
+      const drag = draggingNodeRef.current
+      if (drag) {
         draggingNodeRef.current = null
         try {
           ev.currentTarget.releasePointerCapture(ev.pointerId)
         } catch {
           // ignore
         }
-        if (moved && dragPos[id]) {
-          const finalPos = dragPos[id]
+        if (drag.moved && drag.lastPos) {
+          const finalPos = drag.lastPos
+          const targetId = drag.id
           const nextNodes = board.nodes.map((n) =>
-            n.id === id ? { ...n, pos: finalPos } : n
+            n.id === targetId ? { ...n, pos: finalPos } : n
           )
           onSaveMapBoard({ ...board, nodes: nextNodes })
         }
@@ -483,22 +501,26 @@ export function MapBoardView({
     } | null = null
 
     if (activeBuilding && activeFloor && activeFloor.rooms.length > 0) {
-      const cellW = 198
-      const cellH = 122
-      const gap = 22
-      const maxCol = Math.max(...activeFloor.rooms.map((r) => r.col + r.w))
-      const maxRow = Math.max(...activeFloor.rooms.map((r) => r.row + r.h))
+      const gap = 20
+      const maxCol = Math.max(1, ...activeFloor.rooms.map((r) => (r.col ?? 0) + Math.max(1, r.w ?? 1)))
+      const maxRow = Math.max(1, ...activeFloor.rooms.map((r) => (r.row ?? 0) + Math.max(1, r.h ?? 1)))
+      const cellW = Math.min(198, Math.floor((736 - (maxCol - 1) * gap) / maxCol))
+      const cellH = Math.min(122, Math.floor((436 - (maxRow - 1) * gap) / maxRow))
       const totalW = maxCol * cellW + (maxCol - 1) * gap
       const totalH = maxRow * cellH + (maxRow - 1) * gap
       const offX = (820 - totalW) / 2
       const offY = (520 - totalH) / 2
       const roomRect: Record<string, { x: number; y: number; w: number; h: number }> = {}
       activeFloor.rooms.forEach((r) => {
+        const col = r.col ?? 0
+        const row = r.row ?? 0
+        const rw = Math.max(1, r.w ?? 1)
+        const rh = Math.max(1, r.h ?? 1)
         roomRect[r.id] = {
-          x: offX + r.col * (cellW + gap),
-          y: offY + r.row * (cellH + gap),
-          w: r.w * cellW + (r.w - 1) * gap,
-          h: r.h * cellH + (r.h - 1) * gap,
+          x: offX + col * (cellW + gap),
+          y: offY + row * (cellH + gap),
+          w: rw * cellW + (rw - 1) * gap,
+          h: rh * cellH + (rh - 1) * gap,
         }
       })
       indoorLayout = { offX, offY, totalW, totalH, gap, roomRect }
@@ -605,6 +627,8 @@ export function MapBoardView({
                           id: n.id,
                           dx: p.x - pt.x,
                           dy: p.y - pt.y,
+                          startClientX: ev.clientX,
+                          startClientY: ev.clientY,
                           moved: false,
                         }
                         svgEl.setPointerCapture(ev.pointerId)

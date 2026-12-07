@@ -84,6 +84,7 @@ export interface CampaignSnapshot {
   undoStatus?: UndoStatus
   pendingDownload?: PrequelDownloadPrompt | null
   rulesetManifest?: RulesetManifest | null
+  busyState?: { busy: boolean; reason: string }
 }
 
 export interface CnmodsModuleItem {

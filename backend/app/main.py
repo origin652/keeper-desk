@@ -180,6 +180,8 @@ _handout_refresh_inflight: set[str] = set()
 _map_supplement_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
 _active_kp_tasks: dict[str, asyncio.Task[Any]] = {}
+_reaction_beats_inflight: set[str] = set()
+_undo_inflight: set[str] = set()
 _active_kp_stream_ids: dict[str, str] = {}
 _cancelled_turn_ids: set[str] = set()
 _deferred_turn_entries: dict[str, list[dict[str, Any]]] = {}
@@ -264,6 +266,40 @@ def _current_time_str(campaign_id: str) -> str:
     meta = campaign_mgr.get_db(campaign_id).get_meta()
     t = str(meta.get("inGameTime", "当前"))
     return t.split("·")[-1].strip() if "·" in t else t
+
+
+def _get_campaign_busy_state(campaign_id: str) -> dict[str, Any]:
+    """Single source of truth for whether a campaign is currently executing an async turn/pipeline."""
+    meta: dict[str, Any] = {}
+    try:
+        meta = campaign_mgr.get_db(campaign_id).get_meta()
+    except Exception:
+        pass
+    if campaign_id in _prequel_inflight:
+        if meta.get("tutorialMode"):
+            return {"busy": True, "reason": "教学守秘人正在准备引导开场白…"}
+        return {"busy": True, "reason": "正在生成世界背景与前传脉络…"}
+    if campaign_id in _briefing_inflight:
+        return {"busy": True, "reason": "守秘人正在准备开局简报…"}
+    if campaign_id in _undo_inflight:
+        return {"busy": True, "reason": "正在撤回上一轮并恢复存档…"}
+    if campaign_id in _compact_inflight:
+        return {"busy": True, "reason": "正在整理归档上下文记忆…"}
+    if campaign_id in _active_kp_turns:
+        return {"busy": True, "reason": "守秘人正在推演并回应本轮…"}
+    if campaign_id in _reaction_beats_inflight:
+        return {"busy": True, "reason": "在场角色正在举手反应…"}
+    if (
+        campaign_id in _char_refresh_inflight
+        or campaign_id in _handout_refresh_inflight
+        or campaign_id in _map_supplement_inflight
+    ):
+        return {"busy": True, "reason": "后台正在整理面板资料，请稍候…"}
+    return {"busy": False, "reason": ""}
+
+
+async def _broadcast_busy_state(campaign_id: str) -> None:
+    await hub.broadcast(campaign_id, "busy_state_changed", _get_campaign_busy_state(campaign_id))
 
 
 async def _make_event_cb(campaign_id: str):
@@ -843,6 +879,7 @@ async def _run_post_kp_reaction_beats(
     if not beat1_candidates:
         return
 
+    await hub.broadcast(campaign_id, "focus", {"text": "在场角色正在举手反应…"})
     winner1 = await _run_scene_npc_bid(
         campaign_id,
         beat1_candidates,
@@ -936,6 +973,7 @@ async def _run_kp_turn(
     stream_id = f"kp-{uuid.uuid4().hex[:8]}"
     _active_kp_turns.add(campaign_id)
     _active_kp_stream_ids[campaign_id] = stream_id
+    await _broadcast_busy_state(campaign_id)
     cur_task = asyncio.current_task()
     if cur_task is not None:
         _active_kp_tasks[campaign_id] = cur_task
@@ -1027,10 +1065,12 @@ async def _run_kp_turn(
                 raise RuntimeError(full_text.strip())
     except asyncio.CancelledError:
         _cleanup_turn_slot()
+        await _broadcast_busy_state(campaign_id)
         return {"entry": None, "cancelled": True}
     except Exception as exc:
         if stream_id in _cancelled_turn_ids:
             _cleanup_turn_slot()
+            await _broadcast_busy_state(campaign_id)
             return {"entry": None, "cancelled": True}
         err_msg = str(exc) or f"{type(exc).__name__}"
         if _is_quota_or_auth_error_text(err_msg):
@@ -1041,6 +1081,7 @@ async def _run_kp_turn(
         _cleanup_turn_slot()
         await hub.broadcast(campaign_id, "kp_stream_end", {"id": stream_id, "entry": None})
         await hub.broadcast(campaign_id, "focus", {"text": None})
+        await _broadcast_busy_state(campaign_id)
         await hub.broadcast(
             campaign_id,
             "undo_status_updated",
@@ -1051,6 +1092,7 @@ async def _run_kp_turn(
 
     if stream_id in _cancelled_turn_ids:
         _cleanup_turn_slot()
+        await _broadcast_busy_state(campaign_id)
         return {"entry": None, "cancelled": True}
 
     entry = None
@@ -1070,7 +1112,24 @@ async def _run_kp_turn(
     # Player Action -> KP Narration -> Inline Dice Card.
     deferred = _deferred_turn_entries.pop(campaign_id, [])
     deferred_bout = _deferred_madness_bout.pop(campaign_id, None)
+
+    # Pre-check if post-KP reaction beats will run so we hand off busy state with ZERO idle blink!
+    will_check_reactions = bool(
+        enable_post_reactions
+        and not is_reaction_beat
+        and not prompt.startswith("[系统内部指令")
+        and meta.get("status") == "active"
+        and not any(
+            e.get("type") == "dice_card" and e.get("status") == "pending"
+            for e in deferred
+        )
+        and not (deferred_bout and deferred_bout.get("active"))
+    )
+    if will_check_reactions:
+        _reaction_beats_inflight.add(campaign_id)
+
     _cleanup_turn_slot()
+    await _broadcast_busy_state(campaign_id)
     for card_entry in deferred:
         db.append_stream_entry(card_entry)
         await hub.broadcast(campaign_id, "stream_entry", {"entry": card_entry})
@@ -1144,16 +1203,19 @@ async def _run_kp_turn(
             _pending_enter_checks[campaign_id] = mentioned_absent
 
     # Post-KP bounded reaction beats (max 2 beats: applies to both normal turns and settled roll-commit aftermath!)
-    if (
-        enable_post_reactions
-        and not is_reaction_beat
-        and not prompt.startswith("[系统内部指令")
-        and not has_pending_dice
-        and not (bout_now and bout_now.get("active"))
-        and meta.get("status") == "active"
-    ):
-        cur_turns = db.count_player_turns()
-        await _run_post_kp_reaction_beats(campaign_id, cleaned_full, player_turns=cur_turns)
+    try:
+        if (
+            will_check_reactions
+            and not has_pending_dice
+            and not (bout_now and bout_now.get("active"))
+        ):
+            cur_turns = db.count_player_turns()
+            await _run_post_kp_reaction_beats(campaign_id, cleaned_full, player_turns=cur_turns)
+    finally:
+        if will_check_reactions:
+            _reaction_beats_inflight.discard(campaign_id)
+            await hub.broadcast(campaign_id, "focus", {"text": None})
+            await _broadcast_busy_state(campaign_id)
 
     return {"entry": entry}
 
@@ -1177,6 +1239,7 @@ async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> 
     if campaign_id in _compact_inflight:
         return {"compacted": False, "reason": "already_running"}
     _compact_inflight.add(campaign_id)
+    await _broadcast_busy_state(campaign_id)
     try:
         handle = await _ensure_campaign_session(campaign_id)
         before_used = handle.context_used
@@ -1285,6 +1348,7 @@ async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> 
     finally:
         _compact_inflight.discard(campaign_id)
         await hub.broadcast(campaign_id, "focus", {"text": None})
+        await _broadcast_busy_state(campaign_id)
 
 
 # =========================================================================
@@ -1564,6 +1628,7 @@ async def _ensure_opening_briefing(campaign_id: str) -> None:
     if campaign_id in _prequel_inflight or campaign_id in _briefing_inflight:
         return
     _briefing_inflight.add(campaign_id)
+    await _broadcast_busy_state(campaign_id)
     try:
         db = campaign_mgr.get_db(campaign_id)
         if db.list_stream_entries():
@@ -1588,6 +1653,7 @@ async def _ensure_opening_briefing(campaign_id: str) -> None:
         await _run_kp_turn(campaign_id, prompt, scene_tag=meta.get("title", "开局简报"))
     finally:
         _briefing_inflight.discard(campaign_id)
+        await _broadcast_busy_state(campaign_id)
 
 
 @app.get("/api/campaigns/{campaign_id}")
@@ -1616,6 +1682,7 @@ async def get_campaign(campaign_id: str):
         snap["pendingDownload"] = pending_dl["prompt"]
     if snap["meta"].get("status") == "chargen" and not snap["entries"]:
         asyncio.create_task(_ensure_opening_briefing(campaign_id))
+    snap["busyState"] = _get_campaign_busy_state(campaign_id)
     return snap
 
 
@@ -1858,6 +1925,7 @@ async def _run_prequel_background(
     cnmods_key_id: int | None = None,
 ) -> None:
     _prequel_inflight.add(campaign_id)
+    await _broadcast_busy_state(campaign_id)
     try:
         db = campaign_mgr.get_db(campaign_id)
         cdir = campaign_mgr.campaign_dir(campaign_id)
@@ -2296,6 +2364,7 @@ async def _run_prequel_background(
         await hub.broadcast(campaign_id, "prequel_error", {"message": err_msg})
     finally:
         _prequel_inflight.discard(campaign_id)
+        await _broadcast_busy_state(campaign_id)
 
 
 @app.post("/api/campaigns")
@@ -2475,6 +2544,12 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
     raw_handout_ids = [str(hid).strip() for hid in (req.attachedHandoutIds or []) if str(hid).strip()]
 
     db = campaign_mgr.get_db(campaign_id)
+    meta_check = db.get_meta()
+    if meta_check.get("status") == "archived":
+        raise HTTPException(status_code=400, detail="本局已结团归档，无法继续发送行动。")
+    busy_now = _get_campaign_busy_state(campaign_id)
+    if busy_now["busy"]:
+        raise HTTPException(status_code=409, detail=busy_now["reason"] or "当前回合尚未结束，请稍候再发送。")
     attached_handout_objs: list[dict[str, Any]] = []
     if raw_handout_ids:
         handouts_by_id = {str(h.get("id")): h for h in db.list_handouts()}
@@ -2618,7 +2693,18 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
     else:
         kp_input = f"调查员行动：{display_text}{handouts_block}{notes_block}"
 
-    asyncio.create_task(_run_kp_turn(campaign_id, kp_input))
+    _active_kp_turns.add(campaign_id)
+    await _broadcast_busy_state(campaign_id)
+
+    async def _run_guarded_turn() -> None:
+        try:
+            await _run_kp_turn(campaign_id, kp_input)
+        finally:
+            if campaign_id in _active_kp_turns and campaign_id not in _active_kp_stream_ids:
+                _active_kp_turns.discard(campaign_id)
+                await _broadcast_busy_state(campaign_id)
+
+    asyncio.create_task(_run_guarded_turn())
     return {"accepted": True, "playerEntry": player_entry}
 
 
@@ -5029,6 +5115,9 @@ async def undo_last_turn(campaign_id: str):
         },
     )
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    _active_kp_turns.discard(campaign_id)
+    _reaction_beats_inflight.discard(campaign_id)
+    await _broadcast_busy_state(campaign_id)
     return {
         "undone": True,
         "removedEntryIds": ev["turnEntryIds"],
@@ -5043,6 +5132,10 @@ async def undo_last_turn(campaign_id: str):
 @app.websocket("/ws/{campaign_id}")
 async def ws_campaign(ws: WebSocket, campaign_id: str):
     await hub.connect(campaign_id, ws)
+    try:
+        await ws.send_json({"type": "busy_state_changed", "payload": _get_campaign_busy_state(campaign_id)})
+    except Exception:
+        pass
     pending_dl = _pending_module_downloads.get(campaign_id)
     if pending_dl and pending_dl.get("prompt"):
         try:

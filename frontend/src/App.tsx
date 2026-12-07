@@ -30,6 +30,7 @@ import {
   Upload,
   ShieldCheck,
   GraduationCap,
+  Loader2,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { ChatStream } from './components/ChatStream'
@@ -160,6 +161,11 @@ export function App() {
   const [undoing, setUndoing] = useState(false)
 
   const [inputText, setInputText] = useState('')
+  const [sending, setSending] = useState(false)
+  const [backendBusy, setBackendBusy] = useState<{ busy: boolean; reason: string }>({
+    busy: false,
+    reason: '',
+  })
   const [focusStatus, setFocusStatus] = useState<string | null>(null)
   const [streamingKp, setStreamingKp] = useState<{
     id: string
@@ -372,6 +378,8 @@ export function App() {
       setMapLoading(false)
       setStreamingKp(null)
       setFocusStatus(null)
+      setBackendBusy(snap.busyState ?? { busy: false, reason: '' })
+      setSending(false)
       if (snap.usage) {
         setContextUsage(snap.usage)
       }
@@ -495,6 +503,11 @@ export function App() {
       const ws = api.connectCampaignWs(activeCampaignId, (type, payload) => {
         if (type === 'focus') {
           setFocusStatus((payload.text as string | null) ?? null)
+        } else if (type === 'busy_state_changed') {
+          setBackendBusy({
+            busy: Boolean(payload.busy),
+            reason: String(payload.reason ?? ''),
+          })
         } else if (type === 'kp_stream_start') {
           setStreamingKp({
             id: String(payload.id ?? ''),
@@ -792,6 +805,9 @@ export function App() {
                   ...prev,
                   running: snap.meta.status === 'prequel',
                 }))
+              }
+              if (snap.busyState) {
+                setBackendBusy(snap.busyState)
               }
               if (snap.investigator) setInvestigator(snap.investigator)
               setHandouts(snap.handouts ?? [])
@@ -1310,9 +1326,35 @@ export function App() {
       (e.request.kind === 'sanity' || e.request.kind === 'combat_defense')
   )
 
-  const handleSend = async () => {
+  const sendLockReason: string | null = (() => {
+    if (activeCampaign?.status === 'archived') return '本局已结团归档，无法继续发送行动'
+    if (prequelState.running || activeCampaign?.status === 'prequel')
+      return '正在演化世界背景与前传，请稍候…'
+    if (backendBusy.busy) return backendBusy.reason || '当前回合尚未结束，请稍候…'
+    if (sending) return '正在发送行动…'
+    if (undoing) return '正在撤回上一轮并恢复存档…'
+    if (compacting) return '正在整理归档上下文记忆…'
+    if (streamingKp) return '守秘人正在输出回复，请等本轮说完…'
+    if (focusStatus) return focusStatus
+    if (
+      isLiveCampaign &&
+      !entries.some((e) => e.type === 'kp_narration') &&
+      (activeCampaign?.status === 'chargen' || activeCampaign?.tutorialMode)
+    ) {
+      return '正在等待守秘人开场白…'
+    }
     if (mandatoryPendingDice) {
-      showToast('当前有强制理智检定或受击应对未结算，无法跳过')
+      return mandatoryPendingDice.request.kind === 'sanity'
+        ? '请先完成对话流中的理智检定（SC）卡片'
+        : '请先完成对话流中的近战受击应对卡片'
+    }
+    if (madnessBout?.active) return '疯狂发作期请从上方冲动选项中选择行动'
+    return null
+  })()
+
+  const handleSend = async () => {
+    if (sendLockReason) {
+      showToast(sendLockReason)
       return
     }
     const text = inputText.trim()
@@ -1321,6 +1363,8 @@ export function App() {
       (h) => h.possession !== 'returned' && selectedHandoutIdsForSend.includes(h.id)
     )
     if (!text && toAttach.length === 0 && toAttachHandouts.length === 0) return
+    const prevNoteIds = [...selectedNoteIds]
+    const prevHandoutIds = [...selectedHandoutIdsForSend]
     setInputText('')
     setSelectedNoteIds([])
     setSelectedHandoutIdsForSend([])
@@ -1330,6 +1374,7 @@ export function App() {
     }
 
     if (isLiveCampaign) {
+      setSending(true)
       try {
         const res = await api.sendMessage(
           activeCampaignId,
@@ -1346,7 +1391,13 @@ export function App() {
         }
         setFocusStatus('KP 正在推演局势…')
       } catch (err) {
+        // Restore draft if sending was rejected (e.g. 409 busy) so user never loses typed text
+        setInputText((cur) => (cur ? cur : text))
+        setSelectedNoteIds((cur) => (cur.length ? cur : prevNoteIds))
+        setSelectedHandoutIdsForSend((cur) => (cur.length ? cur : prevHandoutIds))
         showToast(`发送失败：${String(err)}`)
+      } finally {
+        setSending(false)
       }
       return
     }
@@ -2642,6 +2693,18 @@ export function App() {
                   </div>
                 )}
 
+                {sendLockReason && (
+                  <div className="composer-lock-hint" role="status" aria-live="polite">
+                    <Loader2 size={12} className="spin" />
+                    <span>
+                      {sendLockReason}
+                      {activeCampaign?.status !== 'archived' && !mandatoryPendingDice && !madnessBout?.active
+                        ? '（可先输入草稿，完成后自动解锁发送）'
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
                 <div className="composer-box">
                   <textarea
                     ref={textareaRef}
@@ -2662,7 +2725,9 @@ export function App() {
                               ? `${attachedNotes.length} 条手记`
                               : ''
                           }…`
-                        : '输入你的行动或对话…'
+                        : sendLockReason
+                          ? '可先在此输入草稿，待本轮结束后再发送…'
+                          : '输入你的行动或对话…'
                     }
                     value={inputText}
                     onChange={(e) => {
@@ -2673,7 +2738,9 @@ export function App() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault()
-                        void handleSend()
+                        if (!sendLockReason) {
+                          void handleSend()
+                        }
                       }
                     }}
                   />
@@ -2681,14 +2748,18 @@ export function App() {
                     className="send-btn"
                     onClick={() => void handleSend()}
                     disabled={
+                      Boolean(sendLockReason) ||
                       (!inputText.trim() &&
                         attachedNotes.length === 0 &&
-                        attachedHandouts.length === 0) ||
-                      Boolean(focusStatus)
+                        attachedHandouts.length === 0)
                     }
-                    title="发送 (Enter)"
+                    title={sendLockReason ?? '发送 (Enter)'}
                   >
-                    <ArrowUp size={16} />
+                    {sendLockReason && !mandatoryPendingDice && activeCampaign?.status !== 'archived' ? (
+                      <Loader2 size={15} className="spin" />
+                    ) : (
+                      <ArrowUp size={16} />
+                    )}
                   </button>
                 </div>
               </>

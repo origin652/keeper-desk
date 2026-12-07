@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::webview::DownloadEvent;
+use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(windows)]
@@ -143,6 +143,43 @@ async fn close_module_download_window(app: tauri::AppHandle) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let parsed: tauri::Url = url
+        .trim()
+        .parse()
+        .map_err(|e| format!("无效的链接：{e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("仅支持 http/https 链接".into());
+    }
+    let url_str = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &url_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url_str)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url_str)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn open_module_download_window(
     app: tauri::AppHandle,
     url: String,
@@ -174,36 +211,29 @@ async fn open_module_download_window(
         format!("下载魔都 CoC 模组 · {}（下载完成后将自动关闭）", title.trim())
     };
 
-    // Keep target="_blank" download links (including inside Lanzou's download iframe) inside this
-    // popup WebView2 so on_download reliably captures the file and auto-closes the window.
-    let same_win_js = r#"
-        try {
-            window.open = function(u) {
-                if (typeof u === 'string' && u) { window.location.href = u; }
-                return window;
-            };
-            document.addEventListener('click', function(ev) {
-                var el = ev.target;
-                var a = el && el.closest ? el.closest('a[target]') : null;
-                if (a && a.href && a.getAttribute('target') === '_blank') {
-                    a.removeAttribute('target');
-                }
-            }, true);
-        } catch (_) {}
-    "#;
-
     let dest_for_cb = dest_dir.clone();
     let marker_for_cb = done_marker.clone();
+    let app_for_new_win = app.clone();
 
+    // Standard Chrome Desktop UA + clean incognito jar + native on_new_window redirect so
+    // target="_blank" download links (e.g. Lanzou's iframe buttons) navigate inside this
+    // monitored popup window and trigger on_download cleanly without injecting any JS.
     let mut builder = WebviewWindowBuilder::new(
         &app,
         "module-download",
         WebviewUrl::External(parsed_url),
     )
     .title(&win_title)
-    .inner_size(980.0, 700.0)
+    .inner_size(1040.0, 740.0)
     .center()
-    .initialization_script_for_all_frames(same_win_js)
+    .incognito(true)
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    .on_new_window(move |new_url, _features| {
+        if let Some(win) = app_for_new_win.get_webview_window("module-download") {
+            let _ = win.navigate(new_url);
+        }
+        NewWindowResponse::Deny
+    })
     .on_download(move |webview, event| {
         match event {
             DownloadEvent::Requested { url: _, destination } => {
@@ -270,7 +300,8 @@ fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             open_module_download_window,
-            close_module_download_window
+            close_module_download_window,
+            open_external_url
         ])
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {

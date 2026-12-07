@@ -1422,14 +1422,29 @@ class ModuleDownloadActionReq(BaseModel):
     action: str  # 'reroll' | 'cancel'
 
 
+class PrequelCancelledError(Exception):
+    """Raised when the user cancels a pending CNMods download before prequel evolution starts."""
+
+
 @app.post("/api/campaigns/{campaign_id}/module-download/action")
 async def module_download_action(campaign_id: str, req: ModuleDownloadActionReq):
-    slot = _pending_module_downloads.get(campaign_id)
-    if not slot:
-        raise HTTPException(status_code=404, detail="当前没有等待中的模组下载任务")
     act = (req.action or "").strip().lower()
     if act not in ("reroll", "cancel"):
         raise HTTPException(status_code=400, detail="仅支持 reroll 或 cancel")
+    slot = _pending_module_downloads.get(campaign_id)
+    if not slot:
+        if act == "cancel":
+            # Graceful fallback: if the campaign is an empty unfinished prequel, clean it up anyway
+            try:
+                db = campaign_mgr.get_db(campaign_id)
+                if db.get_meta().get("status") == "prequel" and not db.list_stream_entries():
+                    await acp_mgr.close_session(campaign_id)
+                    campaign_mgr.delete_campaign(campaign_id)
+                    await hub.broadcast(campaign_id, "prequel_cancelled", {"campaignId": campaign_id})
+                    return {"ok": True, "action": "cancel", "deleted": True}
+            except FileNotFoundError:
+                return {"ok": True, "action": "cancel", "deleted": True}
+        raise HTTPException(status_code=404, detail="当前没有等待中的模组下载任务")
     slot["action"] = act
     slot["event"].set()
     return {"ok": True, "action": act}
@@ -1678,7 +1693,7 @@ async def _acquire_cnmods_module_with_browser_wait(
                     ev.clear()
                     act = slot.get("action")
                     if act == "cancel":
-                        raise RuntimeError("已取消本次魔都模组下载开团。")
+                        raise PrequelCancelledError("已取消本次魔都模组下载开团。")
                     if act == "reroll" and specific_key_id is None:
                         break  # outer loop draws another unplayed CNMods CoC module
                     if act == "manual_upload" and slot.get("manual_text"):
@@ -2078,6 +2093,13 @@ async def _run_prequel_background(
             },
         )
         sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+    except PrequelCancelledError:
+        try:
+            await acp_mgr.close_session(campaign_id)
+        except Exception:
+            pass
+        campaign_mgr.delete_campaign(campaign_id)
+        await hub.broadcast(campaign_id, "prequel_cancelled", {"campaignId": campaign_id})
     except Exception as exc:
         err_msg = str(exc) or f"{type(exc).__name__}"
         await hub.broadcast(campaign_id, "prequel_error", {"message": err_msg})

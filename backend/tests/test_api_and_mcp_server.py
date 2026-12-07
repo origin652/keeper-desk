@@ -2713,6 +2713,37 @@ def test_cnmods_coc_only_filter_and_browser_download_handoff(tmp_path: Path, mon
     # Staging directory cleaned up after acquisition
     assert not (cdir / ".internal" / "dl_staging").exists()
 
+    # 4. Verify cancelling a pending CNMods download deletes the unfinished prequel campaign completely
+    meta_c = cm.create_campaign(preference="测试取消删除", module_origin="cnmods")
+    cid_c = meta_c["id"]
+    cdir_c = cm.campaign_dir(cid_c)
+    assert cdir_c.is_dir()
+
+    cancel_events: list[str] = []
+
+    async def fake_broadcast_cancel(camp_id: str, ev_type: str, payload: dict):
+        cancel_events.append(ev_type)
+        if ev_type == "prequel_download_needed":
+            slot = app_main._pending_module_downloads[camp_id]
+            slot["action"] = "cancel"
+            slot["event"].set()
+
+    monkeypatch.setattr(app_main.hub, "broadcast", fake_broadcast_cancel)
+    asyncio.run(
+        app_main._run_prequel_background(
+            campaign_id=cid_c,
+            preference="测试取消删除",
+            use_real_event_search=False,
+            module_origin="cnmods",
+            module_mode="faithful",
+            cnmods_key_id=2001,
+        )
+    )
+    assert "prequel_cancelled" in cancel_events
+    assert "prequel_error" not in cancel_events
+    assert not cdir_c.exists()
+
+
 
 
 

@@ -255,6 +255,25 @@ export function App() {
     window.open(prompt.url, '_blank', 'noopener,noreferrer')
   }, [])
 
+  const openExternalDownloadUrl = useCallback(async (url: string) => {
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+        }
+      }
+    ).__TAURI__?.core?.invoke
+    if (tauriInvoke) {
+      try {
+        await tauriInvoke('open_external_url', { url })
+        return
+      } catch {
+        // fallback below
+      }
+    }
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }, [])
+
   const closeDownloadPopup = useCallback(async () => {
     const tauriInvoke = (
       window as unknown as {
@@ -354,6 +373,34 @@ export function App() {
       showToast(`读取存档失败：${String(err)}`)
     }
   }, [showToast])
+
+  const removeCancelledCampaignFromUi = useCallback(
+    (cancelledId: string) => {
+      setPrequelState((prev) => ({ ...prev, running: false }))
+      setDownloadPrompt(null)
+      setDownloadError('')
+      lastAutoOpenedDownloadRef.current = ''
+      setFocusStatus(null)
+      void closeDownloadPopup()
+      setCampaigns((prev) => {
+        const remaining = prev.filter((c) => c.id !== cancelledId)
+        if (activeCampaignId === cancelledId) {
+          const nextCamp = remaining.find((c) => !c.shelved) ?? remaining[0]
+          if (nextCamp) {
+            void loadLiveCampaign(nextCamp.id)
+          } else {
+            setActiveCampaignId('')
+            setEntries([])
+            setHandouts([])
+            setNotes([])
+            setCharacterBoard(EMPTY_CHARACTER_BOARD)
+          }
+        }
+        return remaining
+      })
+    },
+    [activeCampaignId, closeDownloadPopup, loadLiveCampaign]
+  )
 
   // Initial backend probe & saved campaign list
   useEffect(() => {
@@ -673,6 +720,10 @@ export function App() {
                 : prev
             )
           }
+        } else if (type === 'prequel_cancelled') {
+          const cid = String(payload.campaignId ?? activeCampaignId)
+          removeCancelledCampaignFromUi(cid)
+          showToast('已取消本次开团并清理未完成存档')
         } else if (type === 'prequel_error' || type === 'error') {
           setPrequelState((prev) => ({ ...prev, running: false }))
           setDownloadPrompt(null)
@@ -722,7 +773,14 @@ export function App() {
       wsRef.current?.close()
       wsRef.current = null
     }
-  }, [activeCampaignId, isLiveCampaign, showToast, openDownloadPopup, closeDownloadPopup])
+  }, [
+    activeCampaignId,
+    isLiveCampaign,
+    showToast,
+    openDownloadPopup,
+    closeDownloadPopup,
+    removeCancelledCampaignFromUi,
+  ])
 
   const openHandout = (handoutId: string) => {
     setHandouts((prev) =>
@@ -2511,6 +2569,13 @@ export function App() {
             onReopenDownload={() => {
               if (downloadPrompt) void openDownloadPopup(downloadPrompt)
             }}
+            onOpenExternalBrowser={() => {
+              if (downloadPrompt?.url) {
+                void closeDownloadPopup()
+                void openExternalDownloadUrl(downloadPrompt.url)
+                showToast('已在默认浏览器打开下载页，下载到系统「下载」文件夹后将自动接管')
+              }
+            }}
             onManualUpload={async (file) => {
               if (!activeCampaignId) return
               setDownloadError('')
@@ -2533,15 +2598,15 @@ export function App() {
             }}
             onCancelDownload={async () => {
               if (!activeCampaignId) return
+              const targetId = activeCampaignId
               await closeDownloadPopup()
-              setDownloadPrompt(null)
-              setDownloadError('')
-              lastAutoOpenedDownloadRef.current = ''
               try {
-                await api.moduleDownloadAction(activeCampaignId, 'cancel')
+                await api.moduleDownloadAction(targetId, 'cancel')
               } catch {
-                setPrequelState((prev) => ({ ...prev, running: false }))
+                // ignore if backend already cleaned up
               }
+              removeCancelledCampaignFromUi(targetId)
+              showToast('已取消本次开团并删除未完成存档')
             }}
           />
         )}

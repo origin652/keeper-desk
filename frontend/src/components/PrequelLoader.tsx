@@ -19,6 +19,7 @@ interface PrequelLoaderProps {
   downloadPrompt?: PrequelDownloadPrompt | null
   downloadError?: string
   onReopenDownload?: () => void
+  onOpenExternalBrowser?: () => void
   onManualUpload?: (file: File) => void
   onRerollDownload?: () => void
   onCancelDownload?: () => void
@@ -48,6 +49,7 @@ export function PrequelLoader({
   downloadPrompt,
   downloadError,
   onReopenDownload,
+  onOpenExternalBrowser,
   onManualUpload,
   onRerollDownload,
   onCancelDownload,
@@ -137,6 +139,12 @@ export function PrequelLoader({
                 <ExternalLink size={14} />
                 <span>重新打开下载窗</span>
               </button>
+              {onOpenExternalBrowser && (
+                <button type="button" className="btn-ghost" onClick={onOpenExternalBrowser}>
+                  <ExternalLink size={14} />
+                  <span>默认浏览器打开</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-ghost"
@@ -153,7 +161,7 @@ export function PrequelLoader({
               )}
               <button type="button" className="btn-ghost" onClick={onCancelDownload}>
                 <X size={14} />
-                <span>取消</span>
+                <span>取消并删除</span>
               </button>
             </div>
           </div>

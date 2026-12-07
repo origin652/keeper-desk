@@ -185,6 +185,22 @@ class CampaignManager:
         db.set_kv("investigator_sheet", blank_sheet)
         return meta
 
+    def delete_campaign(self, campaign_id: str) -> bool:
+        """Permanently delete a campaign folder (used to clean up cancelled unfinished prequels)."""
+        import gc
+        import time
+
+        cdir = self.campaign_dir(campaign_id)
+        if not cdir.exists():
+            return False
+        for _ in range(5):
+            gc.collect()
+            shutil.rmtree(cdir, ignore_errors=True)
+            if not cdir.exists():
+                return True
+            time.sleep(0.08)
+        return not cdir.exists()
+
     def list_campaigns(self) -> list[dict[str, Any]]:
         results: list[tuple[float, dict[str, Any]]] = []
         for child in self.campaigns_root.iterdir():

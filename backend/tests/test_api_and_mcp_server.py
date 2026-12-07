@@ -2293,6 +2293,33 @@ def test_scheme_c_orthogonal_bid_competition_and_bounded_2beat_reactions(tmp_pat
     assert cid not in app_main._turn_preconsulted_npc
 
 
+def test_stealth_filter_and_thought_leak_sanitizer():
+    from app.stealth_filter import is_stealth_tool, sanitize_leaked_thought_text
+
+    assert is_stealth_tool("set_scene_presence") is True
+    assert is_stealth_tool("cancel_npc_alarm") is True
+
+    # Normal narration with English proper nouns must be completely untouched
+    normal = "你们走回 Hardwicke Arms 旅店，柜台后放着一份 Ouse Drainage Board 的公函。"
+    assert sanitize_leaked_thought_text(normal) == normal
+
+    # Real upstream thought leak with duplicated Chinese draft -> keeps clean final rewrite only
+    leaked = (
+        "你端起木格箱随万斯上了二楼，把药水搁在客房五斗柜旁，落锁后走回楼下偏厅。\n\n"
+        "挂钟指针刚走过四点三刻。\n\n"
+        'Wait—let\'s check `"四点三刻"` (`16:45`, whereas clock is `16:48`)! '
+        "Even cleaner: `刚走过四点三刻`. Let's send it cleanly!"
+        "你端起木格箱随万斯上了二楼，把药水搁在客房五斗柜旁，落锁妥当后走回楼下偏厅。\n\n"
+        "门廊木梁上的挂钟摆针稳稳晃动，指针刚走过四点三刻。"
+    )
+    cleaned = sanitize_leaked_thought_text(leaked)
+    assert "Wait" not in cleaned
+    assert "Let's send it cleanly" not in cleaned
+    assert cleaned.count("你端起木格箱") == 1
+    assert "门廊木梁上的挂钟摆针稳稳晃动" in cleaned
+
+
+
 
 
 

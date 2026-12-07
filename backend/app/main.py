@@ -43,6 +43,7 @@ from app.novel_generator import (
     read_generated_novel,
     save_generated_novel,
 )
+from app.stealth_filter import sanitize_leaked_thought_text
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
 from mcp_server.archives import (
@@ -953,7 +954,7 @@ async def _run_kp_turn(
         return {"entry": None, "cancelled": True}
 
     entry = None
-    cleaned_full = full_text.strip()
+    cleaned_full = sanitize_leaked_thought_text(full_text)
     if cleaned_full and cleaned_full not in ("。", "…", "...", "（无）", "无"):
         entry = {
             "id": stream_id,

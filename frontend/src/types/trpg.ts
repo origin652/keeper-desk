@@ -328,6 +328,7 @@ export interface CampaignSummary {
   currentAct?: ActRecord | null
   acts?: ActRecord[]
   kpDirective?: string
+  difficultyMode?: 'classic' | 'beginner'
   moduleOrigin?: 'original' | 'upload' | 'online_free'
   moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
   sourceModuleTitle?: string

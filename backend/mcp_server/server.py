@@ -13,7 +13,11 @@ import argparse
 import contextvars
 import json
 import os
+import random
+import re
+import shutil
 import sys
+import time
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -819,9 +823,21 @@ def apply_damage_and_heal(
 
 @mcp.tool()
 def roll_characteristics(sets: int = 1) -> dict[str, Any]:
-    """按 CoC 7e 官方规则随机掷出 1~3 组基础属性与幸运值，供玩家车卡挑选。"""
+    """按 CoC 7e 官方规则随机掷出 1~3 组基础属性与幸运值，供玩家车卡挑选。若本局为「新手友好」模式，自动附带幸运保底 ≥ 55。"""
     count = max(1, min(5, int(sets)))
-    return {"sets": [roll_characteristics_set() for _ in range(count)]}
+    diff_mode = str(_db().get_meta().get("difficultyMode") or "classic")
+    rolled_sets = [roll_characteristics_set() for _ in range(count)]
+    if diff_mode == "beginner":
+        for s in rolled_sets:
+            if int(s.get("luck", 50)) < 55:
+                s["luck_raw"] = s["luck"]
+                s["luck"] = 55
+        return {
+            "sets": rolled_sets,
+            "difficultyMode": "beginner",
+            "note": "本局为「新手友好」模式：起步幸运已自动保底 ≥ 55，且后续跨幕时会自动小幅回补幸运；剧情张力与矛盾不变，但对无预警一击即死提供缓冲。",
+        }
+    return {"sets": rolled_sets, "difficultyMode": "classic"}
 
 
 @mcp.tool()
@@ -1239,13 +1255,141 @@ def start_new_act(
         }
     )
 
+    beginner_luck_recovery: dict[str, Any] | None = None
+    if (
+        str(meta.get("difficultyMode") or "classic") == "beginner"
+        and kind == "act"
+        and next_number >= 2
+    ):
+        sheet = _get_sheet()
+        old_luck = int(sheet["vitals"].get("luck", 50))
+        gain = random.randint(1, 10)
+        new_luck = min(99, old_luck + gain)
+        sheet["vitals"]["luck"] = new_luck
+        _save_sheet(sheet, sync_excel=True)
+        _push_ui_event("investigator_updated", {"investigator": sheet})
+        beginner_luck_recovery = {"gained": new_luck - old_luck, "before": old_luck, "after": new_luck}
+
     _push_ui_event("stream_entry", {"entry": stream_entry})
     _push_ui_event("campaign_meta_updated", {"meta": meta})
-    return {
+    out: dict[str, Any] = {
         "created": True,
         "act": act_record,
         "totalActs": len(acts),
         "cooldownNote": cooldown_note,
+    }
+    if beginner_luck_recovery is not None:
+        out["beginnerLuckRecovery"] = beginner_luck_recovery
+    return out
+
+
+@mcp.tool()
+def retire_and_hand_off_investigator(
+    fate: Literal["dead", "insane", "retired"],
+    epitaph: str,
+    successor_hook: str = "",
+) -> dict[str, Any]:
+    """当单人团调查员确认死亡、陷入永久疯狂或彻底退出，且玩家选择「换人接棒续查」时调用：无损封存原调查员档案与 `.xlsx`，重置角色卡位并切回 `chargen` 接棒车卡态（完整保留全部明仓档案、玩家笔记本、核心 NPC 记忆与世界时钟）。"""
+    db = _db()
+    meta = db.get_meta()
+    old_sheet = _get_sheet()
+    old_name = str(old_sheet.get("name") or "前任调查员").strip()
+    old_occ = str(old_sheet.get("occupation") or "").strip()
+
+    # Non-destructively archive fallen investigator's Excel copy
+    cdir = _cdir()
+    old_xlsx_name = str(old_sheet.get("excelFileName") or "investigator.xlsx").strip() or "investigator.xlsx"
+    old_xlsx_path = cdir / old_xlsx_name
+    safe_tag = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", old_name).strip("_") or "investigator"
+    archived_xlsx_name = f"fallen_{safe_tag}_{int(time.time())}.xlsx"
+    if old_xlsx_path.is_file():
+        shutil.copy2(old_xlsx_path, cdir / archived_xlsx_name)
+
+    fate_labels = {"dead": "殒命", "insane": "陷入永久疯狂", "retired": "退场"}
+    fate_cn = fate_labels.get(fate, "退场")
+    fallen_list = list(meta.get("fallenInvestigators") or [])
+    fallen_record = {
+        "name": old_name,
+        "occupation": old_occ,
+        "fate": fate,
+        "fateLabel": fate_cn,
+        "epitaph": epitaph.strip(),
+        "inGameTime": str(meta.get("inGameTime") or ""),
+        "location": str(meta.get("location") or ""),
+        "archivedExcel": archived_xlsx_name,
+        "sheet": old_sheet,
+    }
+    fallen_list.append(fallen_record)
+
+    # Clear active madness bout if any
+    db.set_kv("madness_bout", None)
+    _push_ui_event("madness_bout_updated", {"madnessBout": None})
+
+    # Seed clean successor sheet slot while preserving campaign handouts, notes, and NPC memories
+    chars = {"STR": 50, "CON": 50, "SIZ": 55, "DEX": 50, "APP": 50, "INT": 60, "POW": 50, "EDU": 60}
+    derived = compute_derived_stats(chars, age=25)
+    blank_sheet = {
+        "name": "待接棒车卡",
+        "occupation": "待定",
+        "age": 25,
+        "era": str(meta.get("era") or old_sheet.get("era") or "待定"),
+        "residence": "",
+        "excelFileName": "investigator.xlsx",
+        "characteristics": chars,
+        "vitals": {
+            "hp": derived["hp_max"],
+            "hpMax": derived["hp_max"],
+            "mp": derived["mp_max"],
+            "mpMax": derived["mp_max"],
+            "san": derived["starting_san"],
+            "sanMax": derived["san_max"],
+            "sanStartOfDay": derived["starting_san"],
+            "luck": 55 if str(meta.get("difficultyMode") or "classic") == "beginner" else 50,
+            "db": derived["db"],
+            "build": derived["build"],
+            "mov": derived["mov"],
+            "majorWound": False,
+        },
+        "madnessState": "清醒",
+        "creditRating": 0,
+        "cash": "",
+        "skills": default_skills_for_chars(chars),
+        "backstory": [
+            {"label": "个人形象", "value": ""},
+            {"label": "思想信念", "value": ""},
+            {"label": "重要之人", "value": ""},
+            {"label": "意义非凡之地", "value": ""},
+            {"label": "宝贵之物", "value": ""},
+            {"label": "特质", "value": ""},
+        ],
+        "gear": [],
+        "stashedGear": [],
+    }
+    _save_sheet(blank_sheet, sync_excel=True)
+
+    meta = db.update_meta(
+        {
+            "status": "chargen",
+            "investigatorName": "待接棒车卡",
+            "fallenInvestigators": fallen_list,
+        }
+    )
+    divider = {
+        "id": f"sys-handoff-{uuid.uuid4().hex[:8]}",
+        "type": "system_divider",
+        "label": f"调查员【{old_name}】{fate_cn} · 换人接棒车卡（明仓档案、笔记本与世界进度已完整保留）",
+        "timestamp": str(meta.get("inGameTime") or ""),
+    }
+    db.append_stream_entry(divider)
+    _push_ui_event("stream_entry", {"entry": divider})
+    _push_ui_event("campaign_meta_updated", {"meta": meta})
+    _push_ui_event("investigator_updated", {"investigator": blank_sheet})
+    return {
+        "handed_off": True,
+        "fallen": {"name": old_name, "fate": fate, "archivedExcel": archived_xlsx_name},
+        "status": "chargen",
+        "successor_hook": successor_hook.strip(),
+        "next_step": "请向玩家交代前任调查员的结局与遗留线索，引导其车一位新调查员、通过顶部快捷栏关联已有老卡，或接管本局某位同行 NPC 继续调查；确认后将 `status` 改回 `active` 继续推进世界时钟。",
     }
 
 

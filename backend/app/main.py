@@ -301,6 +301,10 @@ def _build_style_anchor(
         extra_clauses.append(
             "7) 原汁原味模组保真：本局按原模组忠实带团，涉及细节、房间描述或线索措辞拿不准时可随时调用 `read_source_module` 核对暗仓原稿。"
         )
+    if str(meta.get("difficultyMode") or "classic") == "beginner":
+        extra_clauses.append(
+            "8) 新手友好模式（张力不减 · 宽容容错）：保持完整的克苏鲁悬疑、立场冲突与时间压迫，绝不削弱故事矛盾；但在规则上提供缓冲：① 关闭无预警一击即死，致命重击优先转为重伤濒死/昏迷被俘/同行抢救（付出丢装备、留伤疤或局势恶化的真实代价换一线生机）；② 高致命风险动作前把环境危险征兆写得更清晰一分，失败推演优先添麻烦/耗时/轻伤而非卡死主线；③ 掉 SAN 取刻度温和端；④ 玩家一时卡壳时，允许在场友方 NPC 更自然地用符合人设的口吻顺嘴提醒关键疑点（绝不列 1/2/3 菜单或替玩家做决定）。"
+        )
     if presence_note:
         extra_clauses.append(presence_note)
     if act_note:
@@ -1328,6 +1332,7 @@ class CreateCampaignReq(BaseModel):
     useRealEventSearch: bool = True
     useScifiSparks: bool = False
     campaignScope: str = "standard"  # 'short' | 'standard' | 'long'
+    difficultyMode: str = "classic"  # 'classic' | 'beginner'
     archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
     kpDirective: str = ""            # Optional freeform global KP directive (persists entire campaign)
     moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free'
@@ -1340,6 +1345,10 @@ class CreateCampaignReq(BaseModel):
 
 class UpdateDirectiveReq(BaseModel):
     kpDirective: str = ""
+
+
+class UpdateDifficultyReq(BaseModel):
+    difficultyMode: str = "classic"  # 'classic' | 'beginner'
 
 
 @app.post("/api/modules/extract")
@@ -1380,6 +1389,17 @@ async def update_campaign_directive(campaign_id: str, req: UpdateDirectiveReq):
     await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
     return {"saved": True, "kpDirective": cleaned, "meta": meta}
+
+
+@app.put("/api/campaigns/{campaign_id}/difficulty")
+async def update_campaign_difficulty(campaign_id: str, req: UpdateDifficultyReq):
+    """Switch this campaign between 'classic' (Classic CoC 7e) and 'beginner' (Beginner-friendly tension) at any time."""
+    db = campaign_mgr.get_db(campaign_id)
+    mode = "beginner" if req.difficultyMode == "beginner" else "classic"
+    meta = db.update_meta({"difficultyMode": mode})
+    await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+    return {"saved": True, "difficultyMode": mode, "meta": meta}
 
 
 class ShelveCampaignReq(BaseModel):
@@ -1693,10 +1713,15 @@ async def _run_prequel_background(
             if clean_directive
             else ""
         )
+        beginner_brief_note = (
+            "\n（本局为「新手友好」模式：车卡阶段请主动替玩家省去繁琐公式，给出 2~3 个贴合舞台且可一键微调的成型职业方向，轻松两三轮即可落地开演；同时简要告知起步幸运已保底 ≥ 55、跨幕可回补，无需担心复杂规则。）\n"
+            if str(meta.get("difficultyMode") or "classic") == "beginner"
+            else ""
+        )
         briefing_prompt = (
             "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并调用 `read_kp_memo` 恢复本局已落盘的前传真相、现场现状与核心角色名册。\n"
             "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。"
-            f"{brief_dir_note}\n"
+            f"{brief_dir_note}{beginner_brief_note}\n"
             "现在请直接向刚入局的玩家输出：\n"
             "1. 一段克制平实、有真实年代质感的无剧透开局背景简报（时代、地点、气候与把调查员卷入其中的自然契机）；\n"
             "2. 结合本局表层舞台与开局处境，给出简短无剧透的【车卡参考与入局边界】：若本局开局处境对调查员的在场身份前提、随身携带范围或外部联络存在客观限制，务必在车卡前如实说清（导入老卡时说明暂不便随身的大件可先归入「存放他处」），无特殊限制则简略带过；顺带提供若干贴合表层舞台的职业方向软建议（不锁死，亦完全欢迎自由车卡或导入已有 `.xlsx` 车卡）；\n"
@@ -1776,6 +1801,7 @@ async def create_campaign(req: CreateCampaignReq):
         source_module_title=src_title,
         source_module_text=src_text,
         source_module_key=src_key,
+        difficulty_mode=req.difficultyMode,
     )
     asyncio.create_task(
         _run_prequel_background(

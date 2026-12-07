@@ -28,6 +28,7 @@ import {
   RefreshCw,
   Link2,
   Upload,
+  ShieldCheck,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { ChatStream } from './components/ChatStream'
@@ -1250,7 +1251,8 @@ export function App() {
           opts.kpDirective,
           opts.moduleOrigin,
           opts.moduleMode,
-          opts.stagedModuleToken
+          opts.stagedModuleToken,
+          opts.difficultyMode
         )
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])
@@ -1945,6 +1947,39 @@ export function App() {
                   </div>
                 )}
               </>
+            )}
+
+            {isLiveCampaign && (
+              <button
+                className={`ghost-top-btn ${activeCampaign.difficultyMode === 'beginner' ? 'active' : ''}`}
+                onClick={async () => {
+                  if (!activeCampaignId) return
+                  const next = activeCampaign.difficultyMode === 'beginner' ? 'classic' : 'beginner'
+                  try {
+                    await api.updateDifficulty(activeCampaignId, next)
+                    setCampaigns((prev) =>
+                      prev.map((c) =>
+                        c.id === activeCampaignId ? { ...c, difficultyMode: next } : c
+                      )
+                    )
+                    showToast(
+                      next === 'beginner'
+                        ? '已切换为「新手友好」模式（张力不减，开启防秒杀缓冲与跨幕回补幸运）'
+                        : '已切换为「经典冷峻」CoC 7e 标准模式'
+                    )
+                  } catch (err) {
+                    showToast(`切换失败：${String(err)}`)
+                  }
+                }}
+                title={
+                  activeCampaign.difficultyMode === 'beginner'
+                    ? '当前为新手友好模式（点击可切换为经典冷峻 CoC 7e）'
+                    : '当前为经典冷峻 CoC 7e（点击可切换为新手友好模式）'
+                }
+              >
+                <ShieldCheck size={14} />
+                <span>{activeCampaign.difficultyMode === 'beginner' ? '新手友好' : '经典模式'}</span>
+              </button>
             )}
 
             {isLiveCampaign && (

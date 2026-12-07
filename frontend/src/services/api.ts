@@ -285,7 +285,8 @@ export const api = {
     kpDirective = '',
     moduleOrigin: 'original' | 'upload' | 'online_free' = 'original',
     moduleMode: 'faithful' | 'reskin' | 'evolve' = 'reskin',
-    stagedModuleToken = ''
+    stagedModuleToken = '',
+    difficultyMode: 'classic' | 'beginner' = 'classic'
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -302,6 +303,7 @@ export const api = {
         moduleOrigin,
         moduleMode,
         stagedModuleToken,
+        difficultyMode,
       }),
     }),
 
@@ -337,6 +339,15 @@ export const api = {
       {
         method: 'PUT',
         body: JSON.stringify({ kpDirective }),
+      }
+    ),
+
+  updateDifficulty: (id: string, difficultyMode: 'classic' | 'beginner') =>
+    apiJson<{ saved: boolean; difficultyMode: 'classic' | 'beginner'; meta: CampaignSummary }>(
+      `/api/campaigns/${id}/difficulty`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ difficultyMode }),
       }
     ),
 

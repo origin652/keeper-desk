@@ -13,6 +13,7 @@ import {
 import { api, type AcpAuthStatus } from '../services/api'
 
 export type CampaignScope = 'short' | 'standard' | 'long'
+export type DifficultyMode = 'classic' | 'beginner'
 export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
 export type ModuleOrigin = 'original' | 'upload' | 'online_free'
 export type ModuleMode = 'faithful' | 'reskin' | 'evolve'
@@ -22,6 +23,7 @@ export interface NewCampaignOptions {
   useRealEventSearch: boolean
   useScifiSparks: boolean
   campaignScope: CampaignScope
+  difficultyMode: DifficultyMode
   archiveRegion: ArchiveRegion
   kpDirective: string
   moduleOrigin: ModuleOrigin
@@ -57,6 +59,19 @@ const SCOPE_OPTS: Array<{ value: CampaignScope; label: string; desc: string }> =
   { value: 'short', label: '紧凑短团', desc: '~30-60 轮 · 2-3 NPC' },
   { value: 'standard', label: '标准中团', desc: '~80-150 轮 · 3-4 NPC' },
   { value: 'long', label: '长篇沙盒', desc: '200+ 轮 · 5-6 NPC' },
+]
+
+const DIFFICULTY_OPTS: Array<{ value: DifficultyMode; label: string; desc: string }> = [
+  {
+    value: 'classic',
+    label: '经典冷峻',
+    desc: '标准 CoC 7e 硬核规则与冷峻代价，适合熟悉跑团节奏的玩家',
+  },
+  {
+    value: 'beginner',
+    label: '新手友好',
+    desc: '故事张力不减 · 防无预警秒杀 · 起步幸运≥55 且跨幕回补 · 风险征兆更清晰',
+  },
 ]
 
 const REGION_OPTS: Array<{ value: ArchiveRegion; label: string }> = [
@@ -108,6 +123,7 @@ export function NewCampaignModal({
   const [useRealEventSearch, setUseRealEventSearch] = useState(true)
   const [useScifiSparks, setUseScifiSparks] = useState(false)
   const [campaignScope, setCampaignScope] = useState<CampaignScope>('standard')
+  const [difficultyMode, setDifficultyMode] = useState<DifficultyMode>('classic')
   const [archiveRegion, setArchiveRegion] = useState<ArchiveRegion>('any')
   const [kpModel, setKpModel] = useState('')
   const [kpThoughtLevel, setKpThoughtLevel] = useState('high')
@@ -313,6 +329,28 @@ export function NewCampaignModal({
             />
           </div>
 
+          <div className="field-group">
+            <label className="field-label">规则体验模式（开局后也可随时在顶栏切换）</label>
+            <div
+              className="scope-grid"
+              style={{ gridTemplateColumns: '1fr 1fr' }}
+              role="radiogroup"
+              aria-label="规则体验模式"
+            >
+              {DIFFICULTY_OPTS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`scope-option ${difficultyMode === opt.value ? 'active' : ''}`}
+                  onClick={() => setDifficultyMode(opt.value)}
+                >
+                  <strong>{opt.label}</strong>
+                  <span>{opt.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           {!isFaithfulModule && (
             <>
               <div className="field-group">
@@ -459,6 +497,7 @@ export function NewCampaignModal({
                   useRealEventSearch: isFaithfulModule ? false : useRealEventSearch,
                   useScifiSparks: isFaithfulModule ? false : useScifiSparks,
                   campaignScope,
+                  difficultyMode,
                   archiveRegion,
                   kpDirective: kpDirective.trim(),
                   moduleOrigin: effectiveOrigin,

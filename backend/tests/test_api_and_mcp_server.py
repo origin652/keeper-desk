@@ -2452,6 +2452,70 @@ def test_list_and_link_existing_investigator_with_kp_fit_review(tmp_path: Path, 
     assert "奥利·冯" in captured[0]
 
 
+def test_beginner_mode_and_solo_investigator_handoff(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="新手友好与接棒测试", difficulty_mode="beginner")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    cdir = cm.campaign_dir(cid)
+    assert db.get_meta()["difficultyMode"] == "beginner"
+
+    # 1. Style anchor includes beginner mode clause without reducing plot tension
+    anchor = app_main._build_style_anchor(db.get_meta())
+    assert "新手友好模式" in anchor
+    assert "绝不削弱故事矛盾" in anchor
+    assert "关闭无预警一击即死" in anchor
+
+    # 2. Mid-campaign toggle API classic <-> beginner
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    client = TestClient(app_main.app)
+    r_cls = client.put(f"/api/campaigns/{cid}/difficulty", json={"difficultyMode": "classic"})
+    assert r_cls.status_code == 200 and r_cls.json()["difficultyMode"] == "classic"
+    r_beg = client.put(f"/api/campaigns/{cid}/difficulty", json={"difficultyMode": "beginner"})
+    assert r_beg.status_code == 200 and r_beg.json()["difficultyMode"] == "beginner"
+
+    with mcp_srv.use_campaign_context(db, cdir, tmp_path / "history.txt"):
+        # 3. Beginner mode roll_characteristics enforces Luck >= 55 floor
+        rolled = mcp_srv.roll_characteristics(sets=3)
+        assert rolled["difficultyMode"] == "beginner"
+        assert all(s["luck"] >= 55 for s in rolled["sets"])
+
+        # 4. Act 2 in beginner mode grants +1d10 Luck recovery
+        db.update_meta({"status": "active"})
+        sheet = db.get_kv("investigator_sheet")
+        sheet["name"] = "艾米丽·克拉克"
+        sheet["occupation"] = "记者"
+        sheet["vitals"]["luck"] = 40
+        db.set_kv("investigator_sheet", sheet)
+        act1 = mcp_srv.start_new_act("序幕试探")
+        assert "beginnerLuckRecovery" not in act1
+        act2 = mcp_srv.start_new_act("雨夜惊变")
+        assert "beginnerLuckRecovery" in act2
+        assert act2["beginnerLuckRecovery"]["gained"] >= 1
+        assert db.get_kv("investigator_sheet")["vitals"]["luck"] > 40
+
+        # 5. Solo investigator death/insanity handoff preserves handouts/NPCs & archives fallen .xlsx
+        db.upsert_core_npc("vance", "埃莉诺·万斯", "稽查员")
+        handoff = mcp_srv.retire_and_hand_off_investigator(
+            fate="dead",
+            epitaph="倒在钟楼暗道口，笔记本仍攥在怀中。",
+            successor_hook="报社同事收到她昨夜寄出的加急信后赶赴小镇。",
+        )
+        assert handoff["handed_off"] is True
+        assert handoff["status"] == "chargen"
+        assert (cdir / handoff["fallen"]["archivedExcel"]).is_file()
+        assert db.get_meta()["status"] == "chargen"
+        assert len(db.get_meta()["fallenInvestigators"]) == 1
+        assert db.get_meta()["fallenInvestigators"][0]["name"] == "艾米丽·克拉克"
+        # Core NPC & world state preserved intact
+        assert db.get_core_npc("vance") is not None
+
+
+
 
 
 

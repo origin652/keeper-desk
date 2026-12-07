@@ -83,6 +83,7 @@ class CampaignManager:
         source_module_title: str = "",
         source_module_text: str = "",
         source_module_key: str = "",
+        difficulty_mode: str = "classic",
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -102,6 +103,7 @@ class CampaignManager:
         region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
         origin = module_origin if module_origin in {"original", "upload", "online_free"} else "original"
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else ("reskin" if origin != "original" else "")
+        diff_mode = difficulty_mode if difficulty_mode in {"classic", "beginner"} else "classic"
 
         if source_module_text.strip():
             (cdir / ".internal" / "source_module.md").write_text(
@@ -126,6 +128,7 @@ class CampaignManager:
                 "useRealEventSearch": bool(use_real_event_search),
                 "useScifiSparks": bool(use_scifi_sparks),
                 "campaignScope": scope,
+                "difficultyMode": diff_mode,
                 "archiveRegion": region,
                 "kpDirective": kp_directive.strip()[:800],
                 "moduleOrigin": origin,

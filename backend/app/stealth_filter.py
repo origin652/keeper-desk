@@ -44,6 +44,7 @@ PUBLIC_FOCUS_MAP = (
     ("deliver_handout", "KP 正在整理纸质资料…"),
     ("update_handout_possession", "KP 正在更新档案持有状态…"),
     ("update_character_board", "KP 正在更新人物关系档…"),
+    ("update_map_board", "KP 正在更新勘察地图…"),
     ("emit_npc_speech", "在场人物正在回应…"),
     ("request_player_roll", "KP 正在准备检定…"),
     ("present_madness_choices", "理智正在动摇…"),

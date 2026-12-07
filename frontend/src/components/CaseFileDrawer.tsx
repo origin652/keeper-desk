@@ -15,7 +15,6 @@ import {
   Trash2,
   Plus,
   Compass,
-  ArrowUp,
   Maximize2,
   Briefcase,
   MapPin,
@@ -31,12 +30,14 @@ import type {
   HandoutCategory,
   HandoutItem,
   InvestigatorSheet,
+  MapBoard,
   MapChatMessage,
   PlayerNote,
   StashedItem,
 } from '../types/trpg'
 import { MarkdownContent } from './MarkdownContent'
 import { CharacterBoardView } from './CharacterBoardView'
+import { MapBoardView } from './MapBoardView'
 
 export type AuxTabKey = 'handouts' | 'notes' | 'characters' | 'map' | 'sheet'
 
@@ -52,6 +53,8 @@ interface CaseFileDrawerProps {
   characterRefreshing?: boolean
   handoutRefreshing?: boolean
   liveMode?: boolean
+  mapBoard: MapBoard
+  mapSupplementing?: boolean
   mapChat: MapChatMessage[]
   streamingMapMsg: { id: string; text: string } | null
   mapLoading: boolean
@@ -74,6 +77,8 @@ interface CaseFileDrawerProps {
   onFocusComposerWithNotes: () => void
   onSendMapMessage: (text: string) => void
   onClearMapChat: () => void
+  onSaveMapBoard: (board: MapBoard) => void
+  onSupplementMap: (instruction: string) => Promise<void> | void
   onUpdateInventory: (gear: string[], stashedGear: StashedItem[]) => void
   onRequestInventoryTransfer: (
     direction: 'stash' | 'retrieve',
@@ -266,6 +271,8 @@ export function CaseFileDrawer({
   characterRefreshing,
   handoutRefreshing,
   liveMode,
+  mapBoard,
+  mapSupplementing,
   mapChat,
   streamingMapMsg,
   mapLoading,
@@ -288,6 +295,8 @@ export function CaseFileDrawer({
   onFocusComposerWithNotes,
   onSendMapMessage,
   onClearMapChat,
+  onSaveMapBoard,
+  onSupplementMap,
   onUpdateInventory,
   onRequestInventoryTransfer,
   inventoryTransferLocked,
@@ -303,11 +312,20 @@ export function CaseFileDrawer({
   const [freeNoteText, setFreeNoteText] = useState('')
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
   const [editingComment, setEditingComment] = useState('')
-  const [mapInput, setMapInput] = useState('')
   const [sketchFitMode, setSketchFitMode] = useState<'fit' | 'scroll'>('fit')
   const [zoomedSketch, setZoomedSketch] = useState<{ title: string; svg: string } | null>(
     null
   )
+  const [drawerWidth, setDrawerWidth] = useState<number | null>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('keeper-desk-drawer-width'))
+      if (Number.isFinite(saved) && saved >= 340 && saved <= 720) return saved
+    } catch {
+      // ignore
+    }
+    return null
+  })
+  const [resizingDrawer, setResizingDrawer] = useState(false)
   const [inventoryOpen, setInventoryOpen] = useState(true)
   const [stashingIdx, setStashingIdx] = useState<number | null>(null)
   const [stashLocInput, setStashLocInput] = useState('')
@@ -315,23 +333,36 @@ export function CaseFileDrawer({
   const [selectedStashItems, setSelectedStashItems] = useState<string[]>([])
   const [batchStashLoc, setBatchStashLoc] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const mapBottomRef = useRef<HTMLDivElement>(null)
-  const mapTextareaRef = useRef<HTMLTextAreaElement>(null)
 
-  useEffect(() => {
-    if (activeTab === 'map') {
-      mapBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  const handleResizePointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (!open) return
+    ev.preventDefault()
+    const aside = ev.currentTarget.parentElement as HTMLElement | null
+    const startX = ev.clientX
+    const startW = aside ? aside.getBoundingClientRect().width : drawerWidth ?? 420
+    setResizingDrawer(true)
+    const onMove = (me: PointerEvent) => {
+      const maxW = Math.min(720, Math.round(window.innerWidth * 0.56))
+      const nextW = Math.round(Math.max(340, Math.min(maxW, startW + (startX - me.clientX))))
+      setDrawerWidth(nextW)
     }
-  }, [activeTab, mapChat.length, streamingMapMsg?.text])
-
-  const submitMapInput = () => {
-    const trimmed = mapInput.trim()
-    if (!trimmed || mapLoading) return
-    onSendMapMessage(trimmed)
-    setMapInput('')
-    if (mapTextareaRef.current) {
-      mapTextareaRef.current.style.height = 'auto'
+    const onUp = () => {
+      setResizingDrawer(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      setDrawerWidth((cur) => {
+        if (cur !== null) {
+          try {
+            window.localStorage.setItem('keeper-desk-drawer-width', String(cur))
+          } catch {
+            // ignore
+          }
+        }
+        return cur
+      })
     }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
   }
 
   const filteredHandouts = useMemo(() => {
@@ -367,7 +398,25 @@ export function CaseFileDrawer({
   ]
 
   return (
-    <aside className={`aux-pane ${open ? '' : 'closed'}`}>
+    <aside
+      className={`aux-pane ${open ? '' : 'closed'} ${resizingDrawer ? 'resizing' : ''}`}
+      style={open && drawerWidth ? { width: `${drawerWidth}px` } : undefined}
+    >
+      {open && (
+        <div
+          className="aux-resize-handle"
+          onPointerDown={handleResizePointerDown}
+          onDoubleClick={() => {
+            setDrawerWidth(null)
+            try {
+              window.localStorage.removeItem('keeper-desk-drawer-width')
+            } catch {
+              // ignore
+            }
+          }}
+          title="拖动调整侧栏宽度（双击恢复默认）"
+        />
+      )}
       <div className="aux-header">
         <div className="aux-tabs">
           <button
@@ -988,125 +1037,18 @@ export function CaseFileDrawer({
           onUpdatePlayerNote={onUpdateCharacterNote}
         />
       ) : activeTab === 'map' ? (
-        <div className="map-chat-container">
-          <div className="map-chat-toolbar">
-            <button
-              className="btn-secondary"
-              style={{ flex: 'none', padding: '5px 10px' }}
-              disabled={mapLoading}
-              onClick={() =>
-                onSendMapMessage(
-                  '请用清晰简洁的文字和 ASCII 方位示意图，总结目前我已探索过以及已知相对位置的区域地图。'
-                )
-              }
-            >
-              <Compass size={13} />
-              总结已探索地图
-            </button>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <span className="map-chat-hint">仅基于已探索公开记录 · 不入主栏</span>
-              {mapChat.length > 0 && (
-                <button
-                  className="icon-btn"
-                  style={{ width: 24, height: 24 }}
-                  disabled={mapLoading}
-                  onClick={onClearMapChat}
-                  title="清空侧栏地图对话"
-                >
-                  <Trash2 size={13} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="map-chat-scroll">
-            {mapChat.length === 0 && !streamingMapMsg && !mapLoading ? (
-              <div className="notebook-empty">
-                <Compass size={20} className="muted-icon" />
-                <p>区域地图与方位速记</p>
-                <span>
-                  点击上方「总结已探索地图」，或直接询问各处建筑、路线与相对方位。此处对话完全独立，不会进入主剧情栏，也绝不剧透未探索区域。
-                </span>
-              </div>
-            ) : (
-              <>
-                {mapChat.map((m) =>
-                  m.role === 'user' ? (
-                    <div key={m.id} className="map-msg-user-wrap animate-entry">
-                      <div className="map-msg-user">{m.content}</div>
-                    </div>
-                  ) : (
-                    <div
-                      key={m.id}
-                      className="map-msg-kp animate-entry"
-                      data-notable-source="探索地图"
-                    >
-                      <div className="map-msg-kp-head">
-                        <span>Keeper · 地图整理</span>
-                        {m.timestamp && <span className="tabular">{m.timestamp}</span>}
-                      </div>
-                      <div className="map-msg-kp-body">
-                        <MarkdownContent content={m.content} />
-                      </div>
-                    </div>
-                  )
-                )}
-
-                {streamingMapMsg && (
-                  <div className="map-msg-kp animate-entry">
-                    <div className="map-msg-kp-head">
-                      <span>Keeper · 地图整理</span>
-                      <span>整理中…</span>
-                    </div>
-                    <div className="map-msg-kp-body">
-                      <MarkdownContent content={streamingMapMsg.text} />
-                    </div>
-                  </div>
-                )}
-
-                {mapLoading && !streamingMapMsg?.text && (
-                  <div className="live-focus-bar animate-entry" style={{ paddingLeft: 2 }}>
-                    <span className="live-focus-dot pulse-dot" />
-                    <span>正在对照已探索记录整理地图…</span>
-                  </div>
-                )}
-                <div ref={mapBottomRef} />
-              </>
-            )}
-          </div>
-
-          <div className="map-chat-composer">
-            <div className="map-composer-box">
-              <textarea
-                ref={mapTextareaRef}
-                className="map-composer-textarea"
-                rows={1}
-                placeholder="询问方位、路线或局部平面图…"
-                value={mapInput}
-                onChange={(e) => {
-                  setMapInput(e.target.value)
-                  e.target.style.height = 'auto'
-                  e.target.style.height = `${Math.min(104, e.target.scrollHeight)}px`
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    submitMapInput()
-                  }
-                }}
-              />
-              <button
-                className="send-btn"
-                style={{ width: 26, height: 26 }}
-                onClick={submitMapInput}
-                disabled={!mapInput.trim() || mapLoading}
-                title="发送 (Enter)"
-              >
-                <ArrowUp size={14} />
-              </button>
-            </div>
-          </div>
-        </div>
+        <MapBoardView
+          board={mapBoard}
+          liveMode={Boolean(liveMode)}
+          supplementing={Boolean(mapSupplementing)}
+          mapChat={mapChat}
+          streamingMapMsg={streamingMapMsg}
+          mapLoading={mapLoading}
+          onSaveMapBoard={onSaveMapBoard}
+          onSupplementMap={onSupplementMap}
+          onSendMapMessage={onSendMapMessage}
+          onClearMapChat={onClearMapChat}
+        />
       ) : (
         <div className="aux-body">
           <input

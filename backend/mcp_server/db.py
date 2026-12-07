@@ -1340,3 +1340,287 @@ class CampaignDB:
             "在正文前调用 `start_new_act(title=...)` 顺势切入下一幕（标题严禁剧透未揭露真相）；"
             "若当前阶段已完整结束且剧情确实平稳无大转折，可调用 `reset_act_reminder(reason=...)` 重新开始计轮数。"
         )
+
+    # ---------- Interactive Spatial Map Board (Public, Spoiler-Free, Zero AI Clue Tags) ----------
+    def get_map_board(self) -> dict[str, Any]:
+        raw = self.get_kv("map_board", None)
+        if not isinstance(raw, dict):
+            return {
+                "currentLocationId": "",
+                "currentRoomId": "",
+                "nodes": [],
+                "edges": [],
+                "indoors": {},
+            }
+        return {
+            "currentLocationId": str(raw.get("currentLocationId") or "").strip(),
+            "currentRoomId": str(raw.get("currentRoomId") or "").strip(),
+            "nodes": [n for n in (raw.get("nodes") or []) if isinstance(n, dict)],
+            "edges": [e for e in (raw.get("edges") or []) if isinstance(e, dict)],
+            "indoors": raw.get("indoors") if isinstance(raw.get("indoors"), dict) else {},
+        }
+
+    def save_map_board(self, board: dict[str, Any]) -> dict[str, Any]:
+        """Persist full player-edited map board (coordinates & personal playerNote)."""
+        cleaned = {
+            "currentLocationId": str(board.get("currentLocationId") or "").strip(),
+            "currentRoomId": str(board.get("currentRoomId") or "").strip(),
+            "nodes": [n for n in (board.get("nodes") or []) if isinstance(n, dict) and n.get("id")],
+            "edges": [e for e in (board.get("edges") or []) if isinstance(e, dict) and e.get("from") and e.get("to")],
+            "indoors": board.get("indoors") if isinstance(board.get("indoors"), dict) else {},
+        }
+        self.set_kv("map_board", cleaned)
+        return cleaned
+
+    def merge_map_board(
+        self,
+        *,
+        nodes_upsert: list[dict[str, Any]] | None = None,
+        edges_upsert: list[dict[str, Any]] | None = None,
+        indoors_upsert: list[dict[str, Any]] | None = None,
+        current_location_id: str | None = None,
+        current_room_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Losslessly merge AI spatial updates into `map_board`.
+
+        Guarantees:
+        - NEVER overwrites player-dragged coordinates (`pos`) or player annotations (`playerNote`);
+        - NEVER stores AI clue counts or clue lists;
+        - Normalizes compass directions, status enums, and `current` location marker cleanly.
+        """
+        valid_kinds = {"hub", "building", "outdoor", "landmark", "hazard"}
+        valid_statuses = {"current", "visited", "heard", "locked"}
+        valid_dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"}
+        valid_edge_kinds = {"road", "trail", "water", "locked", "passage"}
+        valid_door_kinds = {"door", "locked", "stairs", "passage"}
+
+        board = self.get_map_board()
+        nodes: list[dict[str, Any]] = list(board["nodes"])
+        edges: list[dict[str, Any]] = list(board["edges"])
+        indoors: dict[str, Any] = dict(board["indoors"])
+        cur_loc = board["currentLocationId"]
+        cur_room = board["currentRoomId"]
+
+        node_map = {str(n["id"]): n for n in nodes if n.get("id")}
+        if nodes_upsert:
+            for item in nodes_upsert:
+                if not isinstance(item, dict):
+                    continue
+                nid = str(item.get("id") or "").strip()
+                name = str(item.get("name") or "").strip()
+                if not nid or not name:
+                    continue
+                prev = node_map.get(nid, {})
+                kind = str(item.get("kind") or prev.get("kind") or "building").strip().lower()
+                if kind not in valid_kinds:
+                    kind = "building"
+                status = str(item.get("status") or prev.get("status") or "visited").strip().lower()
+                if status not in valid_statuses:
+                    status = "visited"
+                if status == "current" and not current_location_id:
+                    cur_loc = nid
+                merged_node: dict[str, Any] = {
+                    "id": nid,
+                    "name": name,
+                    "kind": kind,
+                    "status": status,
+                    "summary": str(item.get("summary") or prev.get("summary") or "").strip(),
+                    "playerNote": str(prev.get("playerNote") or ""),
+                }
+                if isinstance(prev.get("pos"), dict) and "x" in prev["pos"] and "y" in prev["pos"]:
+                    merged_node["pos"] = prev["pos"]
+                if nid in node_map:
+                    nodes = [merged_node if str(n.get("id")) == nid else n for n in nodes]
+                else:
+                    nodes.append(merged_node)
+                node_map[nid] = merged_node
+
+        if edges_upsert:
+            edge_map: dict[str, dict[str, Any]] = {}
+            for e in edges:
+                eid = str(e.get("id") or f"e-{e.get('from')}-{e.get('to')}")
+                e["id"] = eid
+                edge_map[eid] = e
+            for item in edges_upsert:
+                if not isinstance(item, dict):
+                    continue
+                frm = str(item.get("from") or item.get("fromId") or "").strip()
+                to = str(item.get("to") or item.get("toId") or "").strip()
+                if not frm or not to or frm == to:
+                    continue
+                direction = str(item.get("direction") or "E").strip().upper()
+                if direction not in valid_dirs:
+                    direction = "E"
+                ekind = str(item.get("kind") or "road").strip().lower()
+                if ekind not in valid_edge_kinds:
+                    ekind = "road"
+                eid = str(item.get("id") or f"e-{frm}-{to}").strip()
+                # Also deduplicate reverse edge if same pair already exists
+                rev_id = f"e-{to}-{frm}"
+                if eid not in edge_map and rev_id in edge_map and not item.get("id"):
+                    eid = rev_id
+                    prev_e = edge_map[rev_id]
+                    frm = str(prev_e.get("from") or frm)
+                    to = str(prev_e.get("to") or to)
+                    direction = str(prev_e.get("direction") or direction)
+                merged_edge = {
+                    "id": eid,
+                    "from": frm,
+                    "to": to,
+                    "direction": direction,
+                    "kind": ekind,
+                    "label": str(item.get("label") or "").strip(),
+                }
+                if eid in edge_map:
+                    edges = [merged_edge if str(e.get("id")) == eid else e for e in edges]
+                else:
+                    edges.append(merged_edge)
+                edge_map[eid] = merged_edge
+
+        if indoors_upsert:
+            for b_item in indoors_upsert:
+                if not isinstance(b_item, dict):
+                    continue
+                bid = str(b_item.get("buildingId") or b_item.get("id") or "").strip()
+                if not bid:
+                    continue
+                prev_b = indoors.get(bid) if isinstance(indoors.get(bid), dict) else {}
+                b_name = str(
+                    b_item.get("buildingName")
+                    or prev_b.get("buildingName")
+                    or (node_map.get(bid, {}).get("name") if bid in node_map else bid)
+                ).strip()
+                prev_floors_list = [f for f in (prev_b.get("floors") or []) if isinstance(f, dict)]
+                floor_map = {str(f.get("floor") or "1F"): f for f in prev_floors_list}
+
+                for f_item in (b_item.get("floors") or []):
+                    if not isinstance(f_item, dict):
+                        continue
+                    fl_key = str(f_item.get("floor") or "1F").strip()
+                    if not fl_key:
+                        continue
+                    prev_f = floor_map.get(fl_key, {})
+                    fl_title = str(f_item.get("title") or prev_f.get("title") or f"{b_name} · {fl_key}").strip()
+
+                    prev_rooms = [r for r in (prev_f.get("rooms") or []) if isinstance(r, dict) and r.get("id")]
+                    room_map = {str(r["id"]): r for r in prev_rooms}
+                    rooms = list(prev_rooms)
+                    for r_item in (f_item.get("rooms") or []):
+                        if not isinstance(r_item, dict):
+                            continue
+                        rid = str(r_item.get("id") or "").strip()
+                        rname = str(r_item.get("name") or "").strip()
+                        if not rid or not rname:
+                            continue
+                        prev_r = room_map.get(rid, {})
+                        rstatus = str(r_item.get("status") or prev_r.get("status") or "visited").strip().lower()
+                        if rstatus not in valid_statuses:
+                            rstatus = "visited"
+                        if rstatus == "current" and not current_room_id:
+                            cur_room = rid
+                        merged_r = {
+                            "id": rid,
+                            "name": rname,
+                            "col": max(0, int(r_item.get("col", prev_r.get("col", 0)))),
+                            "row": max(0, int(r_item.get("row", prev_r.get("row", 0)))),
+                            "w": max(1, min(4, int(r_item.get("w", prev_r.get("w", 1))))),
+                            "h": max(1, min(4, int(r_item.get("h", prev_r.get("h", 1))))),
+                            "status": rstatus,
+                            "summary": str(r_item.get("summary") or prev_r.get("summary") or "").strip(),
+                            "playerNote": str(prev_r.get("playerNote") or ""),
+                        }
+                        if rid in room_map:
+                            rooms = [merged_r if str(r.get("id")) == rid else r for r in rooms]
+                        else:
+                            rooms.append(merged_r)
+                        room_map[rid] = merged_r
+
+                    prev_doors = [d for d in (prev_f.get("doors") or []) if isinstance(d, dict)]
+                    door_map: dict[str, dict[str, Any]] = {}
+                    for d in prev_doors:
+                        did = str(d.get("id") or f"d-{d.get('from')}-{d.get('to')}")
+                        d["id"] = did
+                        door_map[did] = d
+                    doors = list(prev_doors)
+                    for d_item in (f_item.get("doors") or []):
+                        if not isinstance(d_item, dict):
+                            continue
+                        df = str(d_item.get("from") or d_item.get("fromId") or "").strip()
+                        dt = str(d_item.get("to") or d_item.get("toId") or "").strip()
+                        if not df or not dt or df == dt:
+                            continue
+                        dkind = str(d_item.get("kind") or "door").strip().lower()
+                        if dkind not in valid_door_kinds:
+                            dkind = "door"
+                        did = str(d_item.get("id") or f"d-{df}-{dt}").strip()
+                        merged_d = {
+                            "id": did,
+                            "from": df,
+                            "to": dt,
+                            "kind": dkind,
+                            "label": str(d_item.get("label") or "").strip(),
+                        }
+                        if did in door_map:
+                            doors = [merged_d if str(d.get("id")) == did else d for d in doors]
+                        else:
+                            doors.append(merged_d)
+                        door_map[did] = merged_d
+
+                    merged_f = {
+                        "floor": fl_key,
+                        "title": fl_title,
+                        "rooms": rooms,
+                        "doors": doors,
+                    }
+                    floor_map[fl_key] = merged_f
+
+                # Preserve sensible floor ordering (e.g. 3F, 2F, 1F, B1, B2)
+                def _floor_sort_key(fl: dict[str, Any]) -> tuple[int, str]:
+                    fk = str(fl.get("floor") or "").upper()
+                    m_up = re.match(r"^(\d+)F$", fk)
+                    if m_up:
+                        return (-int(m_up.group(1)), fk)
+                    m_dn = re.match(r"^B(\d+)$", fk)
+                    if m_dn:
+                        return (int(m_dn.group(1)), fk)
+                    return (0, fk)
+
+                sorted_floors = sorted(floor_map.values(), key=_floor_sort_key)
+                indoors[bid] = {
+                    "buildingId": bid,
+                    "buildingName": b_name,
+                    "floors": sorted_floors,
+                }
+
+        # Apply explicit current location / room markers cleanly
+        if current_location_id is not None:
+            cur_loc = str(current_location_id).strip()
+        if cur_loc and cur_loc in node_map:
+            for n in nodes:
+                if str(n.get("id")) == cur_loc:
+                    n["status"] = "current"
+                elif n.get("status") == "current":
+                    n["status"] = "visited"
+
+        if current_room_id is not None:
+            cur_room = str(current_room_id).strip()
+        if cur_room:
+            for b in indoors.values():
+                if not isinstance(b, dict):
+                    continue
+                for fl in b.get("floors") or []:
+                    for r in fl.get("rooms") or []:
+                        if str(r.get("id")) == cur_room:
+                            r["status"] = "current"
+                        elif r.get("status") == "current":
+                            r["status"] = "visited"
+
+        updated = {
+            "currentLocationId": cur_loc,
+            "currentRoomId": cur_room,
+            "nodes": nodes,
+            "edges": edges,
+            "indoors": indoors,
+        }
+        self.set_kv("map_board", updated)
+        return updated

@@ -1660,6 +1660,44 @@ def update_character_board(
 
 
 @mcp.tool()
+def update_map_board(
+    nodes_upsert: list[dict[str, Any]] | None = None,
+    edges_upsert: list[dict[str, Any]] | None = None,
+    indoors_upsert: list[dict[str, Any]] | None = None,
+    current_location_id: str | None = None,
+    current_room_id: str | None = None,
+) -> dict[str, Any]:
+    """【玩家可见 · 严格防剧透 · 严禁标注线索】增量更新右侧栏「地图」的复古勘察空间拓扑与建筑室内楼层平面。
+
+    铁律：
+    1. **只传语义，严禁传像素坐标或 SVG**：前端会根据八方位（N/NE/E/SE/S/SW/W/NW）和室内网格自动排版，并永久保留玩家手拖位置与玩家自写备注；
+    2. **严禁标注“有几条线索”或提炼线索清单**：`summary` 只能写 1~2 句纯客观物理环境外观（如“三层石砌老宅，铁门挂铜锁”），绝不帮玩家划重点或暗示此处是否藏有线索；
+    3. **绝对防剧透铁律**：只收录调查员已到访、亲眼见过、或从公开对话/公开档案听闻的地点、通道与房间；暗仓里的密道、未发现的暗门、未听说的隐藏据点**绝对禁止提前写入**；
+    4. **增量低频调用**：仅在开演第一幕落盘、移动到新地点、首次进入建筑/新楼层、解锁/发现新通道、或听闻新地名方位时顺手增量更新，原地闲聊/常规检定无需调用；
+    5. 字段格式：
+       - `nodes_upsert`: `[{"id": "manor", "name": "格雷老宅", "kind": "hub|building|outdoor|landmark|hazard", "status": "current|visited|heard|locked", "summary": "纯客观环境简述"}]`
+       - `edges_upsert`: `[{"from": "station", "to": "manor", "direction": "N|NE|E|SE|S|SW|W|NW", "kind": "road|trail|water|locked|passage", "label": "松林坡道 · 15分"}]`
+       - `indoors_upsert`: `[{"buildingId": "manor", "buildingName": "格雷老宅", "floors": [{"floor": "1F", "title": "一楼大厅", "rooms": [{"id": "r_foyer", "name": "门厅", "col": 1, "row": 0, "w": 1, "h": 2, "status": "current|visited|heard|locked", "summary": "纯客观房间外观"}], "doors": [{"from": "r_dining", "to": "r_foyer", "kind": "door|locked|stairs|passage", "label": "双开门"}]}]}]`
+    """
+    updated = _db().merge_map_board(
+        nodes_upsert=nodes_upsert,
+        edges_upsert=edges_upsert,
+        indoors_upsert=indoors_upsert,
+        current_location_id=current_location_id,
+        current_room_id=current_room_id,
+    )
+    _push_ui_event("map_board_updated", {"mapBoard": updated})
+    return {
+        "updated": True,
+        "nodesCount": len(updated["nodes"]),
+        "edgesCount": len(updated["edges"]),
+        "indoorsCount": len(updated["indoors"]),
+        "currentLocationId": updated["currentLocationId"],
+        "currentRoomId": updated["currentRoomId"],
+    }
+
+
+@mcp.tool()
 def emit_npc_speech(
     npc_id: str,
     dialogue: str,

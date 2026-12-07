@@ -315,6 +315,72 @@ export interface CharacterBoard {
   relations: KnownRelation[]
 }
 
+export type MapNodeKind = 'hub' | 'building' | 'outdoor' | 'landmark' | 'hazard'
+export type MapVisitStatus = 'current' | 'visited' | 'heard' | 'locked'
+export type MapDirection = 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW'
+export type MapEdgeKind = 'road' | 'trail' | 'water' | 'locked' | 'passage'
+export type MapDoorKind = 'door' | 'locked' | 'stairs' | 'passage'
+
+export interface MapNode {
+  id: string
+  name: string
+  kind: MapNodeKind
+  status: MapVisitStatus
+  summary: string
+  playerNote?: string
+  pos?: { x: number; y: number }
+}
+
+export interface MapEdge {
+  id: string
+  from: string
+  to: string
+  direction: MapDirection
+  kind: MapEdgeKind
+  label?: string
+}
+
+export interface MapIndoorRoom {
+  id: string
+  name: string
+  col: number
+  row: number
+  w: number
+  h: number
+  status: MapVisitStatus
+  summary: string
+  playerNote?: string
+}
+
+export interface MapIndoorDoor {
+  id: string
+  from: string
+  to: string
+  kind: MapDoorKind
+  label?: string
+}
+
+export interface MapIndoorFloor {
+  floor: string
+  title: string
+  rooms: MapIndoorRoom[]
+  doors: MapIndoorDoor[]
+}
+
+export interface MapIndoorBuilding {
+  buildingId: string
+  buildingName: string
+  floors: MapIndoorFloor[]
+}
+
+export interface MapBoard {
+  currentLocationId: string
+  currentRoomId: string
+  nodes: MapNode[]
+  edges: MapEdge[]
+  indoors: Record<string, MapIndoorBuilding>
+}
+
 export interface CampaignSummary {
   id: string
   title: string

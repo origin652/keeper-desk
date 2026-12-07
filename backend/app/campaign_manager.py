@@ -233,6 +233,7 @@ class CampaignManager:
             "entries": db.list_stream_entries(),
             "notes": db.get_kv("player_notes", []),
             "mapChat": db.get_kv("map_chat", []),
+            "mapBoard": db.get_map_board(),
             "madnessBout": db.get_kv("madness_bout", None),
             "characterBoard": db.get_kv("character_board", {"characters": [], "relations": []}),
         }

@@ -66,6 +66,7 @@ import type {
   HandoutItem,
   InvestigatorSheet,
   MadnessBoutState,
+  MapBoard,
   MapChatMessage,
   PendingDiceRequest,
   PlayerNote,
@@ -76,6 +77,13 @@ import type {
 } from './types/trpg'
 
 const EMPTY_CHARACTER_BOARD: CharacterBoard = { characters: [], relations: [] }
+const EMPTY_MAP_BOARD: MapBoard = {
+  currentLocationId: '',
+  currentRoomId: '',
+  nodes: [],
+  edges: [],
+  indoors: {},
+}
 const EMPTY_CAMPAIGN: CampaignSummary = {
   id: '',
   title: '尚未打开存档',
@@ -116,6 +124,8 @@ export function App() {
   const [characterBoard, setCharacterBoard] = useState<CharacterBoard>(EMPTY_CHARACTER_BOARD)
   const [characterRefreshing, setCharacterRefreshing] = useState(false)
   const [handoutRefreshing, setHandoutRefreshing] = useState(false)
+  const [mapBoard, setMapBoard] = useState<MapBoard>(EMPTY_MAP_BOARD)
+  const [mapSupplementing, setMapSupplementing] = useState(false)
   const [mapChat, setMapChat] = useState<MapChatMessage[]>([])
   const [streamingMapMsg, setStreamingMapMsg] = useState<{
     id: string
@@ -342,6 +352,7 @@ export function App() {
       setNotes(snap.notes ?? [])
       setSelectedNoteIds([])
       setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+      setMapBoard(snap.mapBoard ?? EMPTY_MAP_BOARD)
       setMapChat(snap.mapChat ?? [])
       setMadnessBout(snap.madnessBout ?? null)
       setMadnessSubmitting(false)
@@ -514,6 +525,9 @@ export function App() {
         } else if (type === 'character_board_updated') {
           const cb = payload.characterBoard as CharacterBoard | undefined
           if (cb) setCharacterBoard(cb)
+        } else if (type === 'map_board_updated') {
+          const mb = payload.mapBoard as MapBoard | undefined
+          if (mb) setMapBoard(mb)
         } else if (type === 'campaign_meta_updated') {
           const meta = payload.meta as CampaignSummary
           if (meta) {
@@ -694,6 +708,7 @@ export function App() {
             setEntries(snap.entries ?? [])
             setNotes(snap.notes ?? [])
             setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+            setMapBoard(snap.mapBoard ?? EMPTY_MAP_BOARD)
             setMapChat(snap.mapChat ?? [])
             setMadnessBout(snap.madnessBout ?? null)
           }
@@ -748,6 +763,7 @@ export function App() {
               setUndoStatus(snap.undoStatus ?? null)
               setNotes(snap.notes ?? [])
               setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
+              setMapBoard(snap.mapBoard ?? EMPTY_MAP_BOARD)
               setMapChat(snap.mapChat ?? [])
               setMadnessBout(snap.madnessBout ?? null)
               if (snap.usage) setContextUsage(snap.usage)
@@ -1399,6 +1415,7 @@ export function App() {
         setNotes([])
         setSelectedNoteIds([])
         setCharacterBoard(EMPTY_CHARACTER_BOARD)
+        setMapBoard(EMPTY_MAP_BOARD)
         setMapChat([])
         setMadnessBout(null)
         setMadnessSubmitting(false)
@@ -1483,6 +1500,7 @@ export function App() {
     setSelectedHandoutIdsForSend([])
     setEntries(INITIAL_STREAM)
     setCharacterBoard(EMPTY_CHARACTER_BOARD)
+    setMapBoard(EMPTY_MAP_BOARD)
     setMapChat([])
     setMadnessBout(null)
     setMadnessSubmitting(false)
@@ -1621,6 +1639,38 @@ export function App() {
       persistNotes(notes.filter((n) => n.id !== noteId))
     },
     [notes, persistNotes]
+  )
+
+  const handleSaveMapBoard = useCallback(
+    (nextBoard: MapBoard) => {
+      setMapBoard(nextBoard)
+      if (!isLiveCampaign) return
+      void api.saveMapBoard(activeCampaignId, nextBoard).catch((err) => {
+        showToast(`保存地图变更失败：${String(err)}`)
+      })
+    },
+    [isLiveCampaign, activeCampaignId, showToast]
+  )
+
+  const handleSupplementMap = useCallback(
+    async (instruction: string) => {
+      if (!isLiveCampaign) {
+        showToast('请先开启真实对局再定向补充地图')
+        return
+      }
+      if (mapSupplementing) return
+      setMapSupplementing(true)
+      try {
+        const res = await api.supplementMapBoard(activeCampaignId, instruction)
+        if (res.mapBoard) setMapBoard(res.mapBoard)
+        showToast(res.changed ? '已按你的要求定向补充勘察地图' : '当前公开记录中暂无可新增的空间信息')
+      } catch (err) {
+        showToast(`定向补充地图失败：${String(err instanceof Error ? err.message : err)}`)
+      } finally {
+        setMapSupplementing(false)
+      }
+    },
+    [isLiveCampaign, activeCampaignId, mapSupplementing, showToast]
   )
 
   const handleSendMapMessage = useCallback(
@@ -2624,6 +2674,8 @@ export function App() {
         characterRefreshing={characterRefreshing}
         handoutRefreshing={handoutRefreshing}
         liveMode={isLiveCampaign}
+        mapBoard={mapBoard}
+        mapSupplementing={mapSupplementing}
         mapChat={mapChat}
         streamingMapMsg={streamingMapMsg}
         mapLoading={mapLoading}
@@ -2652,6 +2704,8 @@ export function App() {
         onFocusComposerWithNotes={handleFocusComposerWithNotes}
         onSendMapMessage={(text) => void handleSendMapMessage(text)}
         onClearMapChat={() => void handleClearMapChat()}
+        onSaveMapBoard={handleSaveMapBoard}
+        onSupplementMap={(instruction) => handleSupplementMap(instruction)}
         onUpdateInventory={handleUpdateInventory}
         onRequestInventoryTransfer={(dir, items, loc) =>
           void handleRequestInventoryTransfer(dir, items, loc)

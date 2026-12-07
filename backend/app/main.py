@@ -166,6 +166,7 @@ _staged_modules: dict[str, dict[str, Any]] = {}
 _pending_module_downloads: dict[str, dict[str, Any]] = {}
 _char_refresh_inflight: set[str] = set()
 _handout_refresh_inflight: set[str] = set()
+_map_supplement_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
 _active_kp_tasks: dict[str, asyncio.Task[Any]] = {}
 _active_kp_stream_ids: dict[str, str] = {}
@@ -3307,6 +3308,125 @@ async def clear_map_chat(campaign_id: str):
         if handle.proc.returncode is None:
             handle.proc.terminate()
     return {"cleared": True}
+
+
+class SaveMapBoardReq(BaseModel):
+    currentLocationId: str = ""
+    currentRoomId: str = ""
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    indoors: dict[str, Any] = {}
+
+
+class SupplementMapBoardReq(BaseModel):
+    instruction: str
+
+
+@app.put("/api/campaigns/{campaign_id}/map-board")
+async def save_campaign_map_board(campaign_id: str, req: SaveMapBoardReq):
+    """Persist player's manually dragged node coordinates and personal notes on the Map Board."""
+    db = campaign_mgr.get_db(campaign_id)
+    board = db.save_map_board(req.model_dump())
+    await hub.broadcast(campaign_id, "map_board_updated", {"mapBoard": board})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.5)
+    return {"saved": True, "mapBoard": board}
+
+
+@app.post("/api/campaigns/{campaign_id}/map-board/supplement")
+async def supplement_campaign_map_board(campaign_id: str, req: SupplementMapBoardReq):
+    """Silently wake KP to perform a targeted, player-directed supplement of `map_board` without adding a chat turn."""
+    instruction = str(req.instruction or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="请填写具体要补充的地点、楼层平面或路线说明。")
+    if campaign_id in _active_kp_turns:
+        raise HTTPException(status_code=409, detail="KP 当前正在回应剧情，请等本轮结束后再补充地图。")
+    if campaign_id in _map_supplement_inflight:
+        raise HTTPException(status_code=409, detail="正在后台静默补充地图，请稍候…")
+
+    db = campaign_mgr.get_db(campaign_id)
+    _map_supplement_inflight.add(campaign_id)
+    try:
+        handle = await _ensure_campaign_session(campaign_id)
+
+        # Public-only recent entries + current map board stripped of player private notes & coordinates
+        recent_entries = db.list_stream_entries()[-24:]
+        recap_lines: list[str] = []
+        for e in recent_entries:
+            t = e.get("type")
+            ts = e.get("timestamp", "")
+            if t == "kp_narration":
+                recap_lines.append(f"[KP {ts}] {str(e.get('content', ''))[:360]}")
+            elif t == "player_action":
+                recap_lines.append(f"[调查员 {ts}] {str(e.get('content', ''))[:200]}")
+            elif t == "npc_speech":
+                recap_lines.append(f"[{e.get('npcName', 'NPC')} {ts}] {str(e.get('dialogue', ''))[:200]}")
+            elif t == "handout_delivered":
+                recap_lines.append(f"[资料 {ts}] {e.get('title', '')}：{e.get('summary', '')}")
+
+        cur_board = db.get_map_board()
+        public_nodes = [
+            {k: v for k, v in n.items() if k not in ("playerNote", "pos")}
+            for n in cur_board["nodes"]
+        ]
+        public_indoors: dict[str, Any] = {}
+        for bid, b in (cur_board.get("indoors") or {}).items():
+            if not isinstance(b, dict):
+                continue
+            public_indoors[bid] = {
+                "buildingId": b.get("buildingId", bid),
+                "buildingName": b.get("buildingName", bid),
+                "floors": [
+                    {
+                        "floor": fl.get("floor", "1F"),
+                        "title": fl.get("title", ""),
+                        "rooms": [
+                            {k: v for k, v in r.items() if k != "playerNote"}
+                            for r in (fl.get("rooms") or [])
+                            if isinstance(r, dict)
+                        ],
+                        "doors": fl.get("doors") or [],
+                    }
+                    for fl in (b.get("floors") or [])
+                    if isinstance(fl, dict)
+                ],
+            }
+        public_board_json = json.dumps(
+            {
+                "currentLocationId": cur_board["currentLocationId"],
+                "currentRoomId": cur_board["currentRoomId"],
+                "nodes": public_nodes,
+                "edges": cur_board["edges"],
+                "indoors": public_indoors,
+            },
+            ensure_ascii=False,
+        )
+
+        silent_prompt = (
+            "[系统静默地图定向补充指令 · 严禁输出剧情正文，本次回复绝不会展示给玩家，也不会加入对话流]\n"
+            f"玩家提出定向地图补充请求：「{instruction[:400]}」\n"
+            "请对照下方【当前公开勘察地图】与【最近公开剧情记录】，仅围绕玩家指定的补充方向调用 `update_map_board` 增量补齐对应地点、八方位连线或建筑室内楼层网格。\n"
+            "铁律（严禁违反）：\n"
+            "1. **绝对防剧透**：只画调查员已经到访、亲眼见过或从公开对话/公开档案听闻的地点、房间与通道；暗仓里的密道、未发现暗门、未听说的隐藏地点**绝不写入**；\n"
+            "2. **严禁标注线索**：`summary` 仅写 1~2 句纯客观物理环境外观，绝不标注“此处有几条线索”或归纳线索清单；\n"
+            "3. **无损增量更新**：只传需要新增或修正的 `nodes_upsert` / `edges_upsert` / `indoors_upsert` / `current_location_id` / `current_room_id`，系统会自动保留玩家已拖拽的坐标与玩家自写备注；\n"
+            "4. 若玩家提到的区域在公开剧情中尚无依据，切勿编造或剧透，仅补齐已有公开依据的部分；完成后只回复“已补充”。\n\n"
+            f"【当前公开勘察地图】\n{public_board_json}\n\n"
+            f"【最近公开剧情记录】\n" + ("\n".join(recap_lines) if recap_lines else "（暂无记录）")
+        )
+
+        await acp_mgr.send_prompt(handle, silent_prompt, suppress_stream=True, timeout=150)
+        updated_board = db.get_map_board()
+        changed = updated_board != cur_board
+        if changed:
+            await hub.broadcast(campaign_id, "map_board_updated", {"mapBoard": updated_board})
+            sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+        return {"supplemented": True, "changed": changed, "mapBoard": updated_board}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"定向补充地图失败：{exc}")
+    finally:
+        _map_supplement_inflight.discard(campaign_id)
 
 
 @app.post("/api/campaigns/{campaign_id}/open-file")

@@ -5,6 +5,7 @@ import type {
   HandoutItem,
   InvestigatorSheet,
   MadnessBoutState,
+  MapBoard,
   MapChatMessage,
   PlayerNote,
   StashedItem,
@@ -67,6 +68,7 @@ export interface CampaignSnapshot {
   entries: StreamEntry[]
   notes?: PlayerNote[]
   mapChat?: MapChatMessage[]
+  mapBoard?: MapBoard
   madnessBout?: MadnessBoutState | null
   characterBoard?: CharacterBoard
   models?: {
@@ -627,6 +629,21 @@ export const api = {
     apiJson<{ cleared: boolean }>(`/api/campaigns/${id}/map-chat`, {
       method: 'DELETE',
     }),
+
+  saveMapBoard: (id: string, board: MapBoard) =>
+    apiJson<{ saved: boolean; mapBoard: MapBoard }>(`/api/campaigns/${id}/map-board`, {
+      method: 'PUT',
+      body: JSON.stringify(board),
+    }),
+
+  supplementMapBoard: (id: string, instruction: string) =>
+    apiJson<{ supplemented: boolean; changed: boolean; mapBoard: MapBoard }>(
+      `/api/campaigns/${id}/map-board/supplement`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ instruction }),
+      }
+    ),
 
   openBrightFile: (id: string, relativePath: string) =>
     apiJson<{ opened: boolean; path: string }>(`/api/campaigns/${id}/open-file`, {

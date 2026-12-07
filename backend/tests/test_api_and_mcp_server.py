@@ -2744,6 +2744,114 @@ def test_cnmods_coc_only_filter_and_browser_download_handoff(tmp_path: Path, mon
     assert not cdir_c.exists()
 
 
+def test_map_board_merge_preserves_player_state_and_targeted_supplement(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="复古地图测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    cdir = cm.campaign_dir(cid)
+
+    # 1. AI incremental update via MCP tool (macro + multi-floor indoors)
+    with mcp_srv.use_campaign_context(db, cdir, tmp_path / "history.txt"):
+        r1 = mcp_srv.update_map_board(
+            nodes_upsert=[
+                {"id": "station", "name": "雾港车站", "kind": "hub", "status": "visited", "summary": "窄轨终点站。"},
+                {"id": "manor", "name": "格雷老宅", "kind": "building", "status": "current", "summary": "南坡三层石宅。"},
+            ],
+            edges_upsert=[
+                {"from": "station", "to": "manor", "direction": "S", "kind": "road", "label": "松林坡道 · 15分"},
+            ],
+            indoors_upsert=[
+                {
+                    "buildingId": "manor",
+                    "buildingName": "格雷老宅",
+                    "floors": [
+                        {
+                            "floor": "B1",
+                            "title": "地下酒窖",
+                            "rooms": [{"id": "r_cellar", "name": "酒窖", "col": 0, "row": 0, "w": 2, "h": 1, "status": "heard", "summary": "潮湿石砌地窖"}],
+                            "doors": [],
+                        },
+                        {
+                            "floor": "2F",
+                            "title": "二楼",
+                            "rooms": [{"id": "r_study", "name": "书房", "col": 0, "row": 0, "w": 1, "h": 1, "status": "visited", "summary": "红木书桌与壁炉"}],
+                            "doors": [],
+                        },
+                        {
+                            "floor": "1F",
+                            "title": "一楼",
+                            "rooms": [{"id": "r_foyer", "name": "门厅", "col": 0, "row": 0, "w": 1, "h": 1, "status": "current", "summary": "挑高石砌门厅"}],
+                            "doors": [],
+                        },
+                    ],
+                }
+            ],
+            current_location_id="manor",
+            current_room_id="r_foyer",
+        )
+        assert r1["updated"] is True
+        assert r1["nodesCount"] == 2
+        assert r1["indoorsCount"] == 1
+
+    # Floor sorting MUST be 2F -> 1F -> B1
+    b = db.get_map_board()
+    assert [fl["floor"] for fl in b["indoors"]["manor"]["floors"]] == ["2F", "1F", "B1"]
+    assert "clues" not in b["nodes"][0]
+
+    # 2. Player drags node & writes personal note via PUT API
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    client = TestClient(app_main.app)
+    b["nodes"][1]["pos"] = {"x": 388, "y": 412}
+    b["nodes"][1]["playerNote"] = "晚上涨潮后再来查铁门"
+    b["indoors"]["manor"]["floors"][1]["rooms"][0]["playerNote"] = "地毯上有海盐"
+    r_put = client.put(f"/api/campaigns/{cid}/map-board", json=b)
+    assert r_put.status_code == 200
+    assert r_put.json()["saved"] is True
+
+    # 3. Subsequent AI update moves investigator to station -> MUST preserve manor's pos & playerNote AND flip manor to visited!
+    with mcp_srv.use_campaign_context(db, cdir, tmp_path / "history.txt"):
+        mcp_srv.update_map_board(
+            nodes_upsert=[
+                {"id": "manor", "name": "格雷老宅", "kind": "building", "status": "visited", "summary": "南坡三层石宅，铁门紧锁。"},
+                {"id": "pier", "name": "三号码头", "kind": "outdoor", "status": "heard", "summary": "镇东货运栈桥。"},
+            ],
+            edges_upsert=[
+                {"from": "station", "to": "pier", "direction": "E", "kind": "road", "label": "港湾大道 · 10分"},
+            ],
+            indoors_upsert=[
+                {
+                    "buildingId": "manor",
+                    "floors": [
+                        {
+                            "floor": "1F",
+                            "rooms": [{"id": "r_foyer", "name": "一楼门厅", "col": 0, "row": 0, "w": 1, "h": 1, "status": "visited", "summary": "挑高石砌门厅"}],
+                            "doors": [],
+                        }
+                    ],
+                }
+            ],
+            current_location_id="station",
+            current_room_id="",
+        )
+    b2 = db.get_map_board()
+    nodes_by_id = {n["id"]: n for n in b2["nodes"]}
+    assert nodes_by_id["station"]["status"] == "current"
+    assert nodes_by_id["manor"]["status"] == "visited"
+    assert nodes_by_id["manor"]["pos"] == {"x": 388, "y": 412}
+    assert nodes_by_id["manor"]["playerNote"] == "晚上涨潮后再来查铁门"
+    foyer_after = b2["indoors"]["manor"]["floors"][1]["rooms"][0]
+    assert foyer_after["playerNote"] == "地毯上有海盐"
+
+    # 4. Targeted supplement API MUST reject empty instruction with 400 (no 1-click blind generate!)
+    r_empty = client.post(f"/api/campaigns/{cid}/map-board/supplement", json={"instruction": "   "})
+    assert r_empty.status_code == 400
+
+
+
 
 
 

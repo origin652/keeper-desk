@@ -316,12 +316,51 @@ def _build_style_anchor(
     )
 
 
+def _is_quota_or_auth_error_text(text: str) -> bool:
+    """Detect upstream ACP quota/auth error notices returned inline as message text."""
+    s = (text or "").strip()
+    if not s or len(s) > 420:
+        return False
+    low = s.lower()
+    if any(
+        needle in low
+        for needle in (
+            "individual quota reached",
+            "quota reached",
+            "quota exceeded",
+            "please upgrade your subscription to increase your limits",
+            "rate limit exceeded",
+            "too many requests",
+            "unauthenticated",
+            "authentication required",
+            "invalid credentials",
+        )
+    ):
+        return True
+    if s.startswith("⚠") and ("quota" in low or "limit" in low or "login" in low or "auth" in low):
+        return True
+    return False
+
+
+def _quota_has_available_capacity(quota: dict[str, Any] | None) -> bool:
+    """Return True when fresh `agy usage --json` indicates the current account has non-zero remaining quota."""
+    if not isinstance(quota, dict) or not quota.get("supported"):
+        return False
+    for grp in quota.get("groups") or []:
+        buckets = grp.get("buckets") or []
+        if not buckets:
+            continue
+        if all(float(b.get("remaining_fraction", 0) or 0) > 0.01 for b in buckets):
+            return True
+    return False
+
+
 def _parse_npc_bid(raw_text: str) -> dict[str, Any]:
     """Parse a Core NPC's micro-bid reply (`PASS` or orthogonal `speak` / `act` + `urgency` 1..5)."""
     cleaned = (raw_text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
-    if not cleaned:
-        return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False}
+    if not cleaned or _is_quota_or_auth_error_text(cleaned):
+        return {"is_pass": True, "urgency": 0, "speak": "", "act": "", "has_speak": False, "has_act": False, "is_error": _is_quota_or_auth_error_text(cleaned)}
 
     upper_head = re.sub(r"^[\(\（\[【\s]+", "", cleaned).upper()
     if upper_head == "PASS" or re.match(r"^PASS(?:[\s。\.!！,，:：\)\）\]】]|$)", upper_head):
@@ -931,6 +970,20 @@ async def _run_kp_turn(
 
         await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
         full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
+
+        # Self-heal if a long-lived `agy acp` subprocess was still holding an old exhausted account's token
+        # while the user already switched to a fresh account on disk (`agy login`).
+        if _is_quota_or_auth_error_text(full_text):
+            await acp_mgr.close_session(campaign_id)
+            fresh_quota = await acp_mgr.fetch_quota_usage(force=True)
+            if _quota_has_available_capacity(fresh_quota):
+                handle = await _ensure_campaign_session(campaign_id)
+                retry_prompt = effective_prompt
+                if handle.is_fresh_session:
+                    handle.is_fresh_session = False
+                full_text = await acp_mgr.send_prompt(handle, retry_prompt, suppress_stream=False)
+            if _is_quota_or_auth_error_text(full_text):
+                raise RuntimeError(full_text.strip())
     except asyncio.CancelledError:
         _cleanup_turn_slot()
         return {"entry": None, "cancelled": True}
@@ -938,8 +991,14 @@ async def _run_kp_turn(
         if stream_id in _cancelled_turn_ids:
             _cleanup_turn_slot()
             return {"entry": None, "cancelled": True}
-        _cleanup_turn_slot()
         err_msg = str(exc) or f"{type(exc).__name__}"
+        if _is_quota_or_auth_error_text(err_msg):
+            try:
+                await acp_mgr.close_session(campaign_id)
+            except Exception:
+                pass
+        _cleanup_turn_slot()
+        await hub.broadcast(campaign_id, "kp_stream_end", {"id": stream_id, "entry": None})
         await hub.broadcast(campaign_id, "focus", {"text": None})
         await hub.broadcast(
             campaign_id,
@@ -1210,7 +1269,14 @@ async def auth_status():
 
 @app.get("/api/auth/quota")
 async def auth_quota(force: bool = False):
-    """Query official `agy usage --json`; returns supported=False cleanly if unavailable."""
+    """Query official `agy usage --json`; returns supported=False cleanly if unavailable.
+
+    When `force=True` (explicit user refresh after switching accounts) and no turn is active,
+    close idle `agy acp` subprocesses so subsequent turns immediately pick up the new account credentials.
+    """
+    if force and not _active_kp_turns:
+        await acp_mgr.close_all()
+        acp_mgr._cached_init_info = None
     return await acp_mgr.fetch_quota_usage(force=force)
 
 
@@ -1224,11 +1290,15 @@ async def trigger_login():
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    # Immediately drop all long-lived `agy acp` subprocesses so old account credentials are never reused
+    await acp_mgr.close_all()
     acp_mgr._cached_init_info = None
+    acp_mgr._cached_quota = None
+    acp_mgr._cached_quota_at = 0.0
     target_label = f"WSL ({acp_mgr.wsl_distro})" if acp_mgr.acp_target == "wsl" else "本机 Windows"
     return {
         "launched": True,
-        "message": f"已在 {target_label} 拉起官方 agy acp --login 窗口，请在弹出终端中完成登录，然后点击「刷新」。",
+        "message": f"已在 {target_label} 拉起官方 agy acp --login 窗口，并已释放旧账号会话；请在弹出终端中完成登录，然后点击「刷新」。",
     }
 
 

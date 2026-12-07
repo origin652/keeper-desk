@@ -2319,6 +2319,76 @@ def test_stealth_filter_and_thought_leak_sanitizer():
     assert "门廊木梁上的挂钟摆针稳稳晃动" in cleaned
 
 
+def test_account_switch_drops_stale_acp_and_self_heals_quota_text(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    # 1. Quota inline error text must be detected and NEVER treated as a valid NPC SPEAK bid
+    quota_err = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h8m53s."
+    assert app_main._is_quota_or_auth_error_text(quota_err) is True
+    bid = app_main._parse_npc_bid(quota_err)
+    assert bid["is_pass"] is True
+    assert bid["has_speak"] is False
+
+    # 2. `/api/auth/quota?force=true` and `/api/auth/login` must drop stale ACP subprocesses
+    closed_all = []
+
+    async def _fake_close_all():
+        closed_all.append(True)
+
+    async def _fake_fetch_quota(force=False, ttl_seconds=60.0):
+        return {
+            "supported": True,
+            "groups": [{"name": "Gemini Models", "buckets": [{"remaining_fraction": 1.0}]}],
+        }
+
+    monkeypatch.setattr(app_main.acp_mgr, "close_all", _fake_close_all)
+    monkeypatch.setattr(app_main.acp_mgr, "fetch_quota_usage", _fake_fetch_quota)
+    monkeypatch.setattr(app_main, "launch_official_login", lambda **kw: None)
+
+    client = TestClient(app_main.app)
+    assert client.get("/api/auth/quota?force=true").status_code == 200
+    assert len(closed_all) == 1
+    assert client.post("/api/auth/login").status_code == 200
+    assert len(closed_all) == 2
+
+    # 3. `_run_kp_turn` self-heals once transparently when stale subprocess returns quota text but disk account has 100% quota
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="切号自愈测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active"})
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    closed_sessions = []
+
+    async def _fake_close_session(camp_id):
+        closed_sessions.append(camp_id)
+
+    async def _fake_ensure_session(camp_id):
+        return SimpleNamespace(session_id="sid-new", is_fresh_session=False, context_used=0)
+
+    calls = {"n": 0}
+
+    async def _fake_send_prompt(handle, prompt, suppress_stream=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return quota_err
+        return "你推开书房木门，壁炉里的木柴正噼啪作响。"
+
+    monkeypatch.setattr(app_main.acp_mgr, "close_session", _fake_close_session)
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure_session)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_prompt)
+
+    res = asyncio.run(app_main._run_kp_turn(cid, "我推门进去", enable_post_reactions=False))
+    assert calls["n"] == 2
+    assert closed_sessions == [cid]
+    assert res["entry"]["content"] == "你推开书房木门，壁炉里的木柴正噼啪作响。"
+
+
+
 
 
 

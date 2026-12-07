@@ -1514,6 +1514,9 @@ async def module_download_manual_upload(campaign_id: str, file: UploadFile = Fil
 async def update_campaign_directive(campaign_id: str, req: UpdateDirectiveReq):
     """Update this campaign's optional global KP directive at any time."""
     db = campaign_mgr.get_db(campaign_id)
+    cur_meta = db.get_meta()
+    if cur_meta.get("tutorialMode"):
+        raise HTTPException(status_code=400, detail="新手引导模式不可设置或修改全局 KP 指令")
     cleaned = req.kpDirective.strip()[:800]
     meta = db.update_meta({"kpDirective": cleaned})
     await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
@@ -2316,6 +2319,8 @@ async def create_campaign(req: CreateCampaignReq):
         effective_use_real = False if (origin != "original" and m_mode == "faithful") else req.useRealEventSearch
     effective_use_sparks = False if (tutorial_mode or (origin != "original" and m_mode == "faithful")) else req.useScifiSparks
     effective_diff = "beginner" if tutorial_mode else req.difficultyMode
+    effective_directive = "" if tutorial_mode else req.kpDirective
+    effective_era_id = "" if (tutorial_mode or (origin != "original" and m_mode == "faithful")) else req.rulesetEraId.strip()
 
     meta = campaign_mgr.create_campaign(
         preference=req.preference,
@@ -2326,7 +2331,7 @@ async def create_campaign(req: CreateCampaignReq):
         campaign_scope="short" if tutorial_mode else req.campaignScope,
         archive_region=req.archiveRegion,
         use_scifi_sparks=effective_use_sparks,
-        kp_directive=req.kpDirective,
+        kp_directive=effective_directive,
         module_origin=origin,
         module_mode=m_mode if origin not in ("original", "tutorial") else "",
         source_module_title=src_title,
@@ -2336,7 +2341,7 @@ async def create_campaign(req: CreateCampaignReq):
         ruleset_id=rs_id,
         ruleset_name=str(rs_manifest.get("name") or rs_id),
         ruleset_short_name=str(rs_manifest.get("shortName") or rs_manifest.get("name") or rs_id),
-        ruleset_era_id=req.rulesetEraId.strip(),
+        ruleset_era_id=effective_era_id,
         tutorial_mode=tutorial_mode,
         ruleset_snapshot=rs_snapshot,
     )
@@ -2351,7 +2356,7 @@ async def create_campaign(req: CreateCampaignReq):
             "short" if tutorial_mode else req.campaignScope,
             req.archiveRegion,
             effective_use_sparks,
-            req.kpDirective,
+            effective_directive,
             origin,
             m_mode,
             req.cnmodsKeyId,

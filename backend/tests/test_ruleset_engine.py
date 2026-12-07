@@ -131,7 +131,7 @@ def test_external_ruleset_import_fts5_kb_snapshot_and_formulas(tmp_path: Path):
                 [{"name": "秘术师", "category": "species", "content": "秘术师可使用符文构筑术。"}],
                 ensure_ascii=False,
             ),
-            "arcane_test/knowledge/lore.md": "## 苍穹浮岛\n漂浮于云海之上的古老学院。\n## 幽暗地窟\n埋藏失落遗物的地下迷宫。",
+            "arcane_test/knowledge/lore.md": "# 世界背景总览\n\n## 苍穹浮岛\n漂浮于云海之上的古老学院。\n## 幽暗地窟\n埋藏失落遗物的地下迷宫。",
         }
     )
 
@@ -144,9 +144,13 @@ def test_external_ruleset_import_fts5_kb_snapshot_and_formulas(tmp_path: Path):
     rm.grant_external_consent("arcane_test")
     assert rm.has_external_consent("arcane_test") is True
 
-    # Query FTS5 knowledge base
+    # Query FTS5 knowledge base (verify heading deduplication & no bare title stubs)
     hits = rm.query_kb("arcane_test", "苍穹浮岛")
     assert any("苍穹浮岛" in h["title"] for h in hits)
+    assert all(not h["content"].lstrip().startswith("#") for h in hits)
+    all_kb = rm.query_kb("arcane_test", "", limit=50)
+    assert not any(h["title"] == "世界背景总览" for h in all_kb)
+    assert all(h["content"].strip() and not h["content"].lstrip().startswith("#") for h in all_kb)
     sp_hits = rm.query_kb("arcane_test", "符文", category="species")
     assert len(sp_hits) == 1 and sp_hits[0]["title"] == "秘术师"
 

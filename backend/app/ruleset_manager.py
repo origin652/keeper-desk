@@ -776,20 +776,28 @@ class RulesetManager:
             default_cat = fp.stem.lower()
             if ext in (".md", ".txt"):
                 raw = fp.read_text(encoding="utf-8", errors="replace")
-                # Split Markdown by ## or ### headings for crisp FTS hits
+                # Split Markdown by # / ## / ### headings for crisp FTS hits
                 chunks = re.split(r"(?m)^(?=#{1,3}\s+)", raw)
                 for chunk in chunks:
                     c = chunk.strip()
                     if not c:
                         continue
                     lines = c.splitlines()
-                    title = lines[0].lstrip("#").strip() if lines[0].startswith("#") else fp.stem
+                    if lines[0].startswith("#"):
+                        title = lines[0].lstrip("#").strip()
+                        body = "\n".join(lines[1:]).strip()
+                        # Skip bare document-title stubs (e.g. "# Title" immediately followed by "## Section")
+                        if not body:
+                            continue
+                    else:
+                        title = fp.stem
+                        body = c
                     entries.append(
                         {
                             "category": default_cat,
                             "title": title[:160],
                             "tags": fp.stem,
-                            "content": c,
+                            "content": body,
                             "source": fp.name,
                         }
                     )
@@ -838,6 +846,7 @@ class RulesetManager:
         kb_rel = str((manifest.get("knowledge") or {}).get("dir") or "knowledge")
         kb_dir = (pack_dir / kb_rel).resolve()
         h = hashlib.sha256()
+        h.update(b"kb_parser_v2\n")
         if kb_dir.is_dir():
             for fp in sorted(kb_dir.rglob("*")):
                 if fp.is_file():

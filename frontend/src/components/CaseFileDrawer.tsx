@@ -1183,17 +1183,34 @@ export function CaseFileDrawer({
             <div className="ruleset-kb-empty">未找到匹配词条，可换个关键词或切换分类。</div>
           ) : (
             <div className="ruleset-kb-list">
-              {kbItems.map((item, idx) => (
-                <div key={`${item.source}-${idx}`} className="ruleset-kb-card">
-                  <div className="ruleset-kb-card-head">
-                    <strong>{item.title}</strong>
-                    <span className="ruleset-kb-cat">{item.category}</span>
+              {kbItems.map((item, idx) => {
+                const catLabel =
+                  rulesetManifest.knowledge?.categories?.find((c) => c.id === item.category)
+                    ?.label || item.category
+                const cleanContent = (() => {
+                  const raw = String(item.content || '')
+                  const lines = raw.split(/\r?\n/)
+                  if (
+                    lines.length > 0 &&
+                    /^#{1,3}\s+/.test(lines[0]) &&
+                    lines[0].replace(/^#{1,3}\s+/, '').trim() === item.title.trim()
+                  ) {
+                    return lines.slice(1).join('\n').trim()
+                  }
+                  return raw
+                })()
+                return (
+                  <div key={`${item.source}-${idx}`} className="ruleset-kb-card">
+                    <div className="ruleset-kb-card-head">
+                      <strong>{item.title}</strong>
+                      <span className="ruleset-kb-cat">{catLabel}</span>
+                    </div>
+                    <div className="ruleset-kb-card-body">
+                      <MarkdownContent content={cleanContent} />
+                    </div>
                   </div>
-                  <div className="ruleset-kb-card-body">
-                    <MarkdownContent content={item.content} />
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

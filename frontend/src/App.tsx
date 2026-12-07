@@ -2214,7 +2214,7 @@ export function App() {
               </button>
             )}
 
-            {isLiveCampaign && (
+            {isLiveCampaign && !activeCampaign.tutorialMode && (
               <button
                 className={`ghost-top-btn ${directiveModalOpen ? 'active' : ''}`}
                 onClick={() => {
@@ -2986,7 +2986,7 @@ export function App() {
         onToast={showToast}
       />
 
-      {directiveModalOpen && (
+      {directiveModalOpen && !activeCampaign?.tutorialMode && (
         <div className="modal-backdrop" onClick={() => setDirectiveModalOpen(false)}>
           <div
             className="modal-card animate-entry"

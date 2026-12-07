@@ -800,7 +800,7 @@ export function NewCampaignModal({
             </div>
           )}
 
-          {!isTutorial && eras.length > 0 && (
+          {!isTutorial && !isFaithfulModule && eras.length > 0 && (
             <div className="field-group">
               <label className="field-label">时代背景（{selectedRuleset.shortName || selectedRuleset.name}）</label>
               <div className="region-chip-row">
@@ -1066,7 +1066,7 @@ export function NewCampaignModal({
                   kpThoughtLevel,
                   npcModelTier,
                   rulesetId: selectedRuleset.id,
-                  rulesetEraId: isTutorial ? '' : rulesetEraId,
+                  rulesetEraId: isTutorial || isFaithfulModule ? '' : rulesetEraId,
                   tutorialMode: isTutorial,
                   rulesetScenarioFile:
                     effectiveOrigin === 'ruleset_bundled' ? selectedBundledFile : '',

@@ -6033,3 +6033,62 @@
 .map-legend-box .dot.locked {
   background: var(--warn);
 }
+
+/* ---------- CNMods Disclaimer Modal ---------- */
+.cnmods-disclaimer-backdrop {
+  z-index: 1200;
+}
+
+.cnmods-disclaimer-card {
+  width: min(540px, 92vw);
+  max-width: min(540px, 92vw);
+}
+
+.cnmods-disclaimer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.cnmods-disclaimer-body p {
+  margin: 0;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.cnmods-disclaimer-body ol {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cnmods-disclaimer-body strong {
+  color: var(--text-primary);
+}
+
+.cnmods-disclaimer-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--warn);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cnmods-disclaimer-link:hover {
+  border-color: var(--warn);
+  background: var(--bg-surface-hover);
+}

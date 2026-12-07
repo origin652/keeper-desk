@@ -11,6 +11,7 @@ import {
   ScrollText,
   Search,
   ExternalLink,
+  ShieldAlert,
 } from 'lucide-react'
 import { api, type AcpAuthStatus, type CnmodsModuleItem } from '../services/api'
 
@@ -110,7 +111,9 @@ export function NewCampaignModal({
   onStart,
 }: NewCampaignModalProps) {
   const [sourceTab, setSourceTab] = useState<'original' | 'module'>('original')
-  const [moduleSource, setModuleSource] = useState<'cnmods' | 'online_free' | 'upload'>('cnmods')
+  const [moduleSource, setModuleSource] = useState<'cnmods' | 'online_free' | 'upload'>('online_free')
+  const [cnmodsAgreed, setCnmodsAgreed] = useState(false)
+  const [cnmodsDisclaimerOpen, setCnmodsDisclaimerOpen] = useState(false)
   const [cnmodsPickMode, setCnmodsPickMode] = useState<'random' | 'search'>('random')
   const [cnmodsQuery, setCnmodsQuery] = useState('')
   const [cnmodsCommandOnly, setCnmodsCommandOnly] = useState(false)
@@ -163,8 +166,15 @@ export function NewCampaignModal({
     !uploadingMod &&
     (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token)) &&
     (effectiveOrigin !== 'cnmods' ||
-      cnmodsPickMode === 'random' ||
-      Boolean(selectedCnmods?.keyId))
+      (cnmodsAgreed && (cnmodsPickMode === 'random' || Boolean(selectedCnmods?.keyId))))
+
+  const handleSelectCnmods = () => {
+    if (!cnmodsAgreed) {
+      setCnmodsDisclaimerOpen(true)
+      return
+    }
+    setModuleSource('cnmods')
+  }
 
   const handleSearchCnmods = async (overrideQuery?: string, overrideCommandOnly?: boolean) => {
     const q = (overrideQuery ?? cnmodsQuery).trim()
@@ -262,7 +272,7 @@ export function NewCampaignModal({
                   <button
                     type="button"
                     className={`region-chip ${moduleSource === 'cnmods' ? 'active' : ''}`}
-                    onClick={() => setModuleSource('cnmods')}
+                    onClick={handleSelectCnmods}
                   >
                     魔都 TRPG（CoC 中文模组库）
                   </button>
@@ -304,6 +314,14 @@ export function NewCampaignModal({
                       }}
                     >
                       搜索指定 CoC 模组
+                    </button>
+                    <button
+                      type="button"
+                      className="cnmods-disclaimer-link"
+                      onClick={() => setCnmodsDisclaimerOpen(true)}
+                    >
+                      <ShieldAlert size={11} />
+                      免责声明
                     </button>
                     <span className="cnmods-hint-tag">仅限 CoC · 弹窗下载后自动关闭并解析</span>
                   </div>
@@ -678,7 +696,11 @@ export function NewCampaignModal({
             <button
               className="btn-primary"
               disabled={!canStart}
-              onClick={() =>
+              onClick={() => {
+                if (effectiveOrigin === 'cnmods' && !cnmodsAgreed) {
+                  setCnmodsDisclaimerOpen(true)
+                  return
+                }
                 onStart({
                   preference,
                   useRealEventSearch: isFaithfulModule ? false : useRealEventSearch,
@@ -698,7 +720,7 @@ export function NewCampaignModal({
                   kpThoughtLevel,
                   npcModelTier,
                 })
-              }
+              }}
             >
               <Compass size={15} />
               {sourceTab === 'module'
@@ -712,6 +734,86 @@ export function NewCampaignModal({
           </div>
         </div>
       </div>
+
+      {cnmodsDisclaimerOpen && (
+        <div
+          className="modal-backdrop cnmods-disclaimer-backdrop"
+          onClick={() => setCnmodsDisclaimerOpen(false)}
+        >
+          <div
+            className="modal-card cnmods-disclaimer-card animate-entry"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cnmods-disclaimer-title"
+          >
+            <div className="modal-header">
+              <div>
+                <div className="modal-kicker">THIRD-PARTY DISCLAIMER · 免责声明</div>
+                <h2 id="cnmods-disclaimer-title" className="modal-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <ShieldAlert size={17} style={{ color: 'var(--warn)' }} />
+                  使用魔都 TRPG 第三方模组免责声明
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setCnmodsDisclaimerOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="cnmods-disclaimer-body">
+                <p>
+                  在使用「魔都 TRPG（cnmods.net）」CoC 模组检索与本地导入功能前，请务必仔细阅读并同意以下条款：
+                </p>
+                <ol>
+                  <li>
+                    <strong>无官方关联：</strong>Keeper Desk 为独立开源本地跑团辅助工具，与「魔都 TRPG」网站及各外部网盘服务商无任何隶属、合作或官方授权关系，本软件不托管、不缓存也不再分发任何第三方模组文件。
+                  </li>
+                  <li>
+                    <strong>版权归属与个人非商用：</strong>所有模组正文、设定与附带材料的著作权均归原作者及原发布平台所有。你通过本功能获取的模组<strong>仅限个人本地离线跑团娱乐与学习使用，严禁用于商业用途、二次打包、公开转载或侵权传播</strong>。
+                  </li>
+                  <li>
+                    <strong>尊重作者改编授权：</strong>若原作者声明禁止改编、二创或二次分发，请自觉选择「原汁原味」仅作个人跑团或立即停止使用；所有 AI 改编/演化结果亦仅限本地个人游玩。
+                  </li>
+                  <li>
+                    <strong>第三方链接与责任自负：</strong>外部网盘链接的有效性、下载安全及版权合规性由用户自行甄别并承担全部责任。如遇版权争议或加密受限资源，请主动放弃使用并删除本地文件。
+                  </li>
+                </ol>
+              </div>
+
+              <div className="modal-actions-row">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    setCnmodsDisclaimerOpen(false)
+                    if (!cnmodsAgreed && moduleSource === 'cnmods') {
+                      setModuleSource('online_free')
+                    }
+                  }}
+                >
+                  不同意 / 返回
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    setCnmodsAgreed(true)
+                    setCnmodsDisclaimerOpen(false)
+                    setModuleSource('cnmods')
+                  }}
+                >
+                  我已阅读并同意，继续使用
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

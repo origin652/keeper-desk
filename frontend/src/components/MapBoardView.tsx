@@ -84,8 +84,8 @@ function computeDirectionalLayout(
   pos[root.id] = { x: width / 2, y: height / 2 }
   placed.add(root.id)
 
-  const stepX = 188
-  const stepY = 142
+  const stepX = 220
+  const stepY = 156
   let changed = true
   let guard = 0
   while (changed && guard < nodes.length * 4) {
@@ -107,11 +107,11 @@ function computeDirectionalLayout(
 
   nodes.forEach((n, idx) => {
     if (!pos[n.id]) {
-      pos[n.id] = { x: 160 + (idx % 3) * 210, y: 120 + Math.floor(idx / 3) * 145 }
+      pos[n.id] = { x: 160 + (idx % 3) * 230, y: 120 + Math.floor(idx / 3) * 165 }
     }
   })
 
-  // Directional spring + anti-overlap box repulsion
+  // Directional spring + generous anti-overlap repulsion on an infinite world canvas
   for (let iter = 0; iter < 85; iter++) {
     const fx: Record<string, number> = {}
     const fy: Record<string, number> = {}
@@ -142,7 +142,7 @@ function computeDirectionalLayout(
         const dx = b.x - a.x
         const dy = b.y - a.y
         const dist = Math.hypot(dx, dy) || 1
-        const minDist = 162
+        const minDist = 186
         if (dist < minDist) {
           const push = (minDist - dist) * 0.25
           const ux = dx / dist
@@ -161,24 +161,15 @@ function computeDirectionalLayout(
     })
   }
 
-  // Fit cleanly into viewBox
+  // Center naturally around canvas origin WITHOUT squishing large graphs together
   const xs = nodes.map((n) => pos[n.id].x)
   const ys = nodes.map((n) => pos[n.id].y)
-  const minX = Math.min(...xs)
-  const maxX = Math.max(...xs)
-  const minY = Math.min(...ys)
-  const maxY = Math.max(...ys)
-  const padX = 115
-  const padY = 82
-  const spanX = Math.max(1, maxX - minX)
-  const spanY = Math.max(1, maxY - minY)
-  const scale = nodes.length === 1 ? 1 : Math.min((width - padX * 2) / spanX, (height - padY * 2) / spanY, 1.05)
-  const cx = (minX + maxX) / 2
-  const cy = (minY + maxY) / 2
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2
+  const cy = (Math.min(...ys) + Math.max(...ys)) / 2
   nodes.forEach((n) => {
     pos[n.id] = {
-      x: Math.round(width / 2 + (pos[n.id].x - cx) * scale),
-      y: Math.round(height / 2 + (pos[n.id].y - cy) * scale),
+      x: Math.round(width / 2 + (pos[n.id].x - cx)),
+      y: Math.round(height / 2 + (pos[n.id].y - cy)),
     }
   })
 
@@ -354,15 +345,48 @@ export function MapBoardView({
     }
   }
 
+  const fitViewportToPositions = (positions: Record<string, { x: number; y: number }>) => {
+    const pts = Object.values(positions)
+    if (pts.length === 0) {
+      setZoom(1)
+      setPan({ x: 0, y: 0 })
+      return
+    }
+    const minX = Math.min(...pts.map((p) => p.x)) - 95
+    const maxX = Math.max(...pts.map((p) => p.x)) + 95
+    const minY = Math.min(...pts.map((p) => p.y)) - 58
+    const maxY = Math.max(...pts.map((p) => p.y)) + 58
+    const spanX = Math.max(240, maxX - minX)
+    const spanY = Math.max(180, maxY - minY)
+    const nextZoom = Math.max(0.32, Math.min(1.05, Math.min(780 / spanX, 480 / spanY)))
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    setZoom(Number(nextZoom.toFixed(3)))
+    setPan({
+      x: Math.round((410 - cx) * nextZoom),
+      y: Math.round((260 - cy) * nextZoom),
+    })
+  }
+
+  const autoFittedKeyRef = useRef('')
+  useEffect(() => {
+    if (activeBuilding || board.nodes.length === 0) return
+    const key = board.nodes.map((n) => n.id).sort().join('|')
+    if (autoFittedKeyRef.current !== key) {
+      autoFittedKeyRef.current = key
+      fitViewportToPositions(computedPos)
+    }
+  }, [activeBuilding, board.nodes, computedPos])
+
   const handleResetLayout = () => {
-    setZoom(1)
-    setPan({ x: 0, y: 0 })
     setDragPos({})
     const clearedNodes = board.nodes.map((n) => {
       const copy = { ...n }
       delete copy.pos
       return copy
     })
+    const freshPos = computeDirectionalLayout(clearedNodes, board.edges, 820, 520, true)
+    fitViewportToPositions(freshPos)
     onSaveMapBoard({ ...board, nodes: clearedNodes })
   }
 
@@ -407,8 +431,8 @@ export function MapBoardView({
 
     const onWheel = (ev: React.WheelEvent<SVGSVGElement>) => {
       ev.preventDefault()
-      const delta = ev.deltaY < 0 ? 1.1 : 0.91
-      setZoom((z) => Math.max(0.55, Math.min(2.1, Number((z * delta).toFixed(3)))))
+      const delta = ev.deltaY < 0 ? 1.12 : 0.89
+      setZoom((z) => Math.max(0.25, Math.min(2.4, Number((z * delta).toFixed(3)))))
     }
 
     const onBgPointerDown = (ev: React.PointerEvent<SVGSVGElement>) => {
@@ -431,8 +455,8 @@ export function MapBoardView({
           drag.moved = true
         }
         const pt = clientToSvg(ev.currentTarget, ev.clientX, ev.clientY)
-        const nx = Math.round(Math.max(70, Math.min(750, pt.x + drag.dx)))
-        const ny = Math.round(Math.max(44, Math.min(476, pt.y + drag.dy)))
+        const nx = Math.round(Math.max(-5000, Math.min(5000, pt.x + drag.dx)))
+        const ny = Math.round(Math.max(-5000, Math.min(5000, pt.y + drag.dy)))
         const dragId = drag.id
         const nextPt = { x: nx, y: ny }
         drag.lastPos = nextPt
@@ -528,8 +552,14 @@ export function MapBoardView({
 
     const transformStr = `translate(${410 + pan.x}, ${260 + pan.y}) scale(${zoom}) translate(-410, -260)`
 
+    const gridStep = Math.max(10, Math.round(18 * zoom))
+    const bgStyle = {
+      backgroundSize: `${gridStep}px ${gridStep}px`,
+      backgroundPosition: `${Math.round(pan.x)}px ${Math.round(pan.y)}px`,
+    }
+
     return (
-      <div className={`map-sketch-stage ${isModal ? 'modal' : ''}`}>
+      <div className={`map-sketch-stage ${isModal ? 'modal' : ''}`} style={bgStyle}>
         <svg
           ref={(el) => {
             svgRef.current = el
@@ -844,19 +874,22 @@ export function MapBoardView({
           <div className="map-compass-s">S</div>
         </div>
 
-        {/* Zoom Reset Pill */}
-        {(zoom !== 1 || pan.x !== 0 || pan.y !== 0) && (
-          <button
-            type="button"
-            className="map-zoom-reset"
-            onClick={() => {
+        {/* Zoom / Fit Viewport Pill */}
+        <button
+          type="button"
+          className="map-zoom-reset"
+          onClick={() => {
+            if (!activeBuilding) {
+              fitViewportToPositions(effectivePos)
+            } else {
               setZoom(1)
               setPan({ x: 0, y: 0 })
-            }}
-          >
-            {Math.round(zoom * 100)}% · 归位
-          </button>
-        )}
+            }
+          }}
+          title="缩放居中以完整显示全部地点（滚轮缩放 · 拖动空白处平移）"
+        >
+          {Math.round(zoom * 100)}% · 适配视野
+        </button>
       </div>
     )
   }

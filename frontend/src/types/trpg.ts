@@ -269,6 +269,7 @@ export interface InvestigatorRulesetData {
   extraResources?: Record<string, number | string>
   sections?: Record<string, unknown>
   cooldowns?: Record<string, string>
+  slotSwapUnlocked?: Record<string, boolean>
 }
 
 export interface RulesetExternalDomain {
@@ -298,6 +299,8 @@ export interface RulesetCustomSection {
   fields?: string[]
   resourceKey?: string
   allowHpFallback?: boolean
+  slotResourceKey?: string
+  swapRestHours?: number
   modes?: Array<{ id: string; label: string; summary?: string }>
 }
 

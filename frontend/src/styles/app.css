@@ -6675,6 +6675,60 @@
   color: var(--danger);
 }
 
+.ruleset-cast-btn.muted {
+  border-color: var(--border-default);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.ruleset-cast-btn.muted:hover {
+  color: var(--text-primary);
+  border-color: var(--text-muted);
+}
+
+.ruleset-swap-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ruleset-swap-banner.unlocked {
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  color: var(--warn);
+}
+
+.ruleset-swap-banner.locked {
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.ruleset-reserve-block {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ruleset-reserve-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ruleset-item-row.reserve {
+  opacity: 0.82;
+  border-style: dashed;
+}
+
 .ruleset-tab-header {
   display: flex;
   flex-wrap: wrap;

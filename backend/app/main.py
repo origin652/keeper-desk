@@ -4665,7 +4665,8 @@ class UpdateCampaignRulesetStateReq(BaseModel):
     sectionId: str = ""
     sectionValue: Any = None
     identityPatch: dict[str, Any] | None = None
-    castAbility: dict[str, Any] | None = None  # { name, cost, useHpFallback?: bool }
+    castAbility: dict[str, Any] | None = None  # { name, cost, useHpFallback?: bool, sectionId?: str }
+    lockSlotSwapSectionId: str = ""
 
 
 @app.put("/api/campaigns/{campaign_id}/ruleset-state")
@@ -4682,11 +4683,68 @@ async def update_campaign_ruleset_state(campaign_id: str, req: UpdateCampaignRul
     rs_data.setdefault("extraResources", {})
     rs_data.setdefault("sections", {})
     rs_data.setdefault("cooldowns", {})
+    rs_data.setdefault("slotSwapUnlocked", {})
+
+    rid = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
+
+    if req.lockSlotSwapSectionId.strip():
+        swap_map = dict(rs_data.get("slotSwapUnlocked") or {})
+        swap_map[req.lockSlotSwapSectionId.strip()] = False
+        rs_data["slotSwapUnlocked"] = swap_map
 
     if isinstance(req.identityPatch, dict):
         rs_data["identity"] = {**rs_data["identity"], **req.identityPatch}
     if req.sectionId.strip():
-        rs_data["sections"] = {**rs_data["sections"], req.sectionId.strip(): req.sectionValue}
+        sid = req.sectionId.strip()
+        new_val = req.sectionValue
+        # Enforce declarative slot capacity and rest-gated swap lock on abilities sections
+        sec_def = None
+        if isinstance(manifest, dict):
+            for s in (manifest.get("sheet") or {}).get("customSections") or []:
+                if isinstance(s, dict) and s.get("id") == sid:
+                    sec_def = s
+                    break
+        if sec_def and sec_def.get("kind") == "abilities" and isinstance(new_val, list):
+            slot_key = str(sec_def.get("slotResourceKey") or "").strip()
+            swap_hours = float(sec_def.get("swapRestHours") or 0)
+            new_prepared = [
+                it for it in new_val if isinstance(it, dict) and it.get("prepared", True) is not False
+            ]
+            if slot_key:
+                raw_lim = (rs_data.get("extraResources") or {}).get(slot_key)
+                if raw_lim is not None:
+                    try:
+                        slot_lim = int(raw_lim)
+                        if len(new_prepared) > slot_lim:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"「{sec_def.get('title', sid)}」准备槽位已满（最多 {slot_lim} 个）",
+                            )
+                    except ValueError:
+                        pass
+            swap_unlocked = bool((rs_data.get("slotSwapUnlocked") or {}).get(sid))
+            if swap_hours > 0 and meta.get("status") != "chargen" and not swap_unlocked:
+                prev_raw = (rs_data.get("sections") or {}).get(sid)
+                prev_list = prev_raw if isinstance(prev_raw, list) else []
+                prev_prepared_names = {
+                    str(it.get("name") or "").strip()
+                    for it in prev_list
+                    if isinstance(it, dict) and it.get("prepared", True) is not False and str(it.get("name") or "").strip()
+                }
+                new_prepared_names = {
+                    str(it.get("name") or "").strip()
+                    for it in new_prepared
+                    if str(it.get("name") or "").strip()
+                }
+                removed_prepared = prev_prepared_names - new_prepared_names
+                if removed_prepared:
+                    h_label = int(swap_hours) if swap_hours.is_integer() else swap_hours
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"非休整期不可卸下或替换已装槽项目（需长休满 {h_label} 小时后解锁换槽）",
+                    )
+        rs_data["sections"] = {**rs_data["sections"], sid: new_val}
 
     cast_note = ""
     if isinstance(req.castAbility, dict):
@@ -4707,10 +4765,16 @@ async def update_campaign_ruleset_state(campaign_id: str, req: UpdateCampaignRul
             vitals["hp"] = cur_hp - cost
             cast_note = f"奋力一搏发动「{ab_name}」（消耗 {cost} 点体力，剩余 {vitals['hp']}）"
         sheet["vitals"] = vitals
+        # Casting closes any open rest-swap window on that section (or all sections)
+        cast_sec_id = str(req.castAbility.get("sectionId") or "").strip()
+        swap_map = dict(rs_data.get("slotSwapUnlocked") or {})
+        if cast_sec_id and swap_map.get(cast_sec_id):
+            swap_map[cast_sec_id] = False
+            rs_data["slotSwapUnlocked"] = swap_map
+        elif any(swap_map.values()):
+            rs_data["slotSwapUnlocked"] = {k: False for k in swap_map}
 
     sheet["rulesetData"] = rs_data
-    rid = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
-    manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
     if manifest:
         sheet = apply_ruleset_sheet_overrides(sheet, manifest)
 

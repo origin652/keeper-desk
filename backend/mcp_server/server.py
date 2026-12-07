@@ -1902,8 +1902,9 @@ def advance_time(
         sheet["vitals"]["sanStartOfDay"] = sheet["vitals"]["san"]
         sheet_dirty = True
 
-    # Automatic declarative MP recovery driven by the campaign's active ruleset (default CoC 7e: 1 MP/hour)
+    # Automatic declarative MP recovery & long-rest slot-swap window driven by the campaign's active ruleset
     mp_recovered = 0
+    slot_swap_unlocked: list[str] = []
     if minutes > 0:
         from app.ruleset_manager import compute_mp_recovery_delta
 
@@ -1928,6 +1929,31 @@ def advance_time(
             mp_max = int(sheet["vitals"].get("mpMax", 0) or 0)
             sheet["vitals"]["mp"] = min(mp_max, int(sheet["vitals"].get("mp", 0) or 0) + mp_recovered)
             sheet_dirty = True
+
+        # Declarative rest-gated slot swap unlock / auto-relock on custom abilities sections
+        if isinstance(rs_manifest, dict):
+            rs_data = sheet.setdefault("rulesetData", {})
+            swap_map = dict(rs_data.get("slotSwapUnlocked") or {})
+            swap_changed = False
+            for sec in (rs_manifest.get("sheet") or {}).get("customSections") or []:
+                if not isinstance(sec, dict) or sec.get("kind") != "abilities":
+                    continue
+                sec_id = str(sec.get("id") or "").strip()
+                swap_hours = float(sec.get("swapRestHours") or 0)
+                if not sec_id or swap_hours <= 0:
+                    continue
+                if int(minutes) >= int(swap_hours * 60):
+                    if not swap_map.get(sec_id):
+                        swap_map[sec_id] = True
+                        swap_changed = True
+                    slot_swap_unlocked.append(str(sec.get("title") or sec_id))
+                elif swap_map.get(sec_id):
+                    # Resumed adventuring after rest -> auto re-lock swap window
+                    swap_map[sec_id] = False
+                    swap_changed = True
+            if swap_changed:
+                rs_data["slotSwapUnlocked"] = swap_map
+                sheet_dirty = True
 
     if sheet_dirty:
         _save_sheet(sheet, sync_excel=True)
@@ -2002,6 +2028,10 @@ def advance_time(
         action_parts.append(
             f"✨ 系统已随时间流逝自动为调查员回复 {mp_recovered} 点魔力值（当前 MP {sheet['vitals']['mp']}/{sheet['vitals']['mpMax']}），无需手动修改。"
         )
+    if slot_swap_unlocked:
+        action_parts.append(
+            f"🔄 已完成长休，系统已自动为调查员解锁「{'、'.join(slot_swap_unlocked)}」的换槽窗口，玩家现在可在右侧角色卡自由调整已装备槽位。"
+        )
     act_note = _db().build_act_reminder_note()
     if act_note:
         action_parts.append(act_note)
@@ -2026,6 +2056,7 @@ def advance_time(
         "mp_recovered": mp_recovered,
         "mp_current": int(sheet["vitals"].get("mp", 0) or 0),
         "mp_max": int(sheet["vitals"].get("mpMax", 0) or 0),
+        "slot_swap_unlocked": slot_swap_unlocked,
         "location": meta.get("location", ""),
         "due_intels": due_intels,
         "due_npc_alarms": due_alarms,

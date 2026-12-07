@@ -886,7 +886,8 @@ export const api = {
       sectionId?: string
       sectionValue?: unknown
       identityPatch?: Record<string, string>
-      castAbility?: { name: string; cost: number; useHpFallback?: boolean }
+      castAbility?: { name: string; cost: number; useHpFallback?: boolean; sectionId?: string }
+      lockSlotSwapSectionId?: string
     }
   ) =>
     apiJson<{ ok: boolean; investigator: InvestigatorSheet; note?: string }>(

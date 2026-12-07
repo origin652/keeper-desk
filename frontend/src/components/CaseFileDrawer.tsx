@@ -104,7 +104,8 @@ interface CaseFileDrawerProps {
   onRefreshCharacterBoard?: () => void
   onRefreshHandouts?: (hint?: string) => void
   onUpdateRulesetSection?: (sectionId: string, value: unknown) => Promise<void> | void
-  onCastAbility?: (ability: { name: string; cost: number; useHpFallback?: boolean }) => Promise<void> | void
+  onCastAbility?: (ability: { name: string; cost: number; useHpFallback?: boolean; sectionId?: string }) => Promise<void> | void
+  onLockSlotSwap?: (sectionId: string) => Promise<void> | void
   onOpenModularComposer?: () => void
 }
 
@@ -339,6 +340,7 @@ export function CaseFileDrawer({
   onRefreshHandouts,
   onUpdateRulesetSection,
   onCastAbility,
+  onLockSlotSwap,
   onOpenModularComposer,
 }: CaseFileDrawerProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | HandoutCategory>('all')
@@ -1370,7 +1372,38 @@ export function CaseFileDrawer({
                   composer.targetSectionId === sec.id &&
                   evalRulesetWhen(composer.when, investigator) &&
                   Boolean(onOpenModularComposer)
-                const slotLimit = investigator.rulesetData?.extraResources?.memorySlots
+                const slotKey = sec.slotResourceKey || 'memorySlots'
+                const rawSlotLimit = investigator.rulesetData?.extraResources?.[slotKey]
+                const slotLimit =
+                  rawSlotLimit !== undefined && !Number.isNaN(Number(rawSlotLimit))
+                    ? Number(rawSlotLimit)
+                    : undefined
+                const swapHours = Number(sec.swapRestHours ?? 0)
+                const swapUnlocked = Boolean(investigator.rulesetData?.slotSwapUnlocked?.[sec.id])
+                const canSwap =
+                  !swapHours || campaignStatus === 'chargen' || swapUnlocked
+
+                const indexed = list.map((ab, origIdx) => ({
+                  ab,
+                  origIdx,
+                  prepared: ab.prepared !== false,
+                }))
+                const preparedEntries = indexed.filter((x) => x.prepared)
+                const reserveEntries = indexed.filter((x) => !x.prepared)
+                const hasFreeSlot =
+                  slotLimit === undefined || preparedEntries.length < slotLimit
+
+                const togglePrepared = (origIdx: number, nextPrepared: boolean) => {
+                  const nextList = list.map((it, i) =>
+                    i === origIdx ? { ...it, prepared: nextPrepared } : it
+                  )
+                  void onUpdateRulesetSection?.(sec.id, nextList)
+                }
+                const removeReserveItem = (origIdx: number) => {
+                  const nextList = list.filter((_, i) => i !== origIdx)
+                  void onUpdateRulesetSection?.(sec.id, nextList)
+                }
+
                 return (
                   <div key={sec.id} className="ruleset-section-card">
                     <div className="ruleset-section-head">
@@ -1378,7 +1411,7 @@ export function CaseFileDrawer({
                         {sec.title}
                         {slotLimit !== undefined && (
                           <span className="ruleset-slot-count tabular">
-                            （{list.length} / {String(slotLimit)}）
+                            （已装 {preparedEntries.length} / {slotLimit}）
                           </span>
                         )}
                       </strong>
@@ -1393,16 +1426,40 @@ export function CaseFileDrawer({
                         </button>
                       )}
                     </div>
-                    {list.length === 0 ? (
-                      <div className="ruleset-section-empty">暂未记录能力或法术。</div>
+
+                    {swapHours > 0 && campaignStatus !== 'chargen' && (
+                      swapUnlocked ? (
+                        <div className="ruleset-swap-banner unlocked">
+                          <span>长休完成 · 现在可自由卸下或替换槽位</span>
+                          {liveMode && onLockSlotSwap && (
+                            <button
+                              type="button"
+                              className="ruleset-cast-btn"
+                              onClick={() => void onLockSlotSwap(sec.id)}
+                            >
+                              锁定槽位
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="ruleset-swap-banner locked">
+                          <span>
+                            空槽可直接装入；卸下或替换需长休满 {swapHours} 小时后自动解锁
+                          </span>
+                        </div>
+                      )
+                    )}
+
+                    {preparedEntries.length === 0 ? (
+                      <div className="ruleset-section-empty">暂未装入能力或法术。</div>
                     ) : (
                       <div className="ruleset-item-list">
-                        {list.map((ab, idx) => {
-                          const abName = String(ab.name ?? `项目 #${idx + 1}`)
+                        {preparedEntries.map(({ ab, origIdx }) => {
+                          const abName = String(ab.name ?? `项目 #${origIdx + 1}`)
                           const cost = Number(ab.cost ?? 0)
                           const canSpendMp = cost <= investigator.vitals.mp
                           return (
-                            <div key={idx} className="ruleset-item-row">
+                            <div key={origIdx} className="ruleset-item-row">
                               <div className="ruleset-item-main">
                                 <div className="ruleset-item-title">
                                   <strong>{abName}</strong>
@@ -1417,34 +1474,54 @@ export function CaseFileDrawer({
                                   <div className="ruleset-item-desc">{String(ab.effect)}</div>
                                 )}
                               </div>
-                              {liveMode && onCastAbility && cost > 0 && (
+                              {liveMode && (
                                 <div className="ruleset-item-actions">
-                                  <button
-                                    type="button"
-                                    className="ruleset-cast-btn"
-                                    disabled={!canSpendMp}
-                                    onClick={() =>
-                                      void onCastAbility({ name: abName, cost, useHpFallback: false })
-                                    }
-                                    title={canSpendMp ? `消耗 ${cost} 点魔力发动` : '当前魔力不足'}
-                                  >
-                                    施放
-                                  </button>
-                                  {sec.allowHpFallback && !canSpendMp && (
+                                  {onCastAbility && cost > 0 && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="ruleset-cast-btn"
+                                        disabled={!canSpendMp}
+                                        onClick={() =>
+                                          void onCastAbility({
+                                            name: abName,
+                                            cost,
+                                            useHpFallback: false,
+                                            sectionId: sec.id,
+                                          })
+                                        }
+                                        title={canSpendMp ? `消耗 ${cost} 点魔力发动` : '当前魔力不足'}
+                                      >
+                                        施放
+                                      </button>
+                                      {sec.allowHpFallback && !canSpendMp && (
+                                        <button
+                                          type="button"
+                                          className="ruleset-cast-btn danger"
+                                          onClick={() =>
+                                            void onCastAbility({
+                                              name: abName,
+                                              cost,
+                                              useHpFallback: true,
+                                              sectionId: sec.id,
+                                            })
+                                          }
+                                          title="奋力一搏：消耗等量体力替代魔力值发动"
+                                        >
+                                          <Flame size={11} />
+                                          以血代蓝
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                  {onUpdateRulesetSection && canSwap && (
                                     <button
                                       type="button"
-                                      className="ruleset-cast-btn danger"
-                                      onClick={() =>
-                                        void onCastAbility({
-                                          name: abName,
-                                          cost,
-                                          useHpFallback: true,
-                                        })
-                                      }
-                                      title="奋力一搏：消耗等量体力替代魔力值发动"
+                                      className="ruleset-cast-btn muted"
+                                      onClick={() => togglePrepared(origIdx, false)}
+                                      title="从槽位卸下并保留到备用笔记"
                                     >
-                                      <Flame size={11} />
-                                      以血代蓝
+                                      卸下
                                     </button>
                                   )}
                                 </div>
@@ -1452,6 +1529,65 @@ export function CaseFileDrawer({
                             </div>
                           )
                         })}
+                      </div>
+                    )}
+
+                    {reserveEntries.length > 0 && (
+                      <div className="ruleset-reserve-block">
+                        <div className="ruleset-reserve-head">
+                          备用 / 已知笔记（未装槽 · {reserveEntries.length}）
+                        </div>
+                        <div className="ruleset-item-list">
+                          {reserveEntries.map(({ ab, origIdx }) => {
+                            const abName = String(ab.name ?? `备用 #${origIdx + 1}`)
+                            const cost = Number(ab.cost ?? 0)
+                            return (
+                              <div key={origIdx} className="ruleset-item-row reserve">
+                                <div className="ruleset-item-main">
+                                  <div className="ruleset-item-title">
+                                    <strong>{abName}</strong>
+                                    {cost > 0 && (
+                                      <span className="ruleset-cost-pill tabular">消耗 {cost}</span>
+                                    )}
+                                  </div>
+                                  {Boolean(ab.components) && (
+                                    <div className="ruleset-item-sub">{String(ab.components)}</div>
+                                  )}
+                                  {Boolean(ab.effect) && (
+                                    <div className="ruleset-item-desc">{String(ab.effect)}</div>
+                                  )}
+                                </div>
+                                {liveMode && onUpdateRulesetSection && (
+                                  <div className="ruleset-item-actions">
+                                    <button
+                                      type="button"
+                                      className="ruleset-cast-btn"
+                                      disabled={!hasFreeSlot}
+                                      onClick={() => togglePrepared(origIdx, true)}
+                                      title={
+                                        hasFreeSlot
+                                          ? '装入空槽位以备实战施放'
+                                          : swapHours > 0
+                                            ? `当前槽位已满，请先卸下或长休满 ${swapHours} 小时后换槽`
+                                            : '当前槽位已满'
+                                      }
+                                    >
+                                      装槽
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ruleset-cast-btn muted"
+                                      onClick={() => removeReserveItem(origIdx)}
+                                      title="从备用笔记中移除"
+                                    >
+                                      删除
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
                       </div>
                     )}
                   </div>

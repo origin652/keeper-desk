@@ -2887,6 +2887,18 @@ export function App() {
             showToast(`施放失败：${String(err)}`)
           }
         }}
+        onLockSlotSwap={async (sectionId) => {
+          if (!isLiveCampaign || !activeCampaignId) return
+          try {
+            const res = await api.updateCampaignRulesetState(activeCampaignId, {
+              lockSlotSwapSectionId: sectionId,
+            })
+            if (res.investigator) setInvestigator(res.investigator)
+            showToast('已确认锁定当前槽位配置')
+          } catch (err) {
+            showToast(`锁定槽位失败：${String(err)}`)
+          }
+        }}
         onOpenModularComposer={() => setComposerModalOpen(true)}
       />
 
@@ -2935,14 +2947,39 @@ export function App() {
           const comp = activeRulesetManifest?.mechanics?.modularComposer
           if (!isLiveCampaign || !activeCampaignId || !comp) return
           const curRaw = investigator.rulesetData?.sections?.[comp.targetSectionId]
-          const nextList = Array.isArray(curRaw) ? [...curRaw, item] : [item]
+          const curList = Array.isArray(curRaw) ? (curRaw as Array<Record<string, unknown>>) : []
+          const secDef = activeRulesetManifest?.sheet?.customSections?.find(
+            (s) => s.id === comp.targetSectionId
+          )
+          const slotKey = secDef?.slotResourceKey || ''
+          const rawLimit = slotKey
+            ? investigator.rulesetData?.extraResources?.[slotKey]
+            : undefined
+          const slotLimit =
+            rawLimit !== undefined && !Number.isNaN(Number(rawLimit))
+              ? Number(rawLimit)
+              : undefined
+          const preparedCount = curList.filter((it) => it.prepared !== false).length
+          const willPrepare = slotLimit === undefined || preparedCount < slotLimit
+          const itemToSave = { ...item, prepared: willPrepare }
+          const nextList = [...curList, itemToSave]
           try {
             const res = await api.updateCampaignRulesetState(activeCampaignId, {
               sectionId: comp.targetSectionId,
               sectionValue: nextList,
             })
             if (res.investigator) setInvestigator(res.investigator)
-            showToast(`已构筑并保存「${String(item.name ?? '新能力')}」到角色卡`)
+            const label = String(item.name ?? '新能力')
+            if (willPrepare) {
+              showToast(`已构筑并装入槽位：「${label}」`)
+            } else {
+              const h = secDef?.swapRestHours
+              showToast(
+                h
+                  ? `「${label}」已存入备用笔记（当前槽位已满，长休满 ${h} 小时后可换槽）`
+                  : `「${label}」已存入备用笔记（当前槽位已满）`
+              )
+            }
           } catch (err) {
             showToast(`保存构筑结果失败：${String(err)}`)
           }

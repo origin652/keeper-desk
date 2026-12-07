@@ -274,6 +274,15 @@ def test_multi_track_tutorial_preset_hydration_and_auto_mp_recovery(tmp_path: Pa
             "extraResources": [
                 {"key": "runeSlots", "label": "符文槽", "formula": "floor(skill['符文技艺'] / 20)", "when": "identity.lineage == '符文师'"}
             ],
+            "customSections": [
+                {
+                    "id": "runes",
+                    "title": "已刻印符文",
+                    "kind": "abilities",
+                    "slotResourceKey": "runeSlots",
+                    "swapRestHours": 8,
+                }
+            ],
         },
         "mechanics": {
             "mpRecovery": {
@@ -363,6 +372,12 @@ def test_multi_track_tutorial_preset_hydration_and_auto_mp_recovery(tmp_path: Pa
         assert t2["mp_recovered"] == 2 and t2["mp_current"] == 6
         t3 = keeper_mcp.advance_time(480)
         assert t3["mp_recovered"] == 6 and t3["mp_current"] == 12
+        assert "已刻印符文" in t3["slot_swap_unlocked"]
+        assert db.get_kv("investigator_sheet")["rulesetData"]["slotSwapUnlocked"]["runes"] is True
+
+        # Subsequent short advance_time auto re-locks the rest-swap window
+        t3b = keeper_mcp.advance_time(30)
+        assert db.get_kv("investigator_sheet")["rulesetData"]["slotSwapUnlocked"]["runes"] is False
 
         # Switch lineage to 影行者 (perHour=0) -> verify no natural MP recovery
         s2 = db.get_kv("investigator_sheet")

@@ -114,6 +114,22 @@ export type StreamEntry =
       content: string
       attachedNotes?: PlayerNote[]
       attachedHandouts?: AttachedHandoutRef[]
+      attachedCast?: {
+        name: string
+        cost: number
+        useHpFallback?: boolean
+        resourceLabel?: string
+        resourceAfter?: number
+        components?: string
+      }
+      attachedCompose?: {
+        name: string
+        cost: number
+        components?: string
+        checkSkill?: string
+        difficulty?: 'regular' | 'hard' | 'extreme'
+        difficultyLabel?: string
+      }
       madnessMeta?: {
         slipped: boolean
         chosenText: string
@@ -320,6 +336,7 @@ export interface RulesetComposerOption {
   id: string
   label: string
   cost: number
+  tier?: 'basic' | 'advanced' | 'ultimate'
   rarity?: string
   summary?: string
   isReduction?: boolean
@@ -340,6 +357,7 @@ export interface RulesetModularComposer {
   when?: string
   minCost?: number
   maxReduction?: number
+  checkSkill?: string
   guide?: string
   presets?: RulesetComposerPreset[]
   dimensions: Array<{
@@ -379,6 +397,7 @@ export interface RulesetTutorialTrack {
   era?: string
   location?: string
   chargenMode?: 'guided' | 'preset'
+  hideModularComposer?: boolean
   checkpoints?: string[]
 }
 

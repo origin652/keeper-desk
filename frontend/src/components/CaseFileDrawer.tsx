@@ -65,6 +65,7 @@ interface CaseFileDrawerProps {
   campaignId?: string
   campaignStatus?: CampaignSummary['status']
   tutorialMode?: boolean
+  tutorialTrackId?: string
   rulesetManifest?: RulesetManifest | null
   mapBoard: MapBoard
   mapSupplementing?: boolean
@@ -104,7 +105,14 @@ interface CaseFileDrawerProps {
   onRefreshCharacterBoard?: () => void
   onRefreshHandouts?: (hint?: string) => void
   onUpdateRulesetSection?: (sectionId: string, value: unknown) => Promise<void> | void
-  onCastAbility?: (ability: { name: string; cost: number; useHpFallback?: boolean; sectionId?: string }) => Promise<void> | void
+  onCastAbility?: (ability: {
+    name: string
+    cost: number
+    useHpFallback?: boolean
+    sectionId?: string
+    components?: string
+    effect?: string
+  }) => Promise<void> | void
   onLockSlotSwap?: (sectionId: string) => Promise<void> | void
   onOpenModularComposer?: () => void
 }
@@ -304,6 +312,7 @@ export function CaseFileDrawer({
   campaignId,
   campaignStatus,
   tutorialMode,
+  tutorialTrackId,
   rulesetManifest,
   mapBoard,
   mapSupplementing,
@@ -369,6 +378,13 @@ export function CaseFileDrawer({
   const [kbCategory, setKbCategory] = useState('')
   const [kbItems, setKbItems] = useState<RulesetKbItem[]>([])
   const [kbLoading, setKbLoading] = useState(false)
+
+  const activeTrackHideComposer = Boolean(
+    tutorialMode &&
+      rulesetManifest?.tutorial?.tracks?.find(
+        (t) => t.id === (tutorialTrackId || rulesetManifest.tutorial?.tracks?.[0]?.id)
+      )?.hideModularComposer
+  )
 
   const showRulesTab = Boolean(
     rulesetManifest &&
@@ -1133,6 +1149,7 @@ export function CaseFileDrawer({
               <span className="ruleset-id-pill">v{rulesetManifest.version}</span>
             </div>
             {rulesetManifest.mechanics?.modularComposer &&
+              !activeTrackHideComposer &&
               evalRulesetWhen(rulesetManifest.mechanics.modularComposer.when, investigator) &&
               onOpenModularComposer && (
                 <button
@@ -1369,6 +1386,7 @@ export function CaseFileDrawer({
                 const composer = rulesetManifest?.mechanics?.modularComposer
                 const showComposer =
                   composer &&
+                  !activeTrackHideComposer &&
                   composer.targetSectionId === sec.id &&
                   evalRulesetWhen(composer.when, investigator) &&
                   Boolean(onOpenModularComposer)
@@ -1488,9 +1506,11 @@ export function CaseFileDrawer({
                                             cost,
                                             useHpFallback: false,
                                             sectionId: sec.id,
+                                            components: ab.components ? String(ab.components) : '',
+                                            effect: ab.effect ? String(ab.effect) : '',
                                           })
                                         }
-                                        title={canSpendMp ? `消耗 ${cost} 点魔力发动` : '当前魔力不足'}
+                                        title={canSpendMp ? `挂载到输入框，随本轮行动施放（消耗 ${cost} 点魔力）` : '当前魔力不足'}
                                       >
                                         施放
                                       </button>
@@ -1504,9 +1524,11 @@ export function CaseFileDrawer({
                                               cost,
                                               useHpFallback: true,
                                               sectionId: sec.id,
+                                              components: ab.components ? String(ab.components) : '',
+                                              effect: ab.effect ? String(ab.effect) : '',
                                             })
                                           }
-                                          title="奋力一搏：消耗等量体力替代魔力值发动"
+                                          title="挂载到输入框：奋力一搏（消耗等量体力替代魔力值发动）"
                                         >
                                           <Flame size={11} />
                                           以血代蓝

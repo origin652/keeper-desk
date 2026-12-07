@@ -387,3 +387,107 @@ def test_multi_track_tutorial_preset_hydration_and_auto_mp_recovery(tmp_path: Pa
         t4 = keeper_mcp.advance_time(120)
         assert t4["mp_recovered"] == 0 and t4["mp_current"] == 3
 
+
+def test_attached_cast_atomic_deduct_and_composer_auto_enroll(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    proj_root = Path(__file__).resolve().parents[2]
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+    cm = CampaignManager(proj_root, data_dir=tmp_path)
+
+    manifest = {
+        "schemaVersion": 1,
+        "id": "cast_flow_test",
+        "name": "施法构筑测试包",
+        "shortName": "施法测试",
+        "version": "1.0.0",
+        "engine": "coc7e_d100",
+        "extends": "coc7e",
+        "sheet": {
+            "identityFields": [{"key": "lineage", "label": "血脉", "options": ["符文师"]}],
+            "derivedOverrides": [
+                {"target": "maxMp", "formula": "floor(skill['符文技艺'] / 5)", "when": "identity.lineage == '符文师'"}
+            ],
+            "extraResources": [
+                {"key": "runeSlots", "label": "符文槽", "formula": "floor(skill['符文技艺'] / 20)", "when": "identity.lineage == '符文师'"}
+            ],
+            "customSections": [
+                {"id": "runes", "title": "已刻印符文", "kind": "abilities", "slotResourceKey": "runeSlots", "swapRestHours": 8}
+            ],
+        },
+    }
+    zbytes = _make_zip({"cast_flow_test/manifest.json": json.dumps(manifest, ensure_ascii=False)})
+    rm.import_ruleset_zip(zbytes)
+    snap = rm.build_campaign_ruleset_snapshot("cast_flow_test")
+    meta = cm.create_campaign(ruleset_id="cast_flow_test", ruleset_snapshot=snap)
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active"})
+    sheet = db.get_kv("investigator_sheet")
+    sheet["skills"].append({"name": "符文技艺", "category": "学术", "base": 5, "value": 60})
+    sheet["rulesetData"]["identity"]["lineage"] = "符文师"
+    sheet = apply_ruleset_sheet_overrides(sheet, manifest)
+    sheet["vitals"]["mp"] = sheet["vitals"]["mpMax"]  # 12
+    db.set_kv("investigator_sheet", sheet)
+
+    captured: list[str] = []
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "ruleset_mgr", rm)
+
+    async def _cap_turn(campaign_id: str, prompt: str, *args, **kwargs):
+        captured.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _cap_turn)
+    monkeypatch.setattr(app_main, "_run_roll_commit_turn", _cap_turn)
+
+    client = TestClient(app_main.app)
+
+    # 1. Attached cast atomically deducts MP and tells KP not to double-deduct
+    r_cast = client.post(
+        f"/api/campaigns/{cid}/message",
+        json={
+            "text": "朝前方靶心释放！",
+            "attachedCast": {"name": "星光冲击", "cost": 4, "sectionId": "runes", "components": "伤害I+10m"},
+        },
+    )
+    assert r_cast.status_code == 200
+    assert r_cast.json()["playerEntry"]["attachedCast"]["resourceAfter"] == 8
+    assert db.get_kv("investigator_sheet")["vitals"]["mp"] == 8
+    assert any("请勿重复扣蓝" in p for p in captured)
+
+    # 2. Attached compose stores pending draft WITHOUT prematurely adding to sheet
+    r_comp = client.post(
+        f"/api/campaigns/{cid}/message",
+        json={
+            "text": "尝试现场构筑护盾",
+            "attachedCompose": {
+                "sectionId": "runes",
+                "name": "微光壁垒",
+                "components": "凝实I+触及+1回合",
+                "cost": 2,
+                "effect": "4HP 护盾",
+                "checkSkill": "符文技艺",
+                "difficulty": "regular",
+            },
+        },
+    )
+    assert r_comp.status_code == 200
+    assert db.get_kv("pending_ability_draft")["item"]["name"] == "微光壁垒"
+    assert not (db.get_kv("investigator_sheet")["rulesetData"]["sections"].get("runes") or [])
+
+    # 3. Successful matching dice commit auto-enrolls 微光壁垒 into prepared slot and clears draft
+    db.create_pending_roll("roll-comp", {"id": "roll-comp", "kind": "skill", "skillName": "符文技艺", "difficulty": "regular"})
+    db.set_kv(
+        "roll_preview:roll-comp",
+        {"skillName": "符文技艺", "skillValue": 60, "difficulty": "regular", "threshold": 60, "rolled": 25, "outcome": "hard"},
+    )
+    r_commit = client.post(f"/api/campaigns/{cid}/dice/roll-comp/commit", json={"spendLuck": False})
+    assert r_commit.status_code == 200
+    assert "微光壁垒" in r_commit.json().get("autoEnrolledNote", "")
+    assert db.get_kv("pending_ability_draft") is None
+    enrolled = db.get_kv("investigator_sheet")["rulesetData"]["sections"]["runes"]
+    assert len(enrolled) == 1 and enrolled[0]["name"] == "微光壁垒" and enrolled[0]["prepared"] is True
+
+

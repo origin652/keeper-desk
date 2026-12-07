@@ -37,7 +37,10 @@ import { ChatStream } from './components/ChatStream'
 import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
 import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
 import { RulesetManagerModal } from './components/RulesetManagerModal'
-import { ModularComposerModal } from './components/ModularComposerModal'
+import {
+  ModularComposerModal,
+  type ComposedAbilityPayload,
+} from './components/ModularComposerModal'
 import { PrequelLoader } from './components/PrequelLoader'
 import { AcpAuthModal } from './components/AcpAuthModal'
 import { SyncModal } from './components/SyncModal'
@@ -161,6 +164,15 @@ export function App() {
   const [undoing, setUndoing] = useState(false)
 
   const [inputText, setInputText] = useState('')
+  const [stagedCast, setStagedCast] = useState<{
+    name: string
+    cost: number
+    useHpFallback?: boolean
+    sectionId?: string
+    components?: string
+    effect?: string
+  } | null>(null)
+  const [stagedCompose, setStagedCompose] = useState<ComposedAbilityPayload | null>(null)
   const [sending, setSending] = useState(false)
   const [backendBusy, setBackendBusy] = useState<{ busy: boolean; reason: string }>({
     busy: false,
@@ -369,6 +381,8 @@ export function App() {
       setUndoing(false)
       setNotes(snap.notes ?? [])
       setSelectedNoteIds([])
+      setStagedCast(null)
+      setStagedCompose(null)
       setCharacterBoard(snap.characterBoard ?? EMPTY_CHARACTER_BOARD)
       setMapBoard(snap.mapBoard ?? EMPTY_MAP_BOARD)
       setMapChat(snap.mapChat ?? [])
@@ -1362,12 +1376,23 @@ export function App() {
     const toAttachHandouts = handouts.filter(
       (h) => h.possession !== 'returned' && selectedHandoutIdsForSend.includes(h.id)
     )
-    if (!text && toAttach.length === 0 && toAttachHandouts.length === 0) return
+    if (
+      !text &&
+      toAttach.length === 0 &&
+      toAttachHandouts.length === 0 &&
+      !stagedCast &&
+      !stagedCompose
+    )
+      return
     const prevNoteIds = [...selectedNoteIds]
     const prevHandoutIds = [...selectedHandoutIdsForSend]
+    const prevCast = stagedCast
+    const prevCompose = stagedCompose
     setInputText('')
     setSelectedNoteIds([])
     setSelectedHandoutIdsForSend([])
+    setStagedCast(null)
+    setStagedCompose(null)
     if (textareaRef.current) {
       textareaRef.current.value = ''
       textareaRef.current.style.height = 'auto'
@@ -1380,7 +1405,11 @@ export function App() {
           activeCampaignId,
           text,
           toAttach,
-          toAttachHandouts.map((h) => h.id)
+          toAttachHandouts.map((h) => h.id),
+          {
+            attachedCast: prevCast,
+            attachedCompose: prevCompose,
+          }
         )
         if (res.playerEntry) {
           setEntries((prev) =>
@@ -1395,6 +1424,8 @@ export function App() {
         setInputText((cur) => (cur ? cur : text))
         setSelectedNoteIds((cur) => (cur.length ? cur : prevNoteIds))
         setSelectedHandoutIdsForSend((cur) => (cur.length ? cur : prevHandoutIds))
+        setStagedCast((cur) => cur ?? prevCast)
+        setStagedCompose((cur) => cur ?? prevCompose)
         showToast(`发送失败：${String(err)}`)
       } finally {
         setSending(false)
@@ -2693,6 +2724,46 @@ export function App() {
                   </div>
                 )}
 
+                {(stagedCast || stagedCompose) && (
+                  <div className="attached-abilities-bar">
+                    {stagedCast && (
+                      <span className={`attached-ability-chip ${stagedCast.useHpFallback ? 'danger' : 'cast'}`}>
+                        <span>
+                          ✨ 待施放：{stagedCast.name}（−{stagedCast.cost}{' '}
+                          {stagedCast.useHpFallback ? 'HP 以血代蓝' : 'MP'}，发送时自动扣费）
+                        </span>
+                        <button
+                          type="button"
+                          className="attached-note-remove"
+                          onClick={() => setStagedCast(null)}
+                          title="取消本次施放"
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    )}
+                    {stagedCompose && (
+                      <span className="attached-ability-chip compose">
+                        <span>
+                          🧪 待构筑：{stagedCompose.name}（复杂度 {stagedCompose.cost}
+                          {stagedCompose.checkSkill
+                            ? ` · 需 ${stagedCompose.checkSkill} ${stagedCompose.difficultyLabel}检定，成功自动入卡`
+                            : ''}
+                          ）
+                        </span>
+                        <button
+                          type="button"
+                          className="attached-note-remove"
+                          onClick={() => setStagedCompose(null)}
+                          title="取消本次构筑申请"
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {sendLockReason && (
                   <div className="composer-lock-hint" role="status" aria-live="polite">
                     <Loader2 size={12} className="spin" />
@@ -2711,7 +2782,11 @@ export function App() {
                     className="composer-textarea"
                     rows={1}
                     placeholder={
-                      attachedHandouts.length > 0 || attachedNotes.length > 0
+                      stagedCast
+                        ? `描述你要对谁、如何施放「${stagedCast.name}」，或直接回车施放…`
+                        : stagedCompose
+                          ? `可补充说明你如何构筑「${stagedCompose.name}」，或直接回车提交检定…`
+                          : attachedHandouts.length > 0 || attachedNotes.length > 0
                         ? `输入你要对对方说的话，或直接回车出示已选的 ${
                             attachedHandouts.length > 0
                               ? `${attachedHandouts.length} 份档案`
@@ -2751,7 +2826,9 @@ export function App() {
                       Boolean(sendLockReason) ||
                       (!inputText.trim() &&
                         attachedNotes.length === 0 &&
-                        attachedHandouts.length === 0)
+                        attachedHandouts.length === 0 &&
+                        !stagedCast &&
+                        !stagedCompose)
                     }
                     title={sendLockReason ?? '发送 (Enter)'}
                   >
@@ -2881,6 +2958,7 @@ export function App() {
         campaignId={activeCampaignId}
         campaignStatus={activeCampaign.status}
         tutorialMode={Boolean(activeCampaign.tutorialMode)}
+        tutorialTrackId={activeCampaign.tutorialTrackId}
         rulesetManifest={activeRulesetManifest}
         mapBoard={mapBoard}
         mapSupplementing={mapSupplementing}
@@ -2946,17 +3024,15 @@ export function App() {
             showToast(`更新状态失败：${String(err)}`)
           }
         }}
-        onCastAbility={async (ability) => {
+        onCastAbility={(ability) => {
           if (!isLiveCampaign || !activeCampaignId) return
-          try {
-            const res = await api.updateCampaignRulesetState(activeCampaignId, {
-              castAbility: ability,
-            })
-            if (res.investigator) setInvestigator(res.investigator)
-            if (res.note) showToast(res.note)
-          } catch (err) {
-            showToast(`施放失败：${String(err)}`)
-          }
+          setStagedCast(ability)
+          textareaRef.current?.focus()
+          showToast(
+            `已将「${ability.name}」挂载到输入框（发送时扣除 ${ability.cost} ${
+              ability.useHpFallback ? 'HP' : 'MP'
+            }）`
+          )
         }}
         onLockSlotSwap={async (sectionId) => {
           if (!isLiveCampaign || !activeCampaignId) return
@@ -3013,10 +3089,24 @@ export function App() {
       <ModularComposerModal
         open={composerModalOpen}
         composer={activeRulesetManifest?.mechanics?.modularComposer ?? null}
+        mode={
+          activeCampaign.status !== 'chargen' &&
+          Boolean(activeRulesetManifest?.mechanics?.modularComposer?.checkSkill)
+            ? 'check'
+            : 'direct'
+        }
         onClose={() => setComposerModalOpen(false)}
         onSaveItem={async (item) => {
           const comp = activeRulesetManifest?.mechanics?.modularComposer
           if (!isLiveCampaign || !activeCampaignId || !comp) return
+          if (activeCampaign.status !== 'chargen' && comp.checkSkill) {
+            setStagedCompose(item)
+            textareaRef.current?.focus()
+            showToast(
+              `已将构筑申请「${item.name}」挂载到输入框（发送后过 ${comp.checkSkill} ${item.difficultyLabel}检定成功将自动入卡）`
+            )
+            return
+          }
           const curRaw = investigator.rulesetData?.sections?.[comp.targetSectionId]
           const curList = Array.isArray(curRaw) ? (curRaw as Array<Record<string, unknown>>) : []
           const secDef = activeRulesetManifest?.sheet?.customSections?.find(
@@ -3032,7 +3122,13 @@ export function App() {
               : undefined
           const preparedCount = curList.filter((it) => it.prepared !== false).length
           const willPrepare = slotLimit === undefined || preparedCount < slotLimit
-          const itemToSave = { ...item, prepared: willPrepare }
+          const itemToSave = {
+            name: item.name,
+            components: item.components,
+            cost: item.cost,
+            effect: item.effect,
+            prepared: willPrepare,
+          }
           const nextList = [...curList, itemToSave]
           try {
             const res = await api.updateCampaignRulesetState(activeCampaignId, {

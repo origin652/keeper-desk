@@ -483,13 +483,38 @@ export const api = {
     id: string,
     text: string,
     attachedNotes: PlayerNote[] = [],
-    attachedHandoutIds: string[] = []
+    attachedHandoutIds: string[] = [],
+    extras?: {
+      attachedCast?: {
+        name: string
+        cost: number
+        useHpFallback?: boolean
+        sectionId?: string
+        components?: string
+        effect?: string
+      } | null
+      attachedCompose?: {
+        sectionId: string
+        name: string
+        components: string
+        cost: number
+        effect: string
+        checkSkill?: string
+        difficulty?: 'regular' | 'hard' | 'extreme'
+      } | null
+    }
   ) =>
     apiJson<{ accepted: boolean; playerEntry: StreamEntry }>(
       `/api/campaigns/${id}/message`,
       {
         method: 'POST',
-        body: JSON.stringify({ text, attachedNotes, attachedHandoutIds }),
+        body: JSON.stringify({
+          text,
+          attachedNotes,
+          attachedHandoutIds,
+          ...(extras?.attachedCast ? { attachedCast: extras.attachedCast } : {}),
+          ...(extras?.attachedCompose ? { attachedCompose: extras.attachedCompose } : {}),
+        }),
       }
     ),
 
@@ -546,7 +571,11 @@ export const api = {
     ),
 
   commitDice: (id: string, rollId: string, spendLuck = false, modifierId = '') =>
-    apiJson<{ record: DiceRollRecord; investigator: InvestigatorSheet }>(
+    apiJson<{
+      record: DiceRollRecord
+      investigator: InvestigatorSheet
+      autoEnrolledNote?: string
+    }>(
       `/api/campaigns/${id}/dice/${rollId}/commit`,
       {
         method: 'POST',

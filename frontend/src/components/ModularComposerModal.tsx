@@ -2,16 +2,29 @@ import { useMemo, useState } from 'react'
 import { X, Sparkles, Check } from 'lucide-react'
 import type { RulesetModularComposer } from '../types/trpg'
 
+export interface ComposedAbilityPayload {
+  name: string
+  components: string
+  cost: number
+  effect: string
+  sectionId: string
+  checkSkill?: string
+  difficulty: 'regular' | 'hard' | 'extreme'
+  difficultyLabel: string
+}
+
 interface ModularComposerModalProps {
   open: boolean
   composer: RulesetModularComposer | null
+  mode?: 'direct' | 'check'
   onClose: () => void
-  onSaveItem: (item: Record<string, unknown>) => Promise<void> | void
+  onSaveItem: (item: ComposedAbilityPayload) => Promise<void> | void
 }
 
 export function ModularComposerModal({
   open,
   composer,
+  mode = 'direct',
   onClose,
   onSaveItem,
 }: ModularComposerModalProps) {
@@ -21,9 +34,19 @@ export function ModularComposerModal({
   const [saving, setSaving] = useState(false)
 
   const calc = useMemo(() => {
-    if (!composer) return { totalCost: 0, basePositive: 0, reduction: 0, labels: [] as string[], valid: false }
+    if (!composer)
+      return {
+        totalCost: 0,
+        basePositive: 0,
+        reduction: 0,
+        labels: [] as string[],
+        difficulty: 'regular' as 'regular' | 'hard' | 'extreme',
+        difficultyLabel: '常规',
+        valid: false,
+      }
     let basePositive = 0
     let rawReduction = 0
+    let maxTierRank = 0 // 0=basic, 1=advanced, 2=ultimate
     const labels: string[] = []
     let allRequiredMet = true
 
@@ -36,6 +59,13 @@ export function ModularComposerModal({
         const opt = dim.options.find((o) => o.id === oid)
         if (!opt) continue
         labels.push(`${dim.label}:${opt.label}`)
+        const tierStr = opt.tier || opt.rarity || ''
+        const sumStr = opt.summary || ''
+        if (tierStr === 'ultimate' || sumStr.includes('终极')) {
+          maxTierRank = Math.max(maxTierRank, 2)
+        } else if (tierStr === 'advanced' || sumStr.includes('进阶')) {
+          maxTierRank = Math.max(maxTierRank, 1)
+        }
         if (opt.cost < 0 || opt.isReduction) {
           rawReduction += Math.abs(opt.cost)
         } else {
@@ -48,11 +78,17 @@ export function ModularComposerModal({
     const appliedReduction = Math.min(rawReduction, maxRed)
     const minCost = composer.minCost ?? 1
     const totalCost = Math.max(minCost, basePositive - appliedReduction)
+    const difficulty: 'regular' | 'hard' | 'extreme' =
+      maxTierRank >= 2 ? 'extreme' : maxTierRank === 1 ? 'hard' : 'regular'
+    const difficultyLabel =
+      difficulty === 'extreme' ? '极难' : difficulty === 'hard' ? '困难' : '常规'
     return {
       totalCost,
       basePositive,
       reduction: appliedReduction,
       labels,
+      difficulty,
+      difficultyLabel,
       valid: allRequiredMet && name.trim().length > 0,
     }
   }, [composer, selected, name])
@@ -81,6 +117,10 @@ export function ModularComposerModal({
         components: calc.labels.join(' + '),
         cost: calc.totalCost,
         effect: effectNote.trim() || calc.labels.join('，'),
+        sectionId: composer.targetSectionId,
+        checkSkill: composer.checkSkill,
+        difficulty: calc.difficulty,
+        difficultyLabel: calc.difficultyLabel,
       })
       setName('')
       setEffectNote('')
@@ -201,6 +241,11 @@ export function ModularComposerModal({
             <span>
               总复杂度 / 消耗：<strong className="tabular">{calc.totalCost}</strong>
             </span>
+            {mode === 'check' && composer.checkSkill && (
+              <span className="composer-summary-sub">
+                · 构筑检定：{composer.checkSkill}（<strong>{calc.difficultyLabel}</strong>）
+              </span>
+            )}
             {calc.reduction > 0 && (
               <span className="composer-summary-sub">
                 （基础 {calc.basePositive} − 制约减免 {calc.reduction}，上限 {composer.maxReduction ?? 3}）
@@ -217,7 +262,11 @@ export function ModularComposerModal({
               disabled={!calc.valid || saving}
               onClick={() => void handleSubmit()}
             >
-              {saving ? '保存中…' : '保存并加入角色卡'}
+              {saving
+                ? '提交中…'
+                : mode === 'check'
+                  ? '挂载构筑申请（待检定）'
+                  : '保存并加入角色卡'}
             </button>
           </div>
         </div>

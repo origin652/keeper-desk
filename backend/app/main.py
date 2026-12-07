@@ -2495,6 +2495,8 @@ class PlayerMessageReq(BaseModel):
     text: str = ""
     attachedNotes: list[dict[str, Any]] = []
     attachedHandoutIds: list[str] = []
+    attachedCast: dict[str, Any] | None = None
+    attachedCompose: dict[str, Any] | None = None
 
 
 def _format_handout_excerpt_for_kp(h: dict[str, Any]) -> str:
@@ -2568,10 +2570,20 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
             seen_hids.add(hid)
             attached_handout_objs.append(h)
 
-    if not text and not attached_notes and not attached_handout_objs:
+    attached_cast = req.attachedCast if isinstance(req.attachedCast, dict) and req.attachedCast.get("name") else None
+    attached_compose = req.attachedCompose if isinstance(req.attachedCompose, dict) and req.attachedCompose.get("name") else None
+
+    if not text and not attached_notes and not attached_handout_objs and not attached_cast and not attached_compose:
         raise HTTPException(status_code=400, detail="消息不能为空")
     if text:
         display_text = text
+    elif attached_cast or attached_compose:
+        parts_lbl: list[str] = []
+        if attached_cast:
+            parts_lbl.append(f"施放「{str(attached_cast.get('name')).strip()}」")
+        if attached_compose:
+            parts_lbl.append(f"尝试构筑「{str(attached_compose.get('name')).strip()}」")
+        display_text = f"（{'、'.join(parts_lbl)}）"
     elif attached_handout_objs and attached_notes:
         display_text = "（向对方出示以下随身档案与手记记录）"
     elif attached_handout_objs:
@@ -2618,12 +2630,127 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
             if updated:
                 await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated})
 
+    # Atomic ability/spell casting deduction attached to this player turn (prevents double-deduction by KP!)
+    cast_entry_meta: dict[str, Any] | None = None
+    cast_kp_block = ""
+    if attached_cast:
+        sheet_cast = db.get_kv("investigator_sheet")
+        if not sheet_cast:
+            raise HTTPException(status_code=404, detail="未找到角色卡")
+        cast_cost = max(0, int(attached_cast.get("cost") or 0))
+        cast_name = str(attached_cast.get("name") or "能力").strip()
+        use_hp = bool(attached_cast.get("useHpFallback"))
+        cast_sec_id = str(attached_cast.get("sectionId") or "").strip()
+        cast_comp = str(attached_cast.get("components") or "").strip()
+        cast_eff = str(attached_cast.get("effect") or "").strip()
+        vitals_c = sheet_cast.get("vitals") or {}
+        cur_mp = int(vitals_c.get("mp", 0) or 0)
+        cur_hp = int(vitals_c.get("hp", 0) or 0)
+        if not use_hp:
+            if cast_cost > cur_mp:
+                raise HTTPException(status_code=400, detail=f"当前魔法值不足（需要 {cast_cost}，剩余 {cur_mp}）")
+            vitals_c["mp"] = cur_mp - cast_cost
+            res_label = "MP"
+            res_after = vitals_c["mp"]
+        else:
+            if cast_cost >= cur_hp:
+                raise HTTPException(status_code=400, detail=f"当前体力不足以血代蓝（需要 {cast_cost}，剩余 {cur_hp}）")
+            vitals_c["hp"] = cur_hp - cast_cost
+            res_label = "HP（奋力一搏）"
+            res_after = vitals_c["hp"]
+        sheet_cast["vitals"] = vitals_c
+        rs_data_c = dict(sheet_cast.get("rulesetData") or {})
+        swap_map_c = dict(rs_data_c.get("slotSwapUnlocked") or {})
+        if cast_sec_id and swap_map_c.get(cast_sec_id):
+            swap_map_c[cast_sec_id] = False
+            rs_data_c["slotSwapUnlocked"] = swap_map_c
+            sheet_cast["rulesetData"] = rs_data_c
+        elif any(swap_map_c.values()):
+            rs_data_c["slotSwapUnlocked"] = {k: False for k in swap_map_c}
+            sheet_cast["rulesetData"] = rs_data_c
+        db.set_kv("investigator_sheet", sheet_cast)
+        sync_state_to_excel(
+            sheet_cast,
+            campaign_mgr.campaign_dir(campaign_id) / sheet_cast.get("excelFileName", "investigator.xlsx"),
+            template_path=campaign_mgr.template_xlsx,
+        )
+        await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet_cast})
+        cast_entry_meta = {
+            "name": cast_name,
+            "cost": cast_cost,
+            "useHpFallback": use_hp,
+            "resourceLabel": res_label,
+            "resourceAfter": res_after,
+            "components": cast_comp,
+        }
+        cast_kp_block = (
+            f"\n\n【系统已原子结算玩家本次施法/能力消耗（重要：请勿重复扣蓝或扣血！）】\n"
+            f"- 施放项目：「{cast_name}」\n"
+            + (f"- 组件与构成：{cast_comp}\n" if cast_comp else "")
+            + (f"- 效果说明：{cast_eff}\n" if cast_eff else "")
+            + f"- 费用结算：系统已自动扣除 {cast_cost} 点 {res_label}（当前剩余 {res_after}）。请结合规则判断本次施放是否需要命中/对抗检定（如非瞬发需过射击：魔法），并叙述施放效果。"
+        )
+
+    # Staged modular composition request (kept as pending draft; auto-enrolled ONLY after check succeeds!)
+    compose_entry_meta: dict[str, Any] | None = None
+    compose_kp_block = ""
+    if attached_compose:
+        comp_name = str(attached_compose.get("name") or "未命名构筑").strip()
+        comp_cost = max(1, int(attached_compose.get("cost") or 1))
+        comp_sec_id = str(attached_compose.get("sectionId") or "spells").strip()
+        comp_str = str(attached_compose.get("components") or "").strip()
+        comp_eff = str(attached_compose.get("effect") or "").strip()
+        comp_skill = str(attached_compose.get("checkSkill") or "").strip()
+        comp_diff = str(attached_compose.get("difficulty") or "regular").strip()
+        if comp_diff not in ("regular", "hard", "extreme"):
+            comp_diff = "regular"
+        diff_cn_map = {"regular": "常规", "hard": "困难", "extreme": "极难"}
+        comp_diff_cn = diff_cn_map.get(comp_diff, "常规")
+        db.set_kv(
+            "pending_ability_draft",
+            {
+                "sectionId": comp_sec_id,
+                "checkSkill": comp_skill,
+                "difficulty": comp_diff,
+                "item": {
+                    "name": comp_name,
+                    "components": comp_str,
+                    "cost": comp_cost,
+                    "effect": comp_eff,
+                },
+            },
+        )
+        compose_entry_meta = {
+            "name": comp_name,
+            "cost": comp_cost,
+            "components": comp_str,
+            "checkSkill": comp_skill,
+            "difficulty": comp_diff,
+            "difficultyLabel": comp_diff_cn,
+        }
+        compose_kp_block = (
+            f"\n\n【玩家提交了模块化构筑申请（尚未写入角色卡；检定成功后系统将自动入卡）】\n"
+            f"- 构筑名称：「{comp_name}」（总复杂度 / 消耗：{comp_cost}）\n"
+            + (f"- 组件构成：{comp_str}\n" if comp_str else "")
+            + (f"- 预期效果：{comp_eff}\n" if comp_eff else "")
+            + (
+                f"- 建议构筑检定：`{comp_skill}`（按最高阶组件要求：**{comp_diff_cn}** 难度 `{comp_diff}`）\n"
+                if comp_skill
+                else ""
+            )
+            + "- 裁定指引：请结合当前场景判断是否允许构筑及有无环境奖惩骰；若允许，请调用 `request_player_roll` 发起检定。一旦该检定成功，系统会自动把此构筑写入角色卡槽位/备用区，你无需重复写入。"
+        )
+
     player_entry: dict[str, Any] = {
         "id": f"player-{uuid.uuid4().hex[:8]}",
         "type": "player_action",
         "timestamp": _current_time_str(campaign_id),
         "content": display_text,
     }
+    if cast_entry_meta:
+        player_entry["attachedCast"] = cast_entry_meta
+    if compose_entry_meta:
+        player_entry["attachedCompose"] = compose_entry_meta
     if attached_notes:
         player_entry["attachedNotes"] = attached_notes
     if attached_handout_objs:
@@ -2688,10 +2815,10 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
     if skipped_titles:
         kp_input = (
             f"[系统客观记录：玩家未执行先前的待投检定（{'、'.join(skipped_titles)}），直接改用以下新行动回应，请顺着玩家的新行动合理裁定后续]\n"
-            f"调查员行动：{display_text}{handouts_block}{notes_block}"
+            f"调查员行动：{display_text}{handouts_block}{notes_block}{cast_kp_block}{compose_kp_block}"
         )
     else:
-        kp_input = f"调查员行动：{display_text}{handouts_block}{notes_block}"
+        kp_input = f"调查员行动：{display_text}{handouts_block}{notes_block}{cast_kp_block}{compose_kp_block}"
 
     _active_kp_turns.add(campaign_id)
     await _broadcast_busy_state(campaign_id)
@@ -3017,6 +3144,60 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
                 sk["ticked"] = True
                 break
 
+    # Auto-enroll pending modular composition draft on matching successful check!
+    auto_enrolled_note = ""
+    draft = db.get_kv("pending_ability_draft", None)
+    if (
+        isinstance(draft, dict)
+        and succeeded
+        and kind in ("skill", "push_confirm")
+        and isinstance(draft.get("item"), dict)
+    ):
+        req_skill = str(draft.get("checkSkill") or "").replace(":", "：").strip()
+        rolled_skill = str(preview.get("skillName") or "").replace(":", "：").strip()
+        req_diff = str(request.get("difficulty") or draft.get("difficulty") or "regular")
+        meets_diff = (
+            outcome in _OUTCOME_LADDER
+            and req_diff in _OUTCOME_LADDER
+            and _OUTCOME_LADDER.index(outcome) >= _OUTCOME_LADDER.index(req_diff)
+        )
+        if (not req_skill or req_skill == rolled_skill) and meets_diff:
+            sec_id = str(draft.get("sectionId") or "spells").strip()
+            item_obj = dict(draft["item"])
+            rs_data_e = dict(sheet.get("rulesetData") or {})
+            secs_e = dict(rs_data_e.get("sections") or {})
+            cur_list = list(secs_e.get(sec_id)) if isinstance(secs_e.get(sec_id), list) else []
+            meta_e = db.get_meta()
+            rid_e = str(meta_e.get("rulesetId") or BUILTIN_COC7E_ID)
+            manifest_e = ruleset_mgr.get_manifest(rid_e, snapshot=db.get_kv("ruleset_snapshot", None))
+            sec_def_e = None
+            if isinstance(manifest_e, dict):
+                for s in (manifest_e.get("sheet") or {}).get("customSections") or []:
+                    if isinstance(s, dict) and s.get("id") == sec_id:
+                        sec_def_e = s
+                        break
+            slot_key_e = str((sec_def_e or {}).get("slotResourceKey") or "").strip()
+            raw_lim_e = (rs_data_e.get("extraResources") or {}).get(slot_key_e) if slot_key_e else None
+            prep_count = sum(1 for it in cur_list if isinstance(it, dict) and it.get("prepared", True) is not False)
+            will_prep = True
+            if raw_lim_e is not None:
+                try:
+                    will_prep = prep_count < int(raw_lim_e)
+                except (TypeError, ValueError):
+                    will_prep = True
+            item_obj["prepared"] = will_prep
+            item_name = str(item_obj.get("name") or "新构筑").strip()
+            cur_list = [it for it in cur_list if not (isinstance(it, dict) and str(it.get("name") or "").strip() == item_name)]
+            cur_list.append(item_obj)
+            secs_e[sec_id] = cur_list
+            rs_data_e["sections"] = secs_e
+            sheet["rulesetData"] = rs_data_e
+            db.set_kv("pending_ability_draft", None)
+            auto_enrolled_note = (
+                f"构筑成功！系统已自动将「{item_name}」"
+                + ("装入空槽位" if will_prep else "存入备用笔记（当前槽位已满）")
+            )
+
     db.set_kv("investigator_sheet", sheet)
     sync_state_to_excel(
         sheet,
@@ -3078,9 +3259,11 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
         kp_report += f"\n[系统规则提醒] {madness_triggered}"
     if record.get("combatChoice"):
         kp_report += f"（玩家选择了{'闪避' if record['combatChoice'] == 'dodge' else '反击'}）"
+    if auto_enrolled_note:
+        kp_report += f"\n[系统自动入卡] {auto_enrolled_note}（KP 无需重复调用工具写入角色卡）"
 
     asyncio.create_task(_run_roll_commit_turn(campaign_id, kp_report, kind=kind, outcome=outcome))
-    return {"record": record, "investigator": sheet}
+    return {"record": record, "investigator": sheet, "autoEnrolledNote": auto_enrolled_note}
 
 
 @app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/push")

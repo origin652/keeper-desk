@@ -193,6 +193,27 @@ export function ChatStream({
                     }`}
                   >
                     <MarkdownContent content={entry.content} />
+                    {entry.attachedCast && (
+                      <div className="player-action-ability-pill cast">
+                        <span>
+                          ✨ 已施放「{entry.attachedCast.name}」 · 消耗 {entry.attachedCast.cost}{' '}
+                          {entry.attachedCast.resourceLabel || (entry.attachedCast.useHpFallback ? 'HP' : 'MP')}
+                          {entry.attachedCast.resourceAfter !== undefined
+                            ? `（剩余 ${entry.attachedCast.resourceAfter}）`
+                            : ''}
+                        </span>
+                      </div>
+                    )}
+                    {entry.attachedCompose && (
+                      <div className="player-action-ability-pill compose">
+                        <span>
+                          🧪 构筑申请「{entry.attachedCompose.name}」 · 复杂度 {entry.attachedCompose.cost}
+                          {entry.attachedCompose.checkSkill
+                            ? ` · 需 ${entry.attachedCompose.checkSkill}（${entry.attachedCompose.difficultyLabel || '常规'}）`
+                            : ''}
+                        </span>
+                      </div>
+                    )}
                     {entry.attachedHandouts && entry.attachedHandouts.length > 0 && (
                       <div className="player-attached-notes">
                         <div className="player-attached-head">

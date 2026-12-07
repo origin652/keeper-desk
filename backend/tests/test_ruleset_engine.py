@@ -251,3 +251,124 @@ def test_tutorial_mode_one_time_hidden_roll_tip_and_custom_excel_mapping(tmp_pat
     assert parsed["rulesetData"]["identity"]["lineage"] == "翼行者"
     assert parsed["rulesetData"]["sections"]["traits"][0]["name"] == "星罗盘"
     assert any(s["name"] == "侦查" and s["value"] == 68 for s in parsed["skills"])
+
+
+def test_multi_track_tutorial_preset_hydration_and_auto_mp_recovery(tmp_path: Path):
+    proj_root = Path(__file__).resolve().parents[2]
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+    cm = CampaignManager(proj_root, data_dir=tmp_path)
+
+    manifest = {
+        "schemaVersion": 1,
+        "id": "workshop_test",
+        "name": "符文工坊测试包",
+        "shortName": "符文测试",
+        "version": "1.0.0",
+        "engine": "coc7e_d100",
+        "extends": "coc7e",
+        "sheet": {
+            "identityFields": [{"key": "lineage", "label": "血脉", "options": ["符文师", "影行者"]}],
+            "derivedOverrides": [
+                {"target": "maxMp", "formula": "floor(skill['符文技艺'] / 5)", "when": "identity.lineage == '符文师'"}
+            ],
+            "extraResources": [
+                {"key": "runeSlots", "label": "符文槽", "formula": "floor(skill['符文技艺'] / 20)", "when": "identity.lineage == '符文师'"}
+            ],
+        },
+        "mechanics": {
+            "mpRecovery": {
+                "perHour": 2,
+                "fullAfterHours": 8,
+                "rules": [
+                    {"when": "identity.lineage == '影行者'", "perHour": 0, "fullAfterHours": 0},
+                ],
+            }
+        },
+        "tutorial": {
+            "enabled": True,
+            "title": "主引导",
+            "summary": "主入门引导",
+            "tracks": [
+                {
+                    "id": "main_intro",
+                    "kind": "main",
+                    "title": "主入门引导",
+                    "summary": "手把手车卡",
+                    "chargenMode": "guided",
+                    "scenarioFile": "prompts/main.md",
+                },
+                {
+                    "id": "rune_lab",
+                    "kind": "addon",
+                    "title": "专项演练：符文工坊",
+                    "summary": "预设角色直进",
+                    "chargenMode": "preset",
+                    "presetInvestigatorFile": "presets/apprentice.json",
+                    "scenarioFile": "prompts/lab.md",
+                },
+            ],
+        },
+    }
+    preset_json = {
+        "name": "学徒零号",
+        "occupation": "符文学徒",
+        "age": 21,
+        "characteristics": {"STR": 45, "CON": 55, "SIZ": 50, "DEX": 60, "APP": 50, "INT": 70, "POW": 50, "EDU": 65},
+        "skills": {"符文技艺": 60, "侦查": 55},
+        "rulesetData": {"identity": {"lineage": "符文师"}, "sections": {}},
+    }
+    zbytes = _make_zip(
+        {
+            "workshop_test/manifest.json": json.dumps(manifest, ensure_ascii=False),
+            "workshop_test/prompts/main.md": "# 主引导剧本",
+            "workshop_test/prompts/lab.md": "# 符文工坊专项剧本",
+            "workshop_test/presets/apprentice.json": json.dumps(preset_json, ensure_ascii=False),
+        }
+    )
+    rm.import_ruleset_zip(zbytes)
+    snap = rm.build_campaign_ruleset_snapshot("workshop_test")
+    assert "rune_lab" in snap["tutorialPresets"]
+
+    meta = cm.create_campaign(
+        ruleset_id="workshop_test",
+        tutorial_mode=True,
+        tutorial_track_id="rune_lab",
+        ruleset_snapshot=snap,
+    )
+    assert meta["tutorialTrackId"] == "rune_lab"
+    assert meta["title"] == "专项演练：符文工坊"
+    assert meta["investigatorName"] == "学徒零号"
+
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    cdir = cm.campaign_dir(cid)
+    sheet = db.get_kv("investigator_sheet")
+    assert sheet["name"] == "学徒零号"
+    assert sheet["vitals"]["mpMax"] == 12
+    assert sheet["vitals"]["mp"] == 12
+    assert sheet["rulesetData"]["extraResources"]["runeSlots"] == 3
+
+    # Prompt overlay picks the addon workshop scenario
+    overlay = rm.compile_prompt_overlay("workshop_test", snapshot=snap, tutorial_mode=True, tutorial_track_id="rune_lab", phase="play")
+    assert "符文工坊专项剧本" in overlay
+    assert "无需重新车卡" in overlay
+
+    # Spend MP down to 4 -> test automatic MP recovery on advance_time (30m + 30m = +2 MP, then 8h = full 12 MP)
+    sheet["vitals"]["mp"] = 4
+    db.set_kv("investigator_sheet", sheet)
+    with keeper_mcp.use_campaign_context(db, cdir, cm.history_file, bridge_url="", ruleset_mgr=rm):
+        t1 = keeper_mcp.advance_time(30)
+        assert t1["mp_recovered"] == 0 and t1["mp_current"] == 4
+        t2 = keeper_mcp.advance_time(30)
+        assert t2["mp_recovered"] == 2 and t2["mp_current"] == 6
+        t3 = keeper_mcp.advance_time(480)
+        assert t3["mp_recovered"] == 6 and t3["mp_current"] == 12
+
+        # Switch lineage to 影行者 (perHour=0) -> verify no natural MP recovery
+        s2 = db.get_kv("investigator_sheet")
+        s2["rulesetData"]["identity"]["lineage"] = "影行者"
+        s2["vitals"]["mp"] = 3
+        db.set_kv("investigator_sheet", s2)
+        t4 = keeper_mcp.advance_time(120)
+        assert t4["mp_recovered"] == 0 and t4["mp_current"] == 3
+

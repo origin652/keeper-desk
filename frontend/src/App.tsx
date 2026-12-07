@@ -621,6 +621,7 @@ export function App() {
         } else if (type === 'prequel_complete') {
           const meta = payload.meta as CampaignSummary
           const newEntries = (payload.entries as StreamEntry[]) ?? []
+          const invSheet = payload.investigator as InvestigatorSheet | null | undefined
           const models = payload.models as
             | { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string }
             | undefined
@@ -636,6 +637,9 @@ export function App() {
           }
           if (newEntries.length) {
             setEntries((prev) => [...prev, ...newEntries])
+          }
+          if (invSheet) {
+            setInvestigator(invSheet)
           }
           if (models?.availableModels?.length) {
             setAcpStatus((prev) =>
@@ -1420,6 +1424,7 @@ export function App() {
             rulesetId: opts.rulesetId,
             rulesetEraId: opts.rulesetEraId,
             tutorialMode: opts.tutorialMode,
+            tutorialTrackId: opts.tutorialTrackId,
             rulesetScenarioFile: opts.rulesetScenarioFile,
             rulesetRemoteModuleUrl: opts.rulesetRemoteModuleUrl,
             rulesetRemoteModuleTitle: opts.rulesetRemoteModuleTitle,

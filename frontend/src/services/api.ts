@@ -335,6 +335,7 @@ export const api = {
       rulesetId?: string
       rulesetEraId?: string
       tutorialMode?: boolean
+      tutorialTrackId?: string
       rulesetScenarioFile?: string
       rulesetRemoteModuleUrl?: string
       rulesetRemoteModuleTitle?: string
@@ -360,6 +361,7 @@ export const api = {
         rulesetId: rulesetOpts?.rulesetId ?? 'coc7e',
         rulesetEraId: rulesetOpts?.rulesetEraId ?? '',
         tutorialMode: Boolean(rulesetOpts?.tutorialMode),
+        tutorialTrackId: rulesetOpts?.tutorialTrackId ?? '',
         rulesetScenarioFile: rulesetOpts?.rulesetScenarioFile ?? '',
         rulesetRemoteModuleUrl: rulesetOpts?.rulesetRemoteModuleUrl ?? '',
         rulesetRemoteModuleTitle: rulesetOpts?.rulesetRemoteModuleTitle ?? '',

@@ -50,6 +50,7 @@ export interface NewCampaignOptions {
   rulesetId: string
   rulesetEraId: string
   tutorialMode: boolean
+  tutorialTrackId: string
   rulesetScenarioFile: string
   rulesetRemoteModuleUrl: string
   rulesetRemoteModuleTitle: string
@@ -135,6 +136,7 @@ export function NewCampaignModal({
 }: NewCampaignModalProps) {
   const [selectedRulesetId, setSelectedRulesetId] = useState('coc7e')
   const [rulesetEraId, setRulesetEraId] = useState('')
+  const [selectedTutorialTrackId, setSelectedTutorialTrackId] = useState('')
   const [bundledScenarios, setBundledScenarios] = useState<
     Array<{ fileName: string; title: string; sizeBytes: number; preview: string }>
   >([])
@@ -208,6 +210,26 @@ export function NewCampaignModal({
   const eras = selectedRuleset.worldgen?.eras ?? []
   const realEventMode = selectedRuleset.worldgen?.realEventMode ?? 'direct'
   const tutorialCfg = selectedRuleset.tutorial
+  const tutorialTracks = (() => {
+    if (!tutorialCfg?.enabled) return []
+    if (tutorialCfg.tracks && tutorialCfg.tracks.length > 0) return tutorialCfg.tracks
+    return [
+      {
+        id: 'default',
+        kind: 'main' as const,
+        badge: '推荐首玩',
+        title: tutorialCfg.title,
+        summary: tutorialCfg.summary,
+        estimatedMinutes: tutorialCfg.estimatedMinutes,
+        era: tutorialCfg.era,
+        location: tutorialCfg.location,
+        chargenMode: 'guided' as const,
+        checkpoints: tutorialCfg.checkpoints,
+      },
+    ]
+  })()
+  const activeTutorialTrack =
+    tutorialTracks.find((t) => t.id === selectedTutorialTrackId) ?? tutorialTracks[0] ?? null
   const needsExtConsent =
     (selectedRuleset.externalDomains?.length ?? 0) > 0 && !selectedRuleset.externalConsentGranted
 
@@ -222,6 +244,7 @@ export function NewCampaignModal({
   useEffect(() => {
     if (!open) return
     setRulesetEraId('')
+    setSelectedTutorialTrackId(tutorialTracks[0]?.id ?? '')
     setSelectedBundledFile('')
     setSelectedRemoteItem(null)
     setRemoteItems([])
@@ -434,24 +457,57 @@ export function NewCampaignModal({
             </div>
           </div>
 
-          {isTutorial && tutorialCfg && (
+          {isTutorial && activeTutorialTrack && (
             <div className="tutorial-preview-card">
+              {tutorialTracks.length > 1 && (
+                <div className="tutorial-track-grid" role="radiogroup" aria-label="选择教学路线">
+                  {tutorialTracks.map((tr) => {
+                    const active = tr.id === activeTutorialTrack.id
+                    const isPreset = tr.chargenMode === 'preset'
+                    return (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        className={`tutorial-track-btn ${active ? 'active' : ''}`}
+                        onClick={() => setSelectedTutorialTrackId(tr.id)}
+                      >
+                        <div className="tutorial-track-top">
+                          <span className={`tutorial-track-badge ${tr.kind === 'addon' ? 'addon' : 'main'}`}>
+                            {tr.badge || (tr.kind === 'addon' ? '专项演练' : '推荐首玩')}
+                          </span>
+                          {tr.estimatedMinutes && (
+                            <span className="tutorial-track-min">约 {tr.estimatedMinutes} 分钟</span>
+                          )}
+                        </div>
+                        <strong className="tutorial-track-title">{tr.title}</strong>
+                        <span className="tutorial-track-meta">
+                          {isPreset ? '预设角色 · 跳过车卡直进演练' : '手把手车卡 · 全流程入门'}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
               <div className="tutorial-preview-head">
                 <GraduationCap size={16} />
-                <strong>{tutorialCfg.title}</strong>
-                {tutorialCfg.estimatedMinutes && (
-                  <span className="ruleset-id-pill">约 {tutorialCfg.estimatedMinutes} 分钟</span>
+                <strong>{activeTutorialTrack.title}</strong>
+                {activeTutorialTrack.estimatedMinutes && (
+                  <span className="ruleset-id-pill">约 {activeTutorialTrack.estimatedMinutes} 分钟</span>
                 )}
               </div>
-              <p>{tutorialCfg.summary}</p>
+              <p>{activeTutorialTrack.summary}</p>
               <div className="tutorial-lock-pills">
                 <span>✓ 强制锁定新手友好模式</span>
-                <span>✓ 禁止上传外部 Excel，AI 逐项解释属性手把手车卡</span>
-                <span>✓ 每项规则仅在首次出现时精讲一次（含暗骰教学透视）</span>
+                {activeTutorialTrack.chargenMode === 'preset' ? (
+                  <span>✓ 预设教学角色已就绪，跳过重复车卡直接开演</span>
+                ) : (
+                  <span>✓ 禁止上传外部 Excel，AI 逐项解释属性手把手车卡</span>
+                )}
+                <span>✓ 每项规则仅在首次出现时精讲一次</span>
               </div>
-              {tutorialCfg.checkpoints && tutorialCfg.checkpoints.length > 0 && (
+              {activeTutorialTrack.checkpoints && activeTutorialTrack.checkpoints.length > 0 && (
                 <ul className="tutorial-checkpoint-list">
-                  {tutorialCfg.checkpoints.map((cp, idx) => (
+                  {activeTutorialTrack.checkpoints.map((cp, idx) => (
                     <li key={idx}>{cp}</li>
                   ))}
                 </ul>
@@ -1068,6 +1124,7 @@ export function NewCampaignModal({
                   rulesetId: selectedRuleset.id,
                   rulesetEraId: isTutorial || isFaithfulModule ? '' : rulesetEraId,
                   tutorialMode: isTutorial,
+                  tutorialTrackId: isTutorial ? activeTutorialTrack?.id || '' : '',
                   rulesetScenarioFile:
                     effectiveOrigin === 'ruleset_bundled' ? selectedBundledFile : '',
                   rulesetRemoteModuleUrl:

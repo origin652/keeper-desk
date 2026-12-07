@@ -89,6 +89,7 @@ class CampaignManager:
         ruleset_short_name: str = "CoC 7e",
         ruleset_era_id: str = "",
         tutorial_mode: bool = False,
+        tutorial_track_id: str = "",
         ruleset_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
@@ -122,25 +123,42 @@ class CampaignManager:
 
         db = CampaignDB(cdir)
         manifest = (ruleset_snapshot or {}).get("manifest") if isinstance(ruleset_snapshot, dict) else None
-        tut_cfg = (manifest or {}).get("tutorial") if isinstance(manifest, dict) else {}
-        if tutorial_mode and isinstance(tut_cfg, dict) and tut_cfg.get("title"):
-            title = str(tut_cfg["title"])
+        from app.ruleset_manager import apply_ruleset_sheet_overrides, resolve_tutorial_track
+
+        chosen_track = resolve_tutorial_track(manifest, tutorial_track_id) if tutorial_mode else None
+        resolved_track_id = str(chosen_track.get("id") or "") if isinstance(chosen_track, dict) else ""
+        if tutorial_mode and isinstance(chosen_track, dict) and chosen_track.get("title"):
+            title = str(chosen_track["title"])
         else:
             title = f"{preference[:16]} · 新档案" if preference.strip() else "新调查团（演化中）"
-        init_era = str(tut_cfg.get("era") or "教学模式") if (tutorial_mode and isinstance(tut_cfg, dict)) else "演化中"
-        init_loc = str(tut_cfg.get("location") or "待定") if (tutorial_mode and isinstance(tut_cfg, dict)) else "待定"
+        init_era = (
+            str(chosen_track.get("era") or "教学模式")
+            if (tutorial_mode and isinstance(chosen_track, dict))
+            else "演化中"
+        )
+        init_loc = (
+            str(chosen_track.get("location") or "待定")
+            if (tutorial_mode and isinstance(chosen_track, dict))
+            else "待定"
+        )
+        preset_sheet = None
+        if tutorial_mode and isinstance(chosen_track, dict) and chosen_track.get("chargenMode") == "preset":
+            presets_map = (ruleset_snapshot or {}).get("tutorialPresets") if isinstance(ruleset_snapshot, dict) else {}
+            if isinstance(presets_map, dict) and isinstance(presets_map.get(resolved_track_id), dict):
+                preset_sheet = presets_map[resolved_track_id]
+
         meta = db.update_meta(
             {
                 "id": cid,
                 "title": title,
                 "era": init_era,
                 "location": init_loc,
-                "inGameTime": "教学准备中" if tutorial_mode else "筹备中",
+                "inGameTime": "专项演练准备中" if preset_sheet else ("教学准备中" if tutorial_mode else "筹备中"),
                 "weather": "—",
                 "clockMinutes": 9 * 60,
                 "day": 1,
                 "status": "prequel",
-                "investigatorName": "待车卡",
+                "investigatorName": str(preset_sheet.get("name") or "待车卡") if isinstance(preset_sheet, dict) else "待车卡",
                 "preference": preference.strip(),
                 "useRealEventSearch": False if tutorial_mode else bool(use_real_event_search),
                 "useScifiSparks": False if tutorial_mode else bool(use_scifi_sparks),
@@ -160,20 +178,68 @@ class CampaignManager:
                 "rulesetShortName": str(ruleset_short_name or "CoC 7e"),
                 "rulesetEraId": str(ruleset_era_id or ""),
                 "tutorialMode": bool(tutorial_mode),
+                "tutorialTrackId": resolved_track_id,
             }
         )
         if isinstance(ruleset_snapshot, dict):
             db.set_kv("ruleset_snapshot", ruleset_snapshot)
 
-        # Seed default blank investigator state
+        # Seed default blank investigator state (or hydrate preset tutorial investigator)
         chars = {"STR": 50, "CON": 50, "SIZ": 55, "DEX": 50, "APP": 50, "INT": 60, "POW": 50, "EDU": 60}
-        derived = compute_derived_stats(chars, age=25)
+        age = 25
+        if isinstance(preset_sheet, dict):
+            if isinstance(preset_sheet.get("characteristics"), dict):
+                for ck, cv in preset_sheet["characteristics"].items():
+                    if ck in chars:
+                        try:
+                            chars[ck] = int(cv)
+                        except (TypeError, ValueError):
+                            pass
+            try:
+                age = int(preset_sheet.get("age") or 25)
+            except (TypeError, ValueError):
+                age = 25
+        derived = compute_derived_stats(chars, age=age)
+        skills_list = default_skills_for_chars(chars)
+        if isinstance(preset_sheet, dict):
+            raw_skills = preset_sheet.get("skills")
+            skill_by_name = {s["name"]: s for s in skills_list}
+            if isinstance(raw_skills, dict):
+                for sname, sval in raw_skills.items():
+                    try:
+                        iv = int(sval)
+                    except (TypeError, ValueError):
+                        continue
+                    if sname in skill_by_name:
+                        skill_by_name[sname]["value"] = iv
+                    else:
+                        new_s = {"name": str(sname), "category": "专业", "base": 1, "value": iv}
+                        skills_list.append(new_s)
+                        skill_by_name[str(sname)] = new_s
+            elif isinstance(raw_skills, list):
+                for item in raw_skills:
+                    if not isinstance(item, dict) or not item.get("name"):
+                        continue
+                    sname = str(item["name"])
+                    if sname in skill_by_name:
+                        skill_by_name[sname].update(item)
+                    else:
+                        skills_list.append(dict(item))
+                        skill_by_name[sname] = skills_list[-1]
+
+        luck_val = 60 if tutorial_mode else 50
+        if isinstance(preset_sheet, dict):
+            if isinstance(preset_sheet.get("vitals"), dict) and preset_sheet["vitals"].get("luck") is not None:
+                luck_val = int(preset_sheet["vitals"]["luck"])
+            elif preset_sheet.get("luck") is not None:
+                luck_val = int(preset_sheet["luck"])
+
         blank_sheet = {
-            "name": "待车卡",
-            "occupation": "待定",
-            "age": 25,
-            "era": "待定",
-            "residence": "",
+            "name": str(preset_sheet.get("name") or "待车卡") if isinstance(preset_sheet, dict) else "待车卡",
+            "occupation": str(preset_sheet.get("occupation") or "待定") if isinstance(preset_sheet, dict) else "待定",
+            "age": age,
+            "era": str(preset_sheet.get("era") or init_era) if isinstance(preset_sheet, dict) else "待定",
+            "residence": str(preset_sheet.get("residence") or "") if isinstance(preset_sheet, dict) else "",
             "excelFileName": "investigator.xlsx",
             "characteristics": chars,
             "vitals": {
@@ -184,38 +250,50 @@ class CampaignManager:
                 "san": derived["starting_san"],
                 "sanMax": derived["san_max"],
                 "sanStartOfDay": derived["starting_san"],
-                "luck": 50,
+                "luck": luck_val,
                 "db": derived["db"],
                 "build": derived["build"],
                 "mov": derived["mov"],
                 "majorWound": False,
             },
             "madnessState": "清醒",
-            "creditRating": 0,
-            "cash": "",
-            "skills": default_skills_for_chars(chars),
-            "backstory": [
-                {"label": "个人形象", "value": ""},
-                {"label": "思想信念", "value": ""},
-                {"label": "重要之人", "value": ""},
-                {"label": "意义非凡之地", "value": ""},
-                {"label": "宝贵之物", "value": ""},
-                {"label": "特质", "value": ""},
-                {"label": "伤口与疤痕", "value": ""},
-            ],
-            "gear": [],
+            "creditRating": int(preset_sheet.get("creditRating") or 0) if isinstance(preset_sheet, dict) else 0,
+            "cash": str(preset_sheet.get("cash") or "") if isinstance(preset_sheet, dict) else "",
+            "skills": skills_list,
+            "backstory": (
+                preset_sheet["backstory"]
+                if isinstance(preset_sheet, dict) and isinstance(preset_sheet.get("backstory"), list)
+                else [
+                    {"label": "个人形象", "value": ""},
+                    {"label": "思想信念", "value": ""},
+                    {"label": "重要之人", "value": ""},
+                    {"label": "意义非凡之地", "value": ""},
+                    {"label": "宝贵之物", "value": ""},
+                    {"label": "特质", "value": ""},
+                    {"label": "伤口与疤痕", "value": ""},
+                ]
+            ),
+            "gear": list(preset_sheet.get("gear") or []) if isinstance(preset_sheet, dict) else [],
             "stashedGear": [],
             "rulesetData": {
-                "identity": {},
-                "extraResources": {},
-                "sections": {},
+                "identity": dict((preset_sheet.get("rulesetData") or {}).get("identity") or {})
+                if isinstance(preset_sheet, dict)
+                else {},
+                "extraResources": dict((preset_sheet.get("rulesetData") or {}).get("extraResources") or {})
+                if isinstance(preset_sheet, dict)
+                else {},
+                "sections": dict((preset_sheet.get("rulesetData") or {}).get("sections") or {})
+                if isinstance(preset_sheet, dict)
+                else {},
                 "cooldowns": {},
             },
         }
         if isinstance(manifest, dict):
-            from app.ruleset_manager import apply_ruleset_sheet_overrides
-
             blank_sheet = apply_ruleset_sheet_overrides(blank_sheet, manifest)
+            if isinstance(preset_sheet, dict):
+                # Sync current MP/HP to overridden max for preset characters
+                blank_sheet["vitals"]["mp"] = blank_sheet["vitals"]["mpMax"]
+                blank_sheet["vitals"]["hp"] = blank_sheet["vitals"]["hpMax"]
         db.set_kv("investigator_sheet", blank_sheet)
         return meta
 

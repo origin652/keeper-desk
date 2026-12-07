@@ -67,7 +67,11 @@
     "enableMadnessBout": true,
     "allowHpForMp": false,
     "noPushSkills": ["克苏鲁神话"],
-    "rollModifiers": []
+    "rollModifiers": [],
+    "mpRecovery": {
+      "perHour": 1,
+      "fullAfterHours": 24
+    }
   },
   "moduleSources": {
     "inheritCoreSources": true,

@@ -105,6 +105,32 @@ export function ModularComposerModal({
         </div>
 
         <div className="modal-body composer-modal-body">
+          {composer.guide && <div className="composer-guide-box">{composer.guide}</div>}
+
+          {composer.presets && composer.presets.length > 0 && (
+            <div className="composer-preset-bar">
+              <span className="composer-preset-label">经典范例一键载入：</span>
+              <div className="composer-preset-chips">
+                {composer.presets.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    className="composer-preset-chip"
+                    title={pr.summary || pr.effect || pr.name}
+                    onClick={() => {
+                      setName(pr.name)
+                      setEffectNote(pr.effect || pr.summary || '')
+                      setSelected({ ...pr.selections })
+                    }}
+                  >
+                    <Sparkles size={11} />
+                    <span>{pr.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="composer-top-inputs">
             <label className="composer-field">
               <span>名称（必填）</span>

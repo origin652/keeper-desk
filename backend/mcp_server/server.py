@@ -275,9 +275,24 @@ def _save_sheet(sheet: dict[str, Any], sync_excel: bool = True) -> dict[str, Any
     v["db"] = derived["db"]
     v["build"] = derived["build"]
     v["mov"] = derived["mov"]
-    v["hp"] = min(int(v.get("hp", derived["hp_max"])), derived["hp_max"])
-    v["mp"] = min(int(v.get("mp", derived["mp_max"])), derived["mp_max"])
-    v["san"] = min(int(v.get("san", derived["starting_san"])), derived["san_max"])
+
+    # Preserve active ruleset's declarative derivedOverrides & extraResources (e.g. custom mpMax / slots)
+    rs_snap = _db().get_kv("ruleset_snapshot", None)
+    rs_manifest = None
+    rmgr = _rmgr()
+    if rmgr is not None:
+        rs_manifest = rmgr.get_manifest(str(_db().get_meta().get("rulesetId") or "coc7e"), snapshot=rs_snap)
+    elif isinstance(rs_snap, dict):
+        rs_manifest = rs_snap.get("manifest")
+    if isinstance(rs_manifest, dict):
+        from app.ruleset_manager import apply_ruleset_sheet_overrides
+
+        sheet = apply_ruleset_sheet_overrides(sheet, rs_manifest)
+        v = sheet.setdefault("vitals", {})
+
+    v["hp"] = min(int(v.get("hp", v["hpMax"])), int(v["hpMax"]))
+    v["mp"] = min(int(v.get("mp", v["mpMax"])), int(v["mpMax"]))
+    v["san"] = min(int(v.get("san", derived["starting_san"])), int(v["sanMax"]))
     if "sanStartOfDay" not in v or _db().get_meta().get("status") in ("prequel", "chargen"):
         v["sanStartOfDay"] = v["san"]
 
@@ -1880,9 +1895,41 @@ def advance_time(
         meta = _db().update_meta(patch)
 
     # If crossed into a new game day, reset sanStartOfDay for Indefinite Madness tracking
-    if int(meta.get("day", 1)) > prev_day:
-        sheet = _get_sheet()
+    days_crossed = max(0, int(meta.get("day", 1)) - prev_day)
+    sheet = _get_sheet()
+    sheet_dirty = False
+    if days_crossed > 0:
         sheet["vitals"]["sanStartOfDay"] = sheet["vitals"]["san"]
+        sheet_dirty = True
+
+    # Automatic declarative MP recovery driven by the campaign's active ruleset (default CoC 7e: 1 MP/hour)
+    mp_recovered = 0
+    if minutes > 0:
+        from app.ruleset_manager import compute_mp_recovery_delta
+
+        rs_snap = _db().get_kv("ruleset_snapshot", None)
+        rs_manifest = None
+        rmgr = _rmgr()
+        if rmgr is not None:
+            rs_manifest = rmgr.get_manifest(str(meta.get("rulesetId") or "coc7e"), snapshot=rs_snap)
+        elif isinstance(rs_snap, dict):
+            rs_manifest = rs_snap.get("manifest")
+
+        prev_acc = int(_db().get_kv("mp_recovery_acc_min", 0) or 0)
+        mp_recovered, new_acc = compute_mp_recovery_delta(
+            sheet,
+            rs_manifest,
+            int(minutes),
+            days_crossed=days_crossed,
+            acc_minutes=prev_acc,
+        )
+        _db().set_kv("mp_recovery_acc_min", new_acc)
+        if mp_recovered > 0:
+            mp_max = int(sheet["vitals"].get("mpMax", 0) or 0)
+            sheet["vitals"]["mp"] = min(mp_max, int(sheet["vitals"].get("mp", 0) or 0) + mp_recovered)
+            sheet_dirty = True
+
+    if sheet_dirty:
         _save_sheet(sheet, sync_excel=True)
 
     _push_ui_event("campaign_meta_updated", {"meta": meta})
@@ -1951,6 +1998,10 @@ def advance_time(
                 f"距离上次暗部日程同步已累计经过 {elapsed_offstage} 分钟（当前 {meta['inGameTime']}）。"
                 "请对相关幕后核心角色调用 `consult_core_npc(npc_id, ..., mode='offstage')` 发一条简短中性时间同步，交由角色自己按本性、手头日程与心里惦记的事决定去向（角色会自行调用专属工具保存个人记忆），你只需把客观世界层面的外显变动更新到 `update_kp_memo`（绝不向玩家剧透暗线，也绝不把玩家未知的暗线互动写入 `character_board`）。"
             )
+    if mp_recovered > 0:
+        action_parts.append(
+            f"✨ 系统已随时间流逝自动为调查员回复 {mp_recovered} 点魔力值（当前 MP {sheet['vitals']['mp']}/{sheet['vitals']['mpMax']}），无需手动修改。"
+        )
     act_note = _db().build_act_reminder_note()
     if act_note:
         action_parts.append(act_note)
@@ -1972,6 +2023,9 @@ def advance_time(
     return {
         "in_game_time": meta["inGameTime"],
         "clock_minutes": now_min,
+        "mp_recovered": mp_recovered,
+        "mp_current": int(sheet["vitals"].get("mp", 0) or 0),
+        "mp_max": int(sheet["vitals"].get("mpMax", 0) or 0),
         "location": meta.get("location", ""),
         "due_intels": due_intels,
         "due_npc_alarms": due_alarms,

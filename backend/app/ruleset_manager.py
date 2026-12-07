@@ -226,6 +226,156 @@ def safe_eval_condition(when: str | None, sheet: dict[str, Any] | None = None) -
     return bool(safe_eval_expr(str(when), sheet, default=False))
 
 
+def normalize_tutorial_tracks(manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Normalize manifest.tutorial into a list of tutorial tracks (backward-compatible with single-tutorial manifests)."""
+    if not isinstance(manifest, dict):
+        return []
+    tut = manifest.get("tutorial")
+    if not isinstance(tut, dict) or not tut.get("enabled"):
+        return []
+    raw_tracks = tut.get("tracks")
+    if isinstance(raw_tracks, list) and len(raw_tracks) > 0:
+        out: list[dict[str, Any]] = []
+        for idx, tr in enumerate(raw_tracks):
+            if not isinstance(tr, dict):
+                continue
+            tid = str(tr.get("id") or f"track_{idx + 1}").strip()
+            kind = str(tr.get("kind") or ("main" if idx == 0 else "addon")).strip()
+            if kind not in {"main", "addon"}:
+                kind = "addon"
+            cg_mode = str(tr.get("chargenMode") or "guided").strip()
+            if cg_mode not in {"guided", "preset"}:
+                cg_mode = "guided"
+            out.append(
+                {
+                    "id": tid,
+                    "kind": kind,
+                    "badge": str(tr.get("badge") or ("推荐首玩" if kind == "main" else "专项演练")),
+                    "title": str(tr.get("title") or tut.get("title") or "新手引导短团"),
+                    "summary": str(tr.get("summary") or tut.get("summary") or ""),
+                    "estimatedMinutes": tr.get("estimatedMinutes") or tut.get("estimatedMinutes") or 20,
+                    "era": str(tr.get("era") or tut.get("era") or "教学模式"),
+                    "location": str(tr.get("location") or tut.get("location") or "教学舞台"),
+                    "chargenMode": cg_mode,
+                    "chargenGuideFile": str(tr.get("chargenGuideFile") or (tut.get("chargenGuideFile") if kind == "main" else "") or ""),
+                    "scenarioFile": str(tr.get("scenarioFile") or (tut.get("scenarioFile") if kind == "main" else "") or ""),
+                    "presetInvestigatorFile": str(tr.get("presetInvestigatorFile") or ""),
+                    "checkpoints": tr.get("checkpoints") if isinstance(tr.get("checkpoints"), list) else [],
+                    "forceBeginnerMode": tr.get("forceBeginnerMode", tut.get("forceBeginnerMode", True)),
+                    "disableSheetImport": tr.get("disableSheetImport", tut.get("disableSheetImport", True)),
+                    "explainHiddenRolls": tr.get("explainHiddenRolls", tut.get("explainHiddenRolls", True)),
+                }
+            )
+        if out:
+            return out
+    return [
+        {
+            "id": "default",
+            "kind": "main",
+            "badge": "推荐首玩",
+            "title": str(tut.get("title") or "新手引导短团"),
+            "summary": str(tut.get("summary") or ""),
+            "estimatedMinutes": tut.get("estimatedMinutes") or 20,
+            "era": str(tut.get("era") or "教学模式"),
+            "location": str(tut.get("location") or "教学舞台"),
+            "chargenMode": "guided",
+            "chargenGuideFile": str(tut.get("chargenGuideFile") or ""),
+            "scenarioFile": str(tut.get("scenarioFile") or ""),
+            "presetInvestigatorFile": "",
+            "checkpoints": tut.get("checkpoints") if isinstance(tut.get("checkpoints"), list) else [],
+            "forceBeginnerMode": tut.get("forceBeginnerMode", True),
+            "disableSheetImport": tut.get("disableSheetImport", True),
+            "explainHiddenRolls": tut.get("explainHiddenRolls", True),
+        }
+    ]
+
+
+def resolve_tutorial_track(manifest: dict[str, Any] | None, track_id: str = "") -> dict[str, Any] | None:
+    tracks = normalize_tutorial_tracks(manifest)
+    if not tracks:
+        return None
+    tid = (track_id or "").strip()
+    if tid:
+        for tr in tracks:
+            if tr["id"] == tid:
+                return tr
+    return tracks[0]
+
+
+def compute_mp_recovery_delta(
+    sheet: dict[str, Any],
+    manifest: dict[str, Any] | None,
+    elapsed_minutes: int,
+    *,
+    days_crossed: int = 0,
+    acc_minutes: int = 0,
+) -> tuple[int, int]:
+    """Compute automatic MP recovery delta and leftover minute accumulator from declarative manifest rules.
+
+    Defaults to standard CoC 7e recovery (1 MP/hour, full after 24 hours).
+    Returns (mp_delta, new_acc_minutes).
+    """
+    if elapsed_minutes <= 0:
+        return 0, max(0, int(acc_minutes))
+
+    vitals = sheet.get("vitals") or {}
+    mp = int(vitals.get("mp", 0) or 0)
+    mp_max = int(vitals.get("mpMax", 0) or 0)
+    if mp_max <= 0 or mp >= mp_max:
+        return 0, 0
+
+    mech = (manifest.get("mechanics") if isinstance(manifest, dict) else None) or {}
+    cfg = mech.get("mpRecovery") if isinstance(mech.get("mpRecovery"), dict) else {}
+
+    per_hour: float = float(cfg.get("perHour", 1))
+    percent_per_hour: float = float(cfg.get("percentPerHour", 0))
+    per_day: float = float(cfg.get("perDay", 0))
+    full_after_hours: float = float(cfg.get("fullAfterHours", 24))
+    skip_if_major_wound: bool = bool(cfg.get("skipIfMajorWound", False))
+
+    for rule in cfg.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        when_expr = rule.get("when")
+        if when_expr and not safe_eval_condition(str(when_expr), sheet):
+            continue
+        # Matched rule overrides base recovery parameters
+        if "perHour" in rule:
+            per_hour = float(rule["perHour"])
+        elif "perDay" in rule or "percentPerHour" in rule:
+            per_hour = 0.0
+        percent_per_hour = float(rule.get("percentPerHour", 0))
+        per_day = float(rule.get("perDay", 0))
+        full_after_hours = float(rule.get("fullAfterHours", full_after_hours if per_hour > 0 else 0))
+        skip_if_major_wound = bool(rule.get("skipIfMajorWound", skip_if_major_wound))
+        break
+
+    if skip_if_major_wound and vitals.get("majorWound"):
+        return 0, 0
+
+    # Full rest threshold (e.g., 8 hours continuous rest/sleep refills MP)
+    if full_after_hours > 0 and elapsed_minutes >= int(full_after_hours * 60):
+        return max(0, mp_max - mp), 0
+
+    total_min = max(0, int(acc_minutes)) + int(elapsed_minutes)
+    hours_gained = total_min // 60
+    new_acc = total_min % 60
+
+    delta = 0
+    if per_hour > 0 and hours_gained > 0:
+        delta += int(hours_gained * per_hour)
+    if percent_per_hour > 0 and hours_gained > 0:
+        step = max(1, int(round(mp_max * percent_per_hour / 100.0)))
+        delta += step * hours_gained
+    if per_day > 0 and days_crossed > 0:
+        delta += int(days_crossed * per_day)
+
+    delta = min(max(0, delta), max(0, mp_max - mp))
+    if mp + delta >= mp_max:
+        new_acc = 0
+    return delta, new_acc
+
+
 def apply_ruleset_sheet_overrides(sheet: dict[str, Any], manifest: dict[str, Any] | None) -> dict[str, Any]:
     """Apply declarative ruleset skill patches, derivedOverrides (e.g. maxMp), and extraResources."""
     if not manifest or not isinstance(sheet, dict):
@@ -367,11 +517,15 @@ def extract_public_https_domain(url: str) -> str:
         if "禁止访问" in str(exc):
             raise
         # Hostname (not literal IP): optional DNS check if resolvable
+        # Note: 198.18.0.0/15 (RFC 2544) is commonly used by TUN/Clash Fake-IP proxies for public domains.
+        _fake_ip_net = ipaddress.ip_network("198.18.0.0/15")
         try:
             infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
             for info in infos:
                 addr = info[4][0]
                 ip_obj = ipaddress.ip_address(addr)
+                if ip_obj.version == 4 and ip_obj in _fake_ip_net:
+                    continue
                 if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
                     raise ValueError(f"目标域名解析到内网地址，已拒绝：{host}")
         except socket.gaierror:
@@ -711,6 +865,26 @@ class RulesetManager:
                     if p.is_file() and str(p).startswith(str(pack_dir.resolve())):
                         prompts_text[f"tutorial_{key}"] = p.read_text(encoding="utf-8", errors="replace")
 
+            tutorial_presets: dict[str, dict[str, Any]] = {}
+            for tr in normalize_tutorial_tracks(manifest):
+                tid = tr["id"]
+                for key in ("scenarioFile", "chargenGuideFile"):
+                    rel = tr.get(key)
+                    if rel:
+                        p = (pack_dir / str(rel)).resolve()
+                        if p.is_file() and str(p).startswith(str(pack_dir.resolve())):
+                            prompts_text[f"tutorial_{tid}_{key}"] = p.read_text(encoding="utf-8", errors="replace")
+                preset_rel = tr.get("presetInvestigatorFile")
+                if preset_rel:
+                    pp = (pack_dir / str(preset_rel)).resolve()
+                    if pp.is_file() and str(pp).startswith(str(pack_dir.resolve())):
+                        try:
+                            parsed_preset = json.loads(pp.read_text(encoding="utf-8"))
+                            if isinstance(parsed_preset, dict):
+                                tutorial_presets[tid] = parsed_preset
+                        except Exception:
+                            pass
+
             # Excel mapping if present
             map_rel = (manifest.get("sheetIo") or {}).get("excelMappingFile")
             if map_rel:
@@ -739,6 +913,7 @@ class RulesetManager:
             "prompts": prompts_text,
             "excelMapping": excel_mapping,
             "kbEntries": kb_entries,
+            "tutorialPresets": tutorial_presets if pack_dir and pack_dir.is_dir() else {},
         }
 
     def get_excel_mapping(self, ruleset_id: str, snapshot: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -1283,6 +1458,7 @@ class RulesetManager:
         snapshot: dict[str, Any] | None = None,
         era_id: str = "",
         tutorial_mode: bool = False,
+        tutorial_track_id: str = "",
         phase: str = "play",  # "prequel" | "chargen" | "play"
     ) -> str:
         """Assemble declarative ruleset prompt instructions for prequel, chargen, or active play."""
@@ -1395,23 +1571,39 @@ class RulesetManager:
 
         # Tutorial mode overlay (strictly one-time explanation per rule concept + full coverage!)
         if tutorial_mode:
-            tut = manifest.get("tutorial") or {}
-            tut_cg = _read_prompt("tutorial_chargenGuideFile", tut.get("chargenGuideFile"))
-            tut_sc = _read_prompt("tutorial_scenarioFile", tut.get("scenarioFile"))
-            tut_block = [
-                "## 🎓 强制新手教学引导模式（Tutorial Mode）",
-                "- 本局为 **固定教学短模组 + 强制新手友好模式**，已禁止上传外部车卡表。",
-                "- **核心教学纪律（极其重要）**：",
-                "  1. **每个规则概念只详细解释一次**，不要在后续重复唠叨同一个概念。",
-                "  2. **第一次触发技能检定时，务必专门解释清楚**：为什么这次行动会触发检定（存在不确定性/压力/失败后果，日常稳妥事不掷骰），以及**常见会触发检定的典型场合**（搜查线索、听声辨位、说服套话、专业修理/救治、危急闪避等），并简要说明常规/困难/极难门槛。",
-                "  3. 车卡阶段必须**逐项解释每个核心属性与衍生数值的用处**，分步推进，不一次性倾倒大段表格。",
-                "  4. 教学短模组中覆盖面要全：在结团前必须自然覆盖本规则包的核心机制（常规/困难检定、奖惩骰、孤注一掷与烧幸运、对抗、至少一次暗骰、理智检定、低风险冲突应对，以及本规则包的特色机制），切勿什么都没讲完就草草结束。",
-                "  5. 暗骰（`roll_hidden_check`）首次触发时，系统会自动给玩家弹出一次性暗骰原理教学卡片；KP 仍须严守暗仓机密，绝不向玩家透露暗骰点数或幕后底牌。",
-            ]
-            if phase == "chargen" and tut_cg:
-                tut_block.append(f"\n### 本规则包教学车卡教案\n{tut_cg}")
+            track = resolve_tutorial_track(manifest, tutorial_track_id) or {}
+            tid = str(track.get("id") or "default")
+            cg_mode = str(track.get("chargenMode") or "guided")
+            tut_cg = _read_prompt(f"tutorial_{tid}_chargenGuideFile", track.get("chargenGuideFile")) or _read_prompt(
+                "tutorial_chargenGuideFile", (manifest.get("tutorial") or {}).get("chargenGuideFile")
+            )
+            tut_sc = _read_prompt(f"tutorial_{tid}_scenarioFile", track.get("scenarioFile")) or _read_prompt(
+                "tutorial_scenarioFile", (manifest.get("tutorial") or {}).get("scenarioFile")
+            )
+            if cg_mode == "preset":
+                tut_block = [
+                    f"## 🎓 进阶专项教学演练（{track.get('title', '专项演练')}）",
+                    "- 本局为 **固定专项教学短演练 + 强制新手友好模式**，已预置好教学角色卡并直接进入实战，**无需重新车卡**。",
+                    "- **核心教学纪律（极其重要）**：",
+                    "  1. **每个规则概念只详细解释一次**，讲透后后续不再重复唠叨。",
+                    "  2. 严格按本专项演练剧本的关卡清单逐步带玩家实操演练，确保结团前覆盖全部目标知识点，切勿草草结束。",
+                    "  3. 如需调用暗骰（`roll_hidden_check`），首次触发时系统会自动弹出一次性暗骰原理教学卡片；KP 仍须严守暗仓机密。",
+                ]
+            else:
+                tut_block = [
+                    f"## 🎓 强制新手教学引导模式（{track.get('title', 'Tutorial Mode')}）",
+                    "- 本局为 **固定教学短模组 + 强制新手友好模式**，已禁止上传外部车卡表。",
+                    "- **核心教学纪律（极其重要）**：",
+                    "  1. **每个规则概念只详细解释一次**，不要在后续重复唠叨同一个概念。",
+                    "  2. **第一次触发技能检定时，务必专门解释清楚**：为什么这次行动会触发检定（存在不确定性/压力/失败后果，日常稳妥事不掷骰），以及**常见会触发检定的典型场合**（搜查线索、听声辨位、说服套话、专业修理/救治、危急闪避等），并简要说明常规/困难/极难门槛。",
+                    "  3. 车卡阶段必须**逐项解释每个核心属性与衍生数值的用处**，分步推进，不一次性倾倒大段表格。",
+                    "  4. 教学短模组中覆盖面要全：在结团前必须自然覆盖本规则包的核心机制（常规/困难检定、奖惩骰、孤注一掷与烧幸运、对抗、至少一次暗骰、理智检定、低风险冲突应对，以及本规则包的特色机制），切勿什么都没讲完就草草结束。",
+                    "  5. 暗骰（`roll_hidden_check`）首次触发时，系统会自动给玩家弹出一次性暗骰原理教学卡片；KP 仍须严守暗仓机密，绝不向玩家透露暗骰点数或幕后底牌。",
+                ]
+                if phase == "chargen" and tut_cg:
+                    tut_block.append(f"\n### 本规则包教学车卡教案\n{tut_cg}")
             if tut_sc:
-                tut_block.append(f"\n### 本规则包固定教学短模组\n{tut_sc}")
+                tut_block.append(f"\n### 本次固定教学剧本\n{tut_sc}")
             parts.append("\n".join(tut_block))
 
         return "\n\n".join(p for p in parts if p.strip())

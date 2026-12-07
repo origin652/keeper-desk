@@ -322,6 +322,14 @@ export interface RulesetComposerOption {
   isReduction?: boolean
 }
 
+export interface RulesetComposerPreset {
+  id: string
+  name: string
+  summary?: string
+  effect?: string
+  selections: Record<string, string[]>
+}
+
 export interface RulesetModularComposer {
   id: string
   title: string
@@ -329,6 +337,8 @@ export interface RulesetModularComposer {
   when?: string
   minCost?: number
   maxReduction?: number
+  guide?: string
+  presets?: RulesetComposerPreset[]
   dimensions: Array<{
     id: string
     label: string
@@ -356,6 +366,19 @@ export interface RulesetSidebarBadge {
   when?: string
 }
 
+export interface RulesetTutorialTrack {
+  id: string
+  kind?: 'main' | 'addon'
+  badge?: string
+  title: string
+  summary: string
+  estimatedMinutes?: number
+  era?: string
+  location?: string
+  chargenMode?: 'guided' | 'preset'
+  checkpoints?: string[]
+}
+
 export interface RulesetTutorialConfig {
   enabled: boolean
   title: string
@@ -367,6 +390,7 @@ export interface RulesetTutorialConfig {
   disableSheetImport?: boolean
   explainHiddenRolls?: boolean
   checkpoints?: string[]
+  tracks?: RulesetTutorialTrack[]
 }
 
 export interface RulesetManifest {
@@ -619,4 +643,5 @@ export interface CampaignSummary {
   rulesetShortName?: string
   rulesetEraId?: string
   tutorialMode?: boolean
+  tutorialTrackId?: string
 }

@@ -48,6 +48,7 @@ from app.stealth_filter import sanitize_leaked_thought_text
 from app.ruleset_manager import (
     BUILTIN_COC7E_ID,
     RulesetManager,
+    resolve_tutorial_track,
     apply_ruleset_sheet_overrides,
     safe_eval_condition,
 )
@@ -327,7 +328,7 @@ def _build_style_anchor(
         )
     if meta.get("tutorialMode"):
         extra_clauses.append(
-            "10) 新手引导教学短团纪律：每个规则概念只详细解释一次（不重复唠叨）；第一次触发技能检定时必须讲透「为什么触发检定 + 常见触发检定的场合 + 成功等级」；结团前确保覆盖短模组教学清单全部核心机制（含至少一次暗骰、SC 理智、孤注一掷/烧幸运与低风险冲突），绝不漏讲就草草结束。"
+            "10) 教学引导短团纪律：每个规则概念只详细解释一次（不重复唠叨）；若本团包含常规技能检定，第一次触发时须讲透「为什么触发检定 + 常见触发检定的场合 + 成功等级」；结团前确保覆盖本次教学剧本清单中的全部目标知识点，绝不漏讲就草草结束。"
         )
     if presence_note:
         extra_clauses.append(presence_note)
@@ -980,6 +981,7 @@ async def _run_kp_turn(
                     snapshot=rs_snap,
                     era_id=str(meta.get("rulesetEraId") or ""),
                     tutorial_mode=bool(meta.get("tutorialMode")),
+                    tutorial_track_id=str(meta.get("tutorialTrackId") or ""),
                     phase=rs_phase,
                 )
                 rs_section = f"\n\n{rs_overlay}" if rs_overlay else ""
@@ -1377,6 +1379,7 @@ class CreateCampaignReq(BaseModel):
     rulesetId: str = BUILTIN_COC7E_ID
     rulesetEraId: str = ""
     tutorialMode: bool = False
+    tutorialTrackId: str = ""
     rulesetScenarioFile: str = ""
     rulesetRemoteModuleUrl: str = ""
     rulesetRemoteModuleTitle: str = ""
@@ -1870,9 +1873,24 @@ async def _run_prequel_background(
         )
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
 
-        # FAST TUTORIAL MODE BOOT: skip random prequel evolution & history dedup, jump straight into guided chargen!
+        # FAST TUTORIAL MODE BOOT: skip random prequel evolution & history dedup!
         if tutorial_mode:
-            meta = db.update_meta({"status": "chargen", "difficultyMode": "beginner"})
+            track_id = str(meta.get("tutorialTrackId") or "")
+            rs_manifest = ruleset_mgr.get_manifest(rs_id, snapshot=rs_snap)
+            chosen_track = resolve_tutorial_track(rs_manifest, track_id) or {}
+            is_preset_track = str(chosen_track.get("chargenMode") or "guided") == "preset"
+
+            if is_preset_track:
+                meta = db.update_meta(
+                    {
+                        "status": "active",
+                        "difficultyMode": "beginner",
+                        "inGameTime": "专项演练进行中",
+                    }
+                )
+            else:
+                meta = db.update_meta({"status": "chargen", "difficultyMode": "beginner"})
+
             fresh_handle = await _ensure_campaign_session(campaign_id)
             if kp_model:
                 try:
@@ -1891,32 +1909,52 @@ async def _run_prequel_background(
                 snapshot=rs_snap,
                 era_id=rs_era_id,
                 tutorial_mode=True,
-                phase="chargen",
+                tutorial_track_id=track_id,
+                phase="play" if is_preset_track else "chargen",
             )
-            briefing_prompt = (
-                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`。\n\n"
-                f"{tut_overlay}\n\n"
-                "现在请作为友善耐心的教学守秘人，向首次体验本规则的新手玩家发出**引导开场白 + 分步车卡第 1 步**：\n"
-                "1. 用简洁温暖的语气介绍本教学短团的舞台与目标（告知本局已锁定为教学新手模式、禁止导入外部表格、每个规则概念出现时只会精讲一次）；\n"
-                "2. 不要一次性把所有属性和技能全甩出来，只推进**车卡第 1 步**（例如请玩家挑选身份/职业，扩展规则包先介绍可选种族与职业特色），并给出清晰易选的推荐选项；\n"
-                "3. 严禁剧透暗仓真相。"
-            )
+            if is_preset_track:
+                briefing_prompt = (
+                    "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`，并调用 `get_investigator_sheet` 查看系统已为玩家落盘好的预设教学角色卡。\n\n"
+                    f"{tut_overlay}\n\n"
+                    "现在请作为友善耐心的教学守秘人，直接发出**专项演练开场白 + 第 1 关演练引导**：\n"
+                    "1. 简明介绍系统已自动备好的预设角色卡（无需重复车卡，告知玩家随时可在右侧面板查看属性与工具）；\n"
+                    "2. 用生动明快的描写铺开演练舞台，并直接进入本次专项演练的第 1 个实操环节（每个规则概念只精讲一次）；\n"
+                    "3. 严禁剧透暗仓后续关卡。"
+                )
+            else:
+                briefing_prompt = (
+                    "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`。\n\n"
+                    f"{tut_overlay}\n\n"
+                    "现在请作为友善耐心的教学守秘人，向首次体验本规则的新手玩家发出**引导开场白 + 分步车卡第 1 步**：\n"
+                    "1. 用简洁温暖的语气介绍本教学短团的舞台与目标（告知本局已锁定为教学新手模式、禁止导入外部表格、每个规则概念出现时只会精讲一次）；\n"
+                    "2. 不要一次性把所有属性和技能全甩出来，只推进**车卡第 1 步**（例如请玩家挑选身份/职业，扩展规则包先介绍可选种族与职业特色），并给出清晰易选的推荐选项；\n"
+                    "3. 严禁剧透暗仓真相。"
+                )
             briefing_text = await acp_mgr.send_prompt(
                 fresh_handle, briefing_prompt, suppress_stream=True, timeout=300
             )
             divider = {
                 "id": f"div-tut-{uuid.uuid4().hex[:6]}",
                 "type": "system_divider",
-                "label": f"新手引导模式已就绪 · {meta.get('title', '教学短团')}",
+                "label": (
+                    f"专项演练已就绪（预设角色直进） · {meta.get('title', '专项演练')}"
+                    if is_preset_track
+                    else f"新手引导模式已就绪 · {meta.get('title', '教学短团')}"
+                ),
             }
             db.append_stream_entry(divider)
             meta = db.get_meta()
             brief_entry = {
                 "id": f"kp-tut-brief-{uuid.uuid4().hex[:8]}",
                 "type": "kp_narration",
-                "timestamp": "新手引导",
+                "timestamp": "专项演练" if is_preset_track else "新手引导",
                 "sceneTag": meta.get("title", "新手引导"),
-                "content": briefing_text or "欢迎进入新手引导模式！接下来我会一步步带你完成车卡，并在实战中逐项讲解核心规则。我们先从你的角色身份开始吧！",
+                "content": briefing_text
+                or (
+                    "欢迎进入专项教学演练！预设角色卡已为你准备就绪，我们直接进入第一关实操。"
+                    if is_preset_track
+                    else "欢迎进入新手引导模式！接下来我会一步步带你完成车卡，并在实战中逐项讲解核心规则。我们先从你的角色身份开始吧！"
+                ),
             }
             db.append_stream_entry(brief_entry)
             await hub.broadcast(
@@ -1925,6 +1963,7 @@ async def _run_prequel_background(
                 {
                     "meta": meta,
                     "entries": [divider, brief_entry],
+                    "investigator": db.get_kv("investigator_sheet", None),
                     "models": {
                         "availableModels": fresh_handle.available_models,
                         "currentModelId": fresh_handle.current_model_id,
@@ -2343,6 +2382,7 @@ async def create_campaign(req: CreateCampaignReq):
         ruleset_short_name=str(rs_manifest.get("shortName") or rs_manifest.get("name") or rs_id),
         ruleset_era_id=effective_era_id,
         tutorial_mode=tutorial_mode,
+        tutorial_track_id=req.tutorialTrackId.strip() if tutorial_mode else "",
         ruleset_snapshot=rs_snapshot,
     )
     asyncio.create_task(

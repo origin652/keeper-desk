@@ -101,7 +101,7 @@ class CampaignManager:
 
         scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
         region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
-        origin = module_origin if module_origin in {"original", "upload", "online_free"} else "original"
+        origin = module_origin if module_origin in {"original", "upload", "online_free", "cnmods"} else "original"
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else ("reskin" if origin != "original" else "")
         diff_mode = difficulty_mode if difficulty_mode in {"classic", "beginner"} else "classic"
 

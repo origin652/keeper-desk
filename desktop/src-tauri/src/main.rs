@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauri::webview::DownloadEvent;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(windows)]
@@ -133,6 +134,122 @@ fn spawn_sidecar(port: u16, data_dir: &PathBuf) -> Option<Child> {
     cmd.spawn().ok()
 }
 
+#[tauri::command]
+fn close_module_download_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("module-download") {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_module_download_window(
+    app: tauri::AppHandle,
+    url: String,
+    title: String,
+    target_dir: String,
+) -> Result<String, String> {
+    let parsed_url: tauri::Url = url
+        .trim()
+        .parse()
+        .map_err(|e| format!("无效的下载链接：{e}"))?;
+    let scheme = parsed_url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("仅支持 http/https 下载链接".into());
+    }
+
+    let dest_dir = PathBuf::from(target_dir.trim());
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    let done_marker = dest_dir.join("_download_done.json");
+    let _ = std::fs::remove_file(&done_marker);
+
+    if let Some(existing) = app.get_webview_window("module-download") {
+        let _ = existing.close();
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    let win_title = if title.trim().is_empty() {
+        "下载魔都 CoC 模组（下载完成后将自动关闭）".to_string()
+    } else {
+        format!("下载魔都 CoC 模组 · {}（下载完成后将自动关闭）", title.trim())
+    };
+
+    // Keep target="_blank" download buttons (common on Lanzou) inside this popup window
+    // so WebView2 on_download reliably captures the file and auto-closes the window.
+    let same_win_js = r#"
+        try {
+            window.open = function(u) { if (u) { window.location.href = u; } return window; };
+            document.addEventListener('click', function(ev) {
+                var a = ev.target && ev.target.closest ? ev.target.closest('a[target="_blank"]') : null;
+                if (a && a.href) { a.removeAttribute('target'); }
+            }, true);
+        } catch (_) {}
+    "#;
+
+    let dest_for_cb = dest_dir.clone();
+    let marker_for_cb = done_marker.clone();
+
+    let mut builder = WebviewWindowBuilder::new(
+        &app,
+        "module-download",
+        WebviewUrl::External(parsed_url),
+    )
+    .title(&win_title)
+    .inner_size(980.0, 700.0)
+    .center()
+    .initialization_script(same_win_js)
+    .on_download(move |webview, event| {
+        match event {
+            DownloadEvent::Requested { url: _, destination } => {
+                let fname = destination
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "module_download.bin".to_string());
+                *destination = dest_for_cb.join(fname);
+                true
+            }
+            DownloadEvent::Finished {
+                url: _,
+                path,
+                success,
+            } => {
+                if success {
+                    if let Some(saved_path) = path {
+                        let fname = saved_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let payload = serde_json::json!({
+                            "path": saved_path.to_string_lossy().to_string(),
+                            "fileName": fname,
+                        });
+                        let tmp_marker = dest_for_cb.join("_download_done.tmp");
+                        if std::fs::write(&tmp_marker, payload.to_string()).is_ok() {
+                            let _ = std::fs::rename(&tmp_marker, &marker_for_cb);
+                        }
+                        let _ = webview.window().close();
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone()).map_err(|e| e.to_string())?;
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("无法打开下载弹窗：{e}"))?;
+
+    Ok(dest_dir.to_string_lossy().to_string())
+}
+
 fn main() {
     let port = pick_local_port();
     let data_dir = standard_data_dir();
@@ -141,6 +258,10 @@ fn main() {
     let sidecar_for_exit = Arc::clone(&sidecar_child);
 
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            open_module_download_window,
+            close_module_download_window
+        ])
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();

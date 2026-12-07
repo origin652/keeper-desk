@@ -54,6 +54,7 @@ import {
   type CampaignSnapshot,
   type NovelProgress,
   type NovelRecord,
+  type PrequelDownloadPrompt,
   type SyncRemoteUpdate,
   type SyncStatusResponse,
 } from './services/api'
@@ -166,6 +167,9 @@ export function App() {
     preference: string
     useRealEventSearch: boolean
   }>({ running: false, preference: '', useRealEventSearch: true })
+  const [downloadPrompt, setDownloadPrompt] = useState<PrequelDownloadPrompt | null>(null)
+  const [downloadError, setDownloadError] = useState('')
+  const lastAutoOpenedDownloadRef = useRef('')
   const [toast, setToast] = useState<string | null>(null)
   const [actMenuOpen, setActMenuOpen] = useState(false)
   const [jumpToEntry, setJumpToEntry] = useState<{ id: string; nonce: number } | null>(null)
@@ -226,6 +230,46 @@ export function App() {
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr))
     }, 2800)
+  }, [])
+
+  const openDownloadPopup = useCallback(async (prompt: PrequelDownloadPrompt) => {
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+        }
+      }
+    ).__TAURI__?.core?.invoke
+    if (tauriInvoke) {
+      try {
+        await tauriInvoke('open_module_download_window', {
+          url: prompt.url,
+          title: prompt.title,
+          targetDir: prompt.targetDir,
+        })
+        return
+      } catch (err) {
+        console.warn('Tauri download popup failed, falling back to browser:', err)
+      }
+    }
+    window.open(prompt.url, '_blank', 'noopener,noreferrer')
+  }, [])
+
+  const closeDownloadPopup = useCallback(async () => {
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+        }
+      }
+    ).__TAURI__?.core?.invoke
+    if (tauriInvoke) {
+      try {
+        await tauriInvoke('close_module_download_window')
+      } catch {
+        // ignore
+      }
+    }
   }, [])
 
   const refreshQuota = useCallback(async (force = false) => {
@@ -304,6 +348,8 @@ export function App() {
         ...prev,
         running: snap.meta.status === 'prequel',
       }))
+      setDownloadPrompt(snap.pendingDownload ?? null)
+      setDownloadError('')
     } catch (err) {
       showToast(`读取存档失败：${String(err)}`)
     }
@@ -477,6 +523,26 @@ export function App() {
           setFocusStatus(null)
           setStreamingKp(null)
           setUndoing(false)
+        } else if (type === 'prequel_download_needed') {
+          const prompt = payload as unknown as PrequelDownloadPrompt
+          if (prompt?.url) {
+            setDownloadPrompt(prompt)
+            setDownloadError('')
+            const dedupKey = `${prompt.campaignId}:${prompt.keyId ?? ''}:${prompt.url}`
+            if (lastAutoOpenedDownloadRef.current !== dedupKey) {
+              lastAutoOpenedDownloadRef.current = dedupKey
+              void openDownloadPopup(prompt)
+            }
+          }
+        } else if (type === 'prequel_download_resolved') {
+          setDownloadPrompt(null)
+          setDownloadError('')
+          lastAutoOpenedDownloadRef.current = ''
+          void closeDownloadPopup()
+          const modTitle = String(payload.title ?? payload.fileName ?? '模组')
+          showToast(`已自动获取并解析《${modTitle}》，正在继续前传演化…`)
+        } else if (type === 'prequel_download_error') {
+          setDownloadError(String(payload.message ?? '文件解析失败，请重新下载或手动选择文档'))
         } else if (type === 'prequel_complete') {
           const meta = payload.meta as CampaignSummary
           const newEntries = (payload.entries as StreamEntry[]) ?? []
@@ -484,6 +550,10 @@ export function App() {
             | { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string }
             | undefined
           setPrequelState((prev) => ({ ...prev, running: false }))
+          setDownloadPrompt(null)
+          setDownloadError('')
+          lastAutoOpenedDownloadRef.current = ''
+          void closeDownloadPopup()
           if (meta) {
             setCampaigns((prev) =>
               prev.map((c) => (c.id === meta.id ? { ...c, ...meta } : c))
@@ -605,6 +675,10 @@ export function App() {
           }
         } else if (type === 'prequel_error' || type === 'error') {
           setPrequelState((prev) => ({ ...prev, running: false }))
+          setDownloadPrompt(null)
+          setDownloadError('')
+          lastAutoOpenedDownloadRef.current = ''
+          void closeDownloadPopup()
           setFocusStatus(null)
           showToast(`KP 执行出错：${String(payload.message ?? '未知错误')}`)
         }
@@ -648,7 +722,7 @@ export function App() {
       wsRef.current?.close()
       wsRef.current = null
     }
-  }, [activeCampaignId, isLiveCampaign, showToast])
+  }, [activeCampaignId, isLiveCampaign, showToast, openDownloadPopup, closeDownloadPopup])
 
   const openHandout = (handoutId: string) => {
     setHandouts((prev) =>
@@ -1252,8 +1326,12 @@ export function App() {
           opts.moduleOrigin,
           opts.moduleMode,
           opts.stagedModuleToken,
-          opts.difficultyMode
+          opts.difficultyMode,
+          opts.cnmodsKeyId
         )
+        setDownloadPrompt(null)
+        setDownloadError('')
+        lastAutoOpenedDownloadRef.current = ''
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])
         setActiveCampaignId(camp.id)
@@ -2428,6 +2506,43 @@ export function App() {
             preference={prequelState.preference}
             liveMode={isLiveCampaign}
             onDemoFinished={handleDemoPrequelDone}
+            downloadPrompt={downloadPrompt}
+            downloadError={downloadError}
+            onReopenDownload={() => {
+              if (downloadPrompt) void openDownloadPopup(downloadPrompt)
+            }}
+            onManualUpload={async (file) => {
+              if (!activeCampaignId) return
+              setDownloadError('')
+              try {
+                await api.uploadModuleDownload(activeCampaignId, file)
+              } catch (err) {
+                setDownloadError(String(err instanceof Error ? err.message : err))
+              }
+            }}
+            onRerollDownload={async () => {
+              if (!activeCampaignId) return
+              await closeDownloadPopup()
+              setDownloadError('')
+              lastAutoOpenedDownloadRef.current = ''
+              try {
+                await api.moduleDownloadAction(activeCampaignId, 'reroll')
+              } catch (err) {
+                showToast(`重抽失败：${String(err)}`)
+              }
+            }}
+            onCancelDownload={async () => {
+              if (!activeCampaignId) return
+              await closeDownloadPopup()
+              setDownloadPrompt(null)
+              setDownloadError('')
+              lastAutoOpenedDownloadRef.current = ''
+              try {
+                await api.moduleDownloadAction(activeCampaignId, 'cancel')
+              } catch {
+                setPrequelState((prev) => ({ ...prev, running: false }))
+              }
+            }}
           />
         )}
       </main>

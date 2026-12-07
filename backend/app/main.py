@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -47,11 +48,14 @@ from app.stealth_filter import sanitize_leaked_thought_text
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
 from mcp_server.archives import (
+    SUPPORTED_MODULE_EXTENSIONS,
     extract_module_file_text,
     pick_random_region_avoiding_recent,
     read_structured_history,
     resolve_archive_proxy,
+    sample_cnmods_coc_module_live,
     sample_free_coc_module_live,
+    search_cnmods_coc_modules,
 )
 from mcp_server.excel_sheet import sync_state_to_excel
 from mcp_server.rules.coc7_dice import (
@@ -159,6 +163,7 @@ _npc_compact_inflight: set[tuple[str, str]] = set()
 _novel_inflight: set[str] = set()
 _novel_progress: dict[str, dict[str, Any]] = {}
 _staged_modules: dict[str, dict[str, Any]] = {}
+_pending_module_downloads: dict[str, dict[str, Any]] = {}
 _char_refresh_inflight: set[str] = set()
 _handout_refresh_inflight: set[str] = set()
 _active_kp_turns: set[str] = set()
@@ -1335,9 +1340,10 @@ class CreateCampaignReq(BaseModel):
     difficultyMode: str = "classic"  # 'classic' | 'beginner'
     archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
     kpDirective: str = ""            # Optional freeform global KP directive (persists entire campaign)
-    moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free'
+    moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free' | 'cnmods'
     moduleMode: str = "reskin"       # 'faithful' | 'reskin' | 'evolve'
     stagedModuleToken: str = ""      # Server-side token returned by /api/modules/extract
+    cnmodsKeyId: int | None = None   # Optional specific CoC module keyId chosen from CNMods search
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
@@ -1353,22 +1359,25 @@ class UpdateDifficultyReq(BaseModel):
 
 @app.post("/api/modules/extract")
 async def stage_uploaded_module(file: UploadFile = File(...)):
-    """Extract text from a user-uploaded module (.pdf/.docx/.md/.txt/.html) into a spoiler-free server-side staging token."""
+    """Extract text from a user-uploaded module archive/document into a spoiler-free server-side staging token."""
     raw_name = Path(file.filename or "module.txt").name
     ext = Path(raw_name).suffix.lower()
-    if ext not in {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}:
-        raise HTTPException(status_code=400, detail="仅支持 .pdf / .docx / .md / .txt / .html 格式的模组文件")
+    if ext not in SUPPORTED_MODULE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="仅支持 .zip / .rar / .7z / .pdf / .docx / .doc / .xlsx / .pptx / .md / .txt / .html / .rtf 格式的模组文件",
+        )
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="上传的文件为空")
-    if len(data) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="模组文件不能超过 15 MB")
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="模组文件不能超过 50 MB")
     try:
         text = await asyncio.to_thread(extract_module_file_text, data, raw_name, 80000)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"解析模组文件失败：{exc}")
     if len(text.strip()) < 80:
-        raise HTTPException(status_code=400, detail="未能从该文件中提取出足够的有效正文（若为纯扫描图片 PDF 请先 OCR）")
+        raise HTTPException(status_code=400, detail="未能从该文件中提取出足够的有效正文（若为纯扫描图片 PDF 或加密压缩包请先处理）")
     token = f"mod-{uuid.uuid4().hex[:10]}"
     title = Path(raw_name).stem
     # Keep staged cache bounded
@@ -1378,6 +1387,76 @@ async def stage_uploaded_module(file: UploadFile = File(...)):
     _staged_modules[token] = {"fileName": raw_name, "title": title, "text": text}
     # Never echo module text back to browser to avoid spoiling the player!
     return {"ok": True, "token": token, "fileName": raw_name, "title": title, "charCount": len(text)}
+
+
+@app.get("/api/modules/cnmods/search")
+async def search_cnmods_coc(
+    q: str = "",
+    page: int = 1,
+    pageSize: int = 15,
+    version: str = "",
+    age: str = "",
+    place: str = "",
+    commandOnly: bool = False,
+):
+    """Search CNMods (魔都 TRPG) strictly filtered to CoC modules only."""
+    proxy = resolve_archive_proxy(campaign_mgr.history_file)
+    try:
+        res = await asyncio.to_thread(
+            search_cnmods_coc_modules,
+            query=q,
+            page=page,
+            page_size=pageSize,
+            module_version=version,
+            module_age=age,
+            occurrence_place=place,
+            command_only=commandOnly,
+            proxy_url=proxy,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+class ModuleDownloadActionReq(BaseModel):
+    action: str  # 'reroll' | 'cancel'
+
+
+@app.post("/api/campaigns/{campaign_id}/module-download/action")
+async def module_download_action(campaign_id: str, req: ModuleDownloadActionReq):
+    slot = _pending_module_downloads.get(campaign_id)
+    if not slot:
+        raise HTTPException(status_code=404, detail="当前没有等待中的模组下载任务")
+    act = (req.action or "").strip().lower()
+    if act not in ("reroll", "cancel"):
+        raise HTTPException(status_code=400, detail="仅支持 reroll 或 cancel")
+    slot["action"] = act
+    slot["event"].set()
+    return {"ok": True, "action": act}
+
+
+@app.post("/api/campaigns/{campaign_id}/module-download/upload")
+async def module_download_manual_upload(campaign_id: str, file: UploadFile = File(...)):
+    slot = _pending_module_downloads.get(campaign_id)
+    if not slot:
+        raise HTTPException(status_code=404, detail="当前没有等待中的模组下载任务")
+    raw_name = Path(file.filename or "module.bin").name
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="上传的文件为空")
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="模组文件不能超过 50 MB")
+    try:
+        text = await asyncio.to_thread(extract_module_file_text, data, raw_name, 80000)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析模组文件失败：{exc}")
+    if len(text.strip()) < 80:
+        raise HTTPException(status_code=400, detail="未能从该文件中提取出足够的有效正文（若为纯图片或加密压缩包请先解压/处理）")
+    slot["manual_text"] = text
+    slot["manual_file_name"] = raw_name
+    slot["action"] = "manual_upload"
+    slot["event"].set()
+    return {"ok": True, "fileName": raw_name, "charCount": len(text)}
 
 
 @app.put("/api/campaigns/{campaign_id}/directive")
@@ -1467,6 +1546,9 @@ async def get_campaign(campaign_id: str):
         "size": handle.context_size if handle else 1048576,
     }
     snap["undoStatus"] = _public_undo_status(campaign_id, campaign_mgr.get_db(campaign_id))
+    pending_dl = _pending_module_downloads.get(campaign_id)
+    if pending_dl and pending_dl.get("prompt"):
+        snap["pendingDownload"] = pending_dl["prompt"]
     if snap["meta"].get("status") == "chargen" and not snap["entries"]:
         asyncio.create_task(_ensure_opening_briefing(campaign_id))
     return snap
@@ -1484,6 +1566,217 @@ async def compact_campaign_context(campaign_id: str):
     return await _run_lossless_compaction(campaign_id, reason="manual")
 
 
+_TEMP_DOWNLOAD_EXTS = {".crdownload", ".part", ".tmp", ".download", ".opdownload"}
+
+
+def _detect_user_downloads_dir() -> Path | None:
+    """Locate the user's Downloads folder as a secondary fallback when running outside Tauri desktop."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+                if val:
+                    candidates.append(Path(str(val)))
+        except Exception:
+            pass
+    candidates.append(Path.home() / "Downloads")
+    for p in candidates:
+        if p.is_dir():
+            return p
+    return None
+
+
+def _snapshot_downloads(dl_dir: Path | None) -> dict[str, tuple[float, int]]:
+    snap: dict[str, tuple[float, int]] = {}
+    if not dl_dir or not dl_dir.is_dir():
+        return snap
+    try:
+        for p in dl_dir.iterdir():
+            if p.is_file():
+                st = p.stat()
+                snap[p.name] = (st.st_mtime, st.st_size)
+    except Exception:
+        pass
+    return snap
+
+
+async def _acquire_cnmods_module_with_browser_wait(
+    campaign_id: str,
+    cdir: Path,
+    exclude_titles: set[str],
+    proxy_url: str | None,
+    specific_key_id: int | None,
+    preference_hint: str,
+) -> dict[str, Any]:
+    """Fetch a CNMods CoC module; if the host requires browser download (e.g. Lanzou), pop up download window and wait."""
+    excl = set(exclude_titles)
+    dl_staging = cdir / ".internal" / "dl_staging"
+    done_marker = dl_staging / "_download_done.json"
+    user_dl_dir = _detect_user_downloads_dir()
+
+    while True:
+        fetched = await asyncio.to_thread(
+            sample_cnmods_coc_module_live,
+            exclude_titles=excl,
+            proxy_url=proxy_url,
+            specific_key_id=specific_key_id,
+            preference_hint=preference_hint,
+        )
+        if not fetched.get("ok"):
+            raise RuntimeError(str(fetched.get("error") or "未能从魔都 TRPG 获取 CoC 模组。"))
+
+        if fetched.get("status") == "ready" and fetched.get("module"):
+            return fetched["module"]
+
+        mod_meta = fetched.get("module_meta") or {}
+        if mod_meta.get("internalKey"):
+            excl.add(str(mod_meta["internalKey"]))
+        if mod_meta.get("title"):
+            excl.add(str(mod_meta["title"]))
+
+        # Reset dedicated staging folder for Tauri on_download
+        if dl_staging.exists():
+            shutil.rmtree(dl_staging, ignore_errors=True)
+        dl_staging.mkdir(parents=True, exist_ok=True)
+        baseline_dl = _snapshot_downloads(user_dl_dir)
+        stable_candidate: dict[str, int] = {}
+
+        prompt_payload = {
+            "campaignId": campaign_id,
+            "keyId": mod_meta.get("keyId"),
+            "title": mod_meta.get("title") or "魔都 CoC 模组",
+            "article": mod_meta.get("article") or "",
+            "url": mod_meta.get("url") or "",
+            "hostKind": mod_meta.get("hostKind") or "other",
+            "targetDir": str(dl_staging),
+            "allowReroll": specific_key_id is None,
+        }
+        ev = asyncio.Event()
+        slot: dict[str, Any] = {
+            "event": ev,
+            "action": None,
+            "manual_text": None,
+            "manual_file_name": None,
+            "module_meta": mod_meta,
+            "prompt": prompt_payload,
+        }
+        _pending_module_downloads[campaign_id] = slot
+
+        await hub.broadcast(campaign_id, "prequel_download_needed", prompt_payload)
+
+        deadline = time.time() + 600.0  # up to 10 minutes
+        try:
+            while time.time() < deadline:
+                # 1. Check explicit UI action (manual upload / reroll / cancel)
+                if ev.is_set():
+                    ev.clear()
+                    act = slot.get("action")
+                    if act == "cancel":
+                        raise RuntimeError("已取消本次魔都模组下载开团。")
+                    if act == "reroll" and specific_key_id is None:
+                        break  # outer loop draws another unplayed CNMods CoC module
+                    if act == "manual_upload" and slot.get("manual_text"):
+                        text = str(slot["manual_text"])
+                        fname = str(slot.get("manual_file_name") or "module")
+                        await hub.broadcast(
+                            campaign_id,
+                            "prequel_download_resolved",
+                            {"title": mod_meta.get("title") or fname, "fileName": fname, "charCount": len(text)},
+                        )
+                        return {
+                            "title": mod_meta.get("title") or Path(fname).stem,
+                            "internalKey": mod_meta.get("internalKey") or f"mod:cnmods:{mod_meta.get('keyId')}",
+                            "source": mod_meta.get("source") or "魔都 TRPG (cnmods.net)",
+                            "url": mod_meta.get("url") or "",
+                            "text": text,
+                            "charCount": len(text),
+                            "fileName": fname,
+                        }
+
+                # 2. Check Tauri popup on_download completion marker (primary path!)
+                captured_path: Path | None = None
+                if done_marker.is_file():
+                    try:
+                        marker_data = json.loads(done_marker.read_text(encoding="utf-8"))
+                        p = Path(str(marker_data.get("path") or ""))
+                        if p.is_file() and p.stat().st_size > 0:
+                            captured_path = p
+                        done_marker.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+                # 3. Fallback: scan OS Downloads dir for newly completed file (web mode or external browser)
+                if captured_path is None and user_dl_dir and user_dl_dir.is_dir():
+                    try:
+                        for p in user_dl_dir.iterdir():
+                            if not p.is_file():
+                                continue
+                            ext = p.suffix.lower()
+                            if ext in _TEMP_DOWNLOAD_EXTS:
+                                continue
+                            if ext not in SUPPORTED_MODULE_EXTENSIONS:
+                                continue
+                            st = p.stat()
+                            if st.st_size <= 0 or st.st_size > 50 * 1024 * 1024:
+                                continue
+                            prev = baseline_dl.get(p.name)
+                            if prev is not None and st.st_mtime <= prev[0] and st.st_size == prev[1]:
+                                continue
+                            # Wait for file size to stabilize across 2 consecutive ticks
+                            if stable_candidate.get(p.name) == st.st_size:
+                                captured_path = p
+                                baseline_dl[p.name] = (st.st_mtime, st.st_size)
+                                break
+                            stable_candidate[p.name] = st.st_size
+                    except Exception:
+                        pass
+
+                if captured_path is not None:
+                    fname = captured_path.name
+                    try:
+                        raw_bytes = captured_path.read_bytes()
+                        text = await asyncio.to_thread(extract_module_file_text, raw_bytes, fname, 80000)
+                        if len(text.strip()) < 80:
+                            raise RuntimeError("未能从下载的文件中提取出足够正文（可能为纯图片扫描件），请解压或手动选择文档文件。")
+                        await hub.broadcast(
+                            campaign_id,
+                            "prequel_download_resolved",
+                            {"title": mod_meta.get("title") or Path(fname).stem, "fileName": fname, "charCount": len(text)},
+                        )
+                        return {
+                            "title": mod_meta.get("title") or Path(fname).stem,
+                            "internalKey": mod_meta.get("internalKey") or f"mod:cnmods:{mod_meta.get('keyId')}",
+                            "source": mod_meta.get("source") or "魔都 TRPG (cnmods.net)",
+                            "url": mod_meta.get("url") or "",
+                            "text": text,
+                            "charCount": len(text),
+                            "fileName": fname,
+                        }
+                    except Exception as exc:
+                        await hub.broadcast(
+                            campaign_id,
+                            "prequel_download_error",
+                            {"message": f"已捕获文件「{fname}」，但解析失败：{exc}"},
+                        )
+
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=0.8)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                raise RuntimeError("等待浏览器下载模组超时（超过 10 分钟），请重试。")
+        finally:
+            _pending_module_downloads.pop(campaign_id, None)
+            if dl_staging.exists():
+                shutil.rmtree(dl_staging, ignore_errors=True)
+
+
 async def _run_prequel_background(
     campaign_id: str,
     preference: str,
@@ -1497,16 +1790,40 @@ async def _run_prequel_background(
     kp_directive: str = "",
     module_origin: str = "original",
     module_mode: str = "reskin",
+    cnmods_key_id: int | None = None,
 ) -> None:
     _prequel_inflight.add(campaign_id)
     try:
         db = campaign_mgr.get_db(campaign_id)
         cdir = campaign_mgr.campaign_dir(campaign_id)
-        origin = module_origin if module_origin in {"original", "upload", "online_free"} else "original"
+        origin = module_origin if module_origin in {"original", "upload", "online_free", "cnmods"} else "original"
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
 
-        # If drawing from zero-key online free module pool, fetch & store into dark vault before starting ACP
-        if origin == "online_free":
+        # If drawing from CNMods (魔都 TRPG, CoC-only) or zero-key overseas free CoC pool
+        if origin == "cnmods":
+            hist = read_structured_history(campaign_mgr.history_file, exclude_campaign_id=campaign_id)
+            excl = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
+            proxy = resolve_archive_proxy(campaign_mgr.history_file)
+            mod = await _acquire_cnmods_module_with_browser_wait(
+                campaign_id=campaign_id,
+                cdir=cdir,
+                exclude_titles=excl,
+                proxy_url=proxy,
+                specific_key_id=cnmods_key_id,
+                preference_hint=preference,
+            )
+            header = f"# {mod['title']}\n\n- 来源：{mod.get('source', '')}\n\n---\n\n"
+            (cdir / ".internal" / "source_module.md").write_text(
+                header + str(mod.get("text") or "").strip() + "\n",
+                encoding="utf-8",
+            )
+            db.update_meta(
+                {
+                    "sourceModuleTitle": str(mod.get("title") or ""),
+                    "sourceModuleKey": str(mod.get("internalKey") or mod.get("title") or ""),
+                }
+            )
+        elif origin == "online_free":
             hist = read_structured_history(campaign_mgr.history_file, exclude_campaign_id=campaign_id)
             excl = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
             proxy = resolve_archive_proxy(campaign_mgr.history_file)
@@ -1770,7 +2087,7 @@ async def _run_prequel_background(
 
 @app.post("/api/campaigns")
 async def create_campaign(req: CreateCampaignReq):
-    origin = req.moduleOrigin if req.moduleOrigin in {"original", "upload", "online_free"} else "original"
+    origin = req.moduleOrigin if req.moduleOrigin in {"original", "upload", "online_free", "cnmods"} else "original"
     m_mode = req.moduleMode if req.moduleMode in {"faithful", "reskin", "evolve"} else "reskin"
     src_title = ""
     src_text = ""
@@ -1817,6 +2134,7 @@ async def create_campaign(req: CreateCampaignReq):
             req.kpDirective,
             origin,
             m_mode,
+            req.cnmodsKeyId,
         )
     )
     return {"campaign": meta}
@@ -4070,6 +4388,12 @@ async def undo_last_turn(campaign_id: str):
 @app.websocket("/ws/{campaign_id}")
 async def ws_campaign(ws: WebSocket, campaign_id: str):
     await hub.connect(campaign_id, ws)
+    pending_dl = _pending_module_downloads.get(campaign_id)
+    if pending_dl and pending_dl.get("prompt"):
+        try:
+            await ws.send_json({"type": "prequel_download_needed", "payload": pending_dl["prompt"]})
+        except Exception:
+            pass
     try:
         while True:
             # Keepalive / optional ping

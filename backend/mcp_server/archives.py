@@ -17,6 +17,10 @@ import json
 import os
 import random
 import re
+import shutil
+import subprocess
+import tempfile
+import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -754,14 +758,117 @@ def sample_scifi_sparks_live(
 # Existing CoC Module File Extraction & Zero-Key Free Scenario Pool
 # =========================================================================
 
-def extract_module_file_text(
-    file_bytes: bytes,
-    file_name: str,
-    max_chars: int = 80000,
-) -> str:
-    """Extract clean plain/markdown text from user-uploaded .pdf, .docx, .md, .txt, or .html module files."""
+SUPPORTED_MODULE_DOC_EXTS = {
+    ".pdf",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".pptx",
+    ".md",
+    ".txt",
+    ".html",
+    ".htm",
+    ".rtf",
+    ".csv",
+}
+SUPPORTED_MODULE_ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz"}
+SUPPORTED_MODULE_EXTENSIONS = SUPPORTED_MODULE_DOC_EXTS | SUPPORTED_MODULE_ARCHIVE_EXTS
+_SKIP_ASSET_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".psd", ".tif", ".tiff",
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4", ".mov", ".avi", ".mkv", ".webm",
+    ".exe", ".dll", ".bat", ".sh", ".dmg", ".app", ".ttf", ".otf", ".woff", ".woff2",
+}
+
+
+def _decode_zip_member_name(info: zipfile.ZipInfo) -> str:
+    """Decode ZIP member filename cleanly, fixing CP437-garbled GB18030 Chinese names from Windows archives."""
+    raw = info.filename
+    if info.flag_bits & 0x800:
+        return raw
+    try:
+        raw_bytes = raw.encode("cp437")
+    except Exception:
+        return raw
+    for enc in ("utf-8", "gb18030", "big5"):
+        try:
+            return raw_bytes.decode(enc)
+        except Exception:
+            continue
+    return raw
+
+
+def _decode_text_bytes(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "big5", "latin-1"):
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _extract_rtf_text(data: bytes) -> str:
+    raw = _decode_text_bytes(data)
+
+    def _hex_sub(m: re.Match[str]) -> str:
+        # Decode consecutive \'xx byte sequences (handles GB18030 double-byte Chinese in RTF!)
+        hex_pairs = re.findall(r"\\'([0-9a-fA-F]{2})", m.group(0))
+        b = bytes(int(h, 16) for h in hex_pairs)
+        return _decode_text_bytes(b)
+
+    text = re.sub(r"(?:\\'[0-9a-fA-F]{2})+", _hex_sub, raw)
+    text = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) & 0xFFFF), text)
+    text = re.sub(r"\\par\b|\\line\b", "\n", text)
+    text = re.sub(r"\\tab\b", "\t", text)
+    text = re.sub(r"\{\\\*[^{}]*\}", " ", text)
+    text = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", text)
+    text = text.replace("{", "").replace("}", "")
+    return text
+
+
+def _extract_legacy_doc_text(file_bytes: bytes) -> str:
+    """Best-effort pure-Python text extraction from legacy Word 97-2003 (.doc) binary files."""
+    # Check if it's actually RTF or HTML disguised with a .doc extension (very common in CN TRPG circles!)
+    head = file_bytes[:64].lstrip()
+    if head.startswith(b"{\\rtf"):
+        return _extract_rtf_text(file_bytes)
+    if head.lower().startswith((b"<html", b"<!doctype", b"<?xml")):
+        return html.unescape(_HTML_TAG_RE.sub(" ", _decode_text_bytes(file_bytes)))
+
+    # Standard OLE2 binary .doc: extract UTF-16LE CJK/printable paragraph runs
+    best_chunks: list[str] = []
+    try:
+        u16 = file_bytes.decode("utf-16-le", errors="ignore")
+        # Keep runs containing readable CJK / Latin sentences (filtering binary noise)
+        for seg in re.split(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]+", u16):
+            s = seg.replace("\r", "\n").strip()
+            if len(s) < 6:
+                continue
+            cjk = len(_CJK_RE.findall(s))
+            ascii_w = len(re.findall(r"[A-Za-z0-9]{2,}", s))
+            if cjk >= 3 or ascii_w >= 4:
+                # Skip OLE metadata headers like Root Entry / WordDocument / Microsoft Word
+                if re.match(r"^(?:Root Entry|WordDocument|1Table|0Table|SummaryInformation|CompObj|Microsoft)", s):
+                    continue
+                best_chunks.append(s)
+    except Exception:
+        pass
+
+    joined = "\n\n".join(best_chunks)
+    if len(joined) >= 120:
+        return joined
+
+    # Fallback: GB18030 runs
+    gb = file_bytes.decode("gb18030", errors="ignore")
+    gb_chunks = [
+        seg.strip()
+        for seg in re.split(r"[\x00-\x08\x0b\x0c\x0e-\x1f]+", gb)
+        if len(_CJK_RE.findall(seg)) >= 4
+    ]
+    return "\n\n".join(gb_chunks)
+
+
+def _extract_single_doc_text(file_bytes: bytes, file_name: str) -> str:
     ext = Path(str(file_name or "")).suffix.lower()
-    text = ""
     if ext == ".pdf":
         from pypdf import PdfReader
 
@@ -774,8 +881,9 @@ def extract_module_file_text(
                     pages.append(pt.strip())
             except Exception:
                 continue
-        text = "\n\n".join(pages)
-    elif ext == ".docx":
+        return "\n\n".join(pages)
+
+    if ext == ".docx":
         with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
             xml_bytes = zf.read("word/document.xml")
         root = ET.fromstring(xml_bytes)
@@ -786,16 +894,234 @@ def extract_module_file_text(
             line = "".join(runs).strip()
             if line:
                 paras.append(line)
-        text = "\n\n".join(paras)
-    else:
-        for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        return "\n\n".join(paras)
+
+    if ext == ".doc":
+        return _extract_legacy_doc_text(file_bytes)
+
+    if ext == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        sheets_out: list[str] = []
+        try:
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                rows_txt: list[str] = []
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                    if vals:
+                        rows_txt.append(" | ".join(vals))
+                if rows_txt:
+                    sheets_out.append(f"## 工作表：{sname}\n" + "\n".join(rows_txt))
+        finally:
+            wb.close()
+        return "\n\n".join(sheets_out)
+
+    if ext == ".pptx":
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            slide_names = sorted(
+                n for n in zf.namelist()
+                if re.match(r"^ppt/slides/slide\d+\.xml$", n)
+            )
+            slides_out: list[str] = []
+            for sname in slide_names:
+                root = ET.fromstring(zf.read(sname))
+                texts = [el.text.strip() for el in root.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
+                if texts:
+                    slides_out.append("\n".join(texts))
+        return "\n\n".join(slides_out)
+
+    if ext == ".rtf":
+        return _extract_rtf_text(file_bytes)
+
+    text = _decode_text_bytes(file_bytes)
+    if ext in (".html", ".htm"):
+        text = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", text, flags=re.I)
+        text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+    return text
+
+
+def _archive_doc_priority(rel_path: str, size: int) -> tuple[int, int]:
+    """Rank main scenario documents above auxiliary assets/handouts inside multi-file archives."""
+    low = rel_path.lower()
+    ext = Path(rel_path).suffix.lower()
+    score = 50
+    if ext in (".docx", ".pdf", ".doc"):
+        score += 30
+    elif ext in (".md", ".txt", ".rtf"):
+        score += 20
+    elif ext in (".xlsx", ".pptx", ".html", ".htm"):
+        score += 10
+    if any(k in low for k in ("正文", "模组", "剧本", "kp", "守秘人", "主文档", "scenario", "module")):
+        score += 25
+    if any(k in low for k in ("车卡", "角色卡", "预设卡", "人物卡", "地图", "立绘", "音频", "bgm", "说明", "readme")):
+        score -= 20
+    return (score, size)
+
+
+def _extract_archive_via_system_tool(file_bytes: bytes, file_name: str) -> list[tuple[str, bytes]]:
+    """Extract .rar / .7z / .tar.gz archives using built-in bsdtar (Windows 11 / macOS) or 7z/unrar fallback."""
+    ext = Path(file_name).suffix.lower()
+    with tempfile.TemporaryDirectory(prefix="keeper_mod_") as tmp:
+        tmp_path = Path(tmp)
+        arc_path = tmp_path / f"archive{ext}"
+        out_dir = tmp_path / "extracted"
+        out_dir.mkdir(exist_ok=True)
+        arc_path.write_bytes(file_bytes)
+
+        cmds: list[list[str]] = []
+        tar_bin = shutil.which("tar.exe") or shutil.which("tar")
+        if tar_bin:
+            cmds.append([tar_bin, "-xf", str(arc_path), "-C", str(out_dir)])
+        seven_bin = shutil.which("7z") or shutil.which("7z.exe") or shutil.which("7za")
+        if seven_bin:
+            cmds.append([seven_bin, "x", "-y", f"-o{out_dir}", str(arc_path)])
+        if ext == ".rar":
+            unrar_bin = shutil.which("unrar") or shutil.which("unrar.exe")
+            if unrar_bin:
+                cmds.append([unrar_bin, "x", "-o+", "-p-", str(arc_path), str(out_dir)])
+
+        last_err = ""
+        extracted_ok = False
+        for cmd in cmds:
             try:
-                text = file_bytes.decode(enc)
-                break
+                kwargs: dict[str, Any] = {
+                    "capture_output": True,
+                    "timeout": 45,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run(cmd, **kwargs)
+                if proc.returncode == 0 and any(out_dir.rglob("*")):
+                    extracted_ok = True
+                    break
+                stderr_txt = _decode_text_bytes(proc.stderr or proc.stdout or b"")[:240]
+                last_err = stderr_txt
+                if any(tok in stderr_txt.lower() for tok in ("password", "passphrase", "encrypted", "wrong password")):
+                    raise RuntimeError("该压缩包设有解压密码，请先手动解压后再选择其中的文档文件。")
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not extracted_ok:
+            raise RuntimeError(
+                f"未能自动解压 {ext} 压缩包（{last_err or '可能已加密或格式不受系统支持'}），请手动解压后直接上传里面的文档。"
+            )
+
+        collected: list[tuple[str, bytes]] = []
+        for p in out_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = str(p.relative_to(out_dir)).replace("\\", "/")
+            if "__MACOSX/" in rel or p.name.startswith("._") or p.name in (".DS_Store", "Thumbs.db"):
+                continue
+            if p.stat().st_size > 25 * 1024 * 1024:
+                continue
+            collected.append((rel, p.read_bytes()))
+        return collected
+
+
+def _collect_docs_from_archive(file_bytes: bytes, file_name: str, depth: int = 0) -> list[tuple[str, bytes]]:
+    ext = Path(str(file_name or "")).suffix.lower()
+    raw_members: list[tuple[str, bytes]] = []
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = _decode_zip_member_name(info).replace("\\", "/")
+                    if "__MACOSX/" in rel or Path(rel).name.startswith("._") or Path(rel).name in (".DS_Store", "Thumbs.db"):
+                        continue
+                    if info.file_size > 25 * 1024 * 1024:
+                        continue
+                    try:
+                        data = zf.read(info)
+                    except RuntimeError as exc:
+                        if "encrypted" in str(exc).lower() or "password" in str(exc).lower():
+                            raise RuntimeError("该 ZIP 压缩包设有解压密码，请先手动解压后再选择其中的文档。") from exc
+                        continue
+                    raw_members.append((rel, data))
+        except zipfile.BadZipFile as exc:
+            # Sometimes Lanzou/CNMods files named .zip are actually RAR/7z! Fallback to bsdtar automatically!
+            if file_bytes[:4] in (b"Rar!", b"7z\xbc\xaf"):
+                raw_members = _extract_archive_via_system_tool(file_bytes, ".rar" if file_bytes[:4] == b"Rar!" else ".7z")
+            else:
+                raise RuntimeError("压缩包文件损坏或不是有效的 ZIP 格式。") from exc
+    elif ext in SUPPORTED_MODULE_ARCHIVE_EXTS:
+        raw_members = _extract_archive_via_system_tool(file_bytes, file_name)
+    else:
+        return [(file_name, file_bytes)]
+
+    docs: list[tuple[str, bytes]] = []
+    for rel, data in raw_members:
+        mext = Path(rel).suffix.lower()
+        if mext in _SKIP_ASSET_EXTS:
+            continue
+        if mext in SUPPORTED_MODULE_ARCHIVE_EXTS and depth < 2:
+            try:
+                nested = _collect_docs_from_archive(data, rel, depth=depth + 1)
+                for nrel, ndata in nested:
+                    docs.append((f"{rel}/{nrel}", ndata))
             except Exception:
                 continue
-        if ext in (".html", ".htm"):
-            text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+        elif mext in SUPPORTED_MODULE_DOC_EXTS:
+            docs.append((rel, data))
+    return docs
+
+
+def extract_module_file_text(
+    file_bytes: bytes,
+    file_name: str,
+    max_chars: int = 80000,
+) -> str:
+    """Extract clean plain/markdown text from module documents OR multi-file archives (.zip/.rar/.7z/.pdf/.docx/.doc/.xlsx/.pptx/.md/.txt/.html/.rtf)."""
+    ext = Path(str(file_name or "")).suffix.lower()
+    # Magic-byte sniff in case downloaded filename lost its archive extension
+    if not ext or ext == ".bin":
+        if file_bytes[:4] == b"PK\x03\x04":
+            ext = ".zip"
+            file_name = f"{file_name}.zip"
+        elif file_bytes[:4] == b"Rar!":
+            ext = ".rar"
+            file_name = f"{file_name}.rar"
+        elif file_bytes[:6] == b"7z\xbc\xaf\x27\x1c":
+            ext = ".7z"
+            file_name = f"{file_name}.7z"
+        elif file_bytes[:4] == b"%PDF":
+            ext = ".pdf"
+            file_name = f"{file_name}.pdf"
+
+    if ext in SUPPORTED_MODULE_ARCHIVE_EXTS:
+        docs = _collect_docs_from_archive(file_bytes, file_name, depth=0)
+        if not docs:
+            raise RuntimeError("压缩包内未找到可解析的文本文档（仅含图片或不受支持的格式）。")
+        docs.sort(key=lambda pair: _archive_doc_priority(pair[0], len(pair[1])), reverse=True)
+        sections: list[str] = []
+        used_chars = 0
+        for rel, data in docs:
+            try:
+                doc_txt = _extract_single_doc_text(data, rel)
+            except Exception:
+                continue
+            doc_txt = re.sub(r"\r\n?", "\n", doc_txt)
+            doc_txt = re.sub(r"\n{3,}", "\n\n", doc_txt).strip()
+            if len(doc_txt) < 10:
+                continue
+            header = f"=== 文档：{rel} ===\n\n"
+            remaining = max_chars - used_chars
+            if remaining < 200:
+                break
+            chunk = header + doc_txt
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining].rstrip() + "\n\n……（该文档后段已截断）"
+            sections.append(chunk)
+            used_chars += len(chunk) + 2
+        text = "\n\n".join(sections)
+    else:
+        text = _extract_single_doc_text(file_bytes, file_name)
 
     # Normalize excessive blank lines while preserving paragraph breaks
     text = re.sub(r"\r\n?", "\n", text)
@@ -803,6 +1129,281 @@ def extract_module_file_text(
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + "\n\n……（原文过长，后段已截断）"
     return text
+
+
+# =========================================================================
+# CNMods (魔都 TRPG, cnmods.net) — Strictly CoC-Only Search & Sampler
+# =========================================================================
+
+CNMODS_API_BASE = "https://www.cnmods.net/prod-api/index"
+
+
+def classify_cnmods_host(url: str) -> str:
+    low = (url or "").strip().lower()
+    if "jianguoyun.com" in low:
+        return "jianguoyun"
+    if any(dom in low for dom in ("lanzou", "lanzov", "lanpw", "lanrar")):
+        return "lanzou"
+    return "other"
+
+
+def _cnmods_get_json(
+    path: str,
+    params: dict[str, Any] | None = None,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    url = f"{CNMODS_API_BASE}/{path.lstrip('/')}"
+    # Domestic Chinese site: try direct connection first, fallback to proxy only if direct fails
+    attempts: list[str | None] = [None]
+    if proxy_url:
+        attempts.append(proxy_url)
+    last_exc: Exception | None = None
+    for p_url in attempts:
+        try:
+            with _make_client(p_url, timeout=14.0) as client:
+                r = client.get(url, params=params, follow_redirects=True)
+                r.raise_for_status()
+                return r.json()
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(f"连接魔都 TRPG API 失败：{last_exc}")
+
+
+def _normalize_cnmods_item(raw: dict[str, Any]) -> dict[str, Any]:
+    key_id = int(raw.get("keyId") or 0)
+    dl_url = str(raw.get("url") or "").strip()
+    host_kind = classify_cnmods_host(dl_url)
+    return {
+        "keyId": key_id,
+        "title": clean_text(raw.get("title") or "", max_len=120),
+        "article": clean_text(raw.get("article") or "", max_len=60),
+        "moduleType": str(raw.get("moduleType") or "").strip(),
+        "moduleVersion": str(raw.get("moduleVersion") or "").strip(),
+        "moduleAge": str(raw.get("moduleAge") or "").strip(),
+        "occurrencePlace": str(raw.get("occurrencePlace") or "").strip(),
+        "structure": str(raw.get("structure") or "").strip(),
+        "freeLevel": str(raw.get("freeLevel") or "").strip(),
+        "minAmount": raw.get("minAmount"),
+        "maxAmount": raw.get("maxAmount"),
+        "minDuration": raw.get("minDuration"),
+        "maxDuration": raw.get("maxDuration"),
+        "releaseDate": str(raw.get("releaseDate") or "").strip(),
+        "original": raw.get("original"),
+        "commandFlag": int(raw.get("commandFlag") or 0),
+        "opinion": clean_text(raw.get("opinion") or "", max_len=280),
+        "url": dl_url,
+        "hostKind": host_kind,
+        "directDownloadable": host_kind == "jianguoyun",
+        "internalKey": f"mod:cnmods:{key_id}",
+        "source": f"魔都 TRPG (cnmods.net #{key_id})",
+    }
+
+
+def search_cnmods_coc_modules(
+    query: str = "",
+    page: int = 1,
+    page_size: int = 15,
+    module_version: str = "",
+    module_age: str = "",
+    occurrence_place: str = "",
+    command_only: bool = False,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Search CNMods strictly filtered to CoC modules only (`parentId=1`, `moduleType=COC`)."""
+    params: dict[str, Any] = {
+        "parentId": 1,
+        "moduleType": "COC",
+        "page": max(1, int(page or 1)),
+        "pageSize": max(1, min(30, int(page_size or 15))),
+        "releaseDateAsc": "false",
+    }
+    if query.strip():
+        params["searchContent"] = query.strip()
+    if module_version.strip():
+        params["moduleVersion"] = module_version.strip()
+    if module_age.strip():
+        params["moduleAge"] = module_age.strip()
+    if occurrence_place.strip():
+        params["occurrencePlace"] = occurrence_place.strip()
+    if command_only:
+        params["command"] = "true"
+
+    payload = _cnmods_get_json("moduleListPage.do", params=params, proxy_url=proxy_url)
+    data = payload.get("data") if isinstance(payload, dict) else {}
+    raw_list = (data or {}).get("list") or []
+    # Double-enforce CoC-only filter + non-empty download URL
+    items: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("moduleType") or "").strip().upper() != "COC":
+            continue
+        norm = _normalize_cnmods_item(item)
+        if norm["keyId"] > 0 and norm["url"]:
+            items.append(norm)
+    return {
+        "ok": True,
+        "items": items,
+        "totalElements": int((data or {}).get("totalElements") or len(items)),
+        "totalPages": int((data or {}).get("totalPages") or 1),
+        "page": params["page"],
+    }
+
+
+def fetch_cnmods_coc_detail(key_id: int, proxy_url: str | None = None) -> dict[str, Any] | None:
+    payload = _cnmods_get_json("moduleDetail.do", params={"keyId": int(key_id)}, proxy_url=proxy_url)
+    data = payload.get("data") if isinstance(payload, dict) else {}
+    mod = (data or {}).get("module") if isinstance(data, dict) else None
+    if not isinstance(mod, dict):
+        return None
+    if str(mod.get("moduleType") or "").strip().upper() != "COC":
+        return None
+    return _normalize_cnmods_item(mod)
+
+
+def try_download_jianguoyun_direct(
+    share_url: str,
+    proxy_url: str | None = None,
+) -> tuple[bytes, str] | None:
+    """Download an unencrypted, no-signin Jianguoyun public share directly using its verified pubFileLink API."""
+    if classify_cnmods_host(share_url) != "jianguoyun":
+        return None
+    attempts: list[str | None] = [None]
+    if proxy_url:
+        attempts.append(proxy_url)
+
+    for p_url in attempts:
+        try:
+            with _make_client(p_url, timeout=20.0) as client:
+                r1 = client.get(share_url, follow_redirects=True)
+                if r1.status_code != 200:
+                    continue
+                body = r1.text
+                if re.search(r"download_need_signin\s*:\s*true", body, re.I):
+                    return None
+                if re.search(r"need_password\s*:\s*true", body, re.I):
+                    return None
+                m_hash = re.search(r'(?:["\']?hash["\']?\s*[:=]\s*["\'])([A-Za-z0-9_-]{12,64})["\']', body)
+                m_name = re.search(r'(?:["\']?name["\']?\s*[:=]\s*["\'])([^"\']{2,260})["\']', body)
+                if not m_hash or not m_name:
+                    continue
+                file_hash = m_hash.group(1)
+                raw_name = m_name.group(1)
+                try:
+                    file_name = json.loads(f'"{raw_name}"')
+                except Exception:
+                    file_name = raw_name
+                api_url = (
+                    "https://www.jianguoyun.com/d/ajax/fileops/pubFileLink"
+                    f"?k={urllib.parse.quote(file_hash, safe='')}"
+                    f"&name={urllib.parse.quote(file_name, safe='')}&wm=false"
+                )
+                r2 = client.get(api_url, headers={"Referer": share_url}, follow_redirects=True)
+                if r2.status_code != 200:
+                    continue
+                j2 = r2.json()
+                dl_url = str(j2.get("url") or "").strip()
+                if not dl_url:
+                    continue
+                r3 = client.get(dl_url, headers={"Referer": share_url}, follow_redirects=True)
+                if r3.status_code != 200 or len(r3.content) < 200:
+                    continue
+                # Guard against HTML login/error pages disguised as 200
+                ctype = str(r3.headers.get("content-type") or "").lower()
+                if "text/html" in ctype and r3.content[:64].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                    return None
+                return r3.content, file_name
+        except Exception:
+            continue
+    return None
+
+
+def sample_cnmods_coc_module_live(
+    exclude_titles: set[str] | None = None,
+    proxy_url: str | None = None,
+    specific_key_id: int | None = None,
+    preference_hint: str = "",
+) -> dict[str, Any]:
+    """Fetch a CoC-only module from CNMods (either a specific `key_id` or a random unplayed blind-box draw).
+
+    Returns:
+      - `{"ok": True, "status": "ready", "module": {...}}` if direct download (e.g. Jianguoyun) succeeded;
+      - `{"ok": True, "status": "needs_browser_download", "module_meta": {...}}` if the share host requires
+        the user's browser (e.g. Lanzou WAF or sign-in protected share).
+    """
+    excluded = {_norm_title(t) for t in (exclude_titles or set()) if t}
+    chosen: dict[str, Any] | None = None
+
+    if specific_key_id:
+        chosen = fetch_cnmods_coc_detail(int(specific_key_id), proxy_url=proxy_url)
+        if not chosen or not chosen.get("url"):
+            return {"ok": False, "error": f"未在魔都 TRPG 找到编号 #{specific_key_id} 的有效 CoC 模组。"}
+    else:
+        # First try a quick keyword match if user provided a short preference hint; otherwise sample randomly across all CoC pages!
+        candidates: list[dict[str, Any]] = []
+        hint = (preference_hint or "").strip()
+        if hint and len(hint) <= 12:
+            try:
+                res_q = search_cnmods_coc_modules(query=hint, page=1, page_size=20, proxy_url=proxy_url)
+                candidates = [
+                    it for it in res_q.get("items") or []
+                    if _norm_title(it["title"]) not in excluded and _norm_title(it["internalKey"]) not in excluded
+                ]
+            except Exception:
+                candidates = []
+
+        if not candidates:
+            probe = search_cnmods_coc_modules(page=1, page_size=1, proxy_url=proxy_url)
+            total_pages = max(1, min(int(probe.get("totalPages") or 1), 220))
+            for _ in range(4):
+                p = random.randint(1, total_pages)
+                try:
+                    res_p = search_cnmods_coc_modules(page=p, page_size=20, proxy_url=proxy_url)
+                except Exception:
+                    continue
+                pool = [
+                    it for it in res_p.get("items") or []
+                    if _norm_title(it["title"]) not in excluded and _norm_title(it["internalKey"]) not in excluded
+                ]
+                if pool:
+                    candidates = pool
+                    break
+
+        if not candidates:
+            return {"ok": False, "error": "未能从魔都 TRPG 抽到可用的未游玩 CoC 模组，请稍后重试。"}
+        chosen = random.choice(candidates)
+
+    # Attempt direct Jianguoyun download when applicable; never bypass Lanzou WAF!
+    if chosen.get("hostKind") == "jianguoyun":
+        dl = try_download_jianguoyun_direct(chosen["url"], proxy_url=proxy_url)
+        if dl is not None:
+            raw_bytes, fname = dl
+            try:
+                text = extract_module_file_text(raw_bytes, fname, max_chars=80000)
+                if len(text.strip()) >= 80:
+                    return {
+                        "ok": True,
+                        "status": "ready",
+                        "module": {
+                            "title": chosen["title"],
+                            "internalKey": chosen["internalKey"],
+                            "source": chosen["source"],
+                            "url": chosen["url"],
+                            "article": chosen["article"],
+                            "text": text,
+                            "charCount": len(text),
+                            "fileName": fname,
+                        },
+                    }
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "status": "needs_browser_download",
+        "module_meta": chosen,
+    }
 
 
 _FAIRFIELD_NAV_SLUGS = {

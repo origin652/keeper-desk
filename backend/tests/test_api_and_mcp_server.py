@@ -2515,6 +2515,206 @@ def test_beginner_mode_and_solo_investigator_handoff(tmp_path: Path, monkeypatch
         assert db.get_core_npc("vance") is not None
 
 
+def test_universal_archive_and_document_extraction():
+    import io
+    import zipfile
+    import openpyxl
+    from mcp_server.archives import extract_module_file_text
+
+    # 1. Build valid .docx bytes
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as dz:
+        dz.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>迷雾庄园主线剧本正文：1926年秋雨夜，调查员受邀前往老宅核查一份失踪的遗嘱。</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+
+    # 2. Build valid .xlsx bytes
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "人物表"
+    ws.append(["姓名", "身份", "秘密"])
+    ws.append(["沈老爷", "庄园主人", "在地下室藏着旧航海日志"])
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+
+    # 3. Build valid .pptx bytes
+    pptx_buf = io.BytesIO()
+    with zipfile.ZipFile(pptx_buf, "w") as pz:
+        pz.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>背景幻灯片：庄园建于1898年。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>"
+            "</p:sld>",
+        )
+
+    # 4. Build .rtf with GB18030 hex escapes ("密室线索")
+    gb_hex = "".join(f"\\'{b:02x}" for b in "密室线索：铁门后有潮湿海藻味。".encode("gb18030"))
+    rtf_bytes = ("{\\rtf1\\ansi\\ansicpg936 " + gb_hex + "}").encode("ascii")
+
+    # 5. Pack into an outer .zip with authentic legacy non-UTF-8 GB18030 Chinese member bytes
+    outer_buf = io.BytesIO()
+    gb_raw_name = "模组正文/迷雾庄园.docx".encode("gb18030")
+    placeholder = "A" * (len(gb_raw_name) - 5) + ".docx"
+    assert len(gb_raw_name) == len(placeholder.encode("ascii"))
+    with zipfile.ZipFile(outer_buf, "w") as oz:
+        oz.writestr(placeholder, docx_buf.getvalue())
+        oz.writestr("辅助材料/手记.txt", "手记内容：灯塔守卫曾听见钟声，并在雾夜里见过岸边黑影。".encode("gbk"))
+        oz.writestr("数据/NPC数据表.xlsx", xlsx_buf.getvalue())
+        oz.writestr("展示/背景简报.pptx", pptx_buf.getvalue())
+        oz.writestr("展示/秘密笔记.rtf", rtf_bytes)
+        oz.writestr("地图.png", b"\x89PNG\r\n\x1a\nfakeimage")
+        oz.writestr("__MACOSX/._迷雾庄园.docx", b"garbage")
+    raw_zip_bytes = outer_buf.getvalue().replace(placeholder.encode("ascii"), gb_raw_name)
+
+    extracted = extract_module_file_text(raw_zip_bytes, "迷雾庄园.zip")
+    assert "迷雾庄园.docx" in extracted
+    assert "迷雾庄园主线剧本正文" in extracted
+    assert "沈老爷" in extracted and "旧航海日志" in extracted
+    assert "庄园建于1898年" in extracted
+    assert "密室线索：铁门后有潮湿海藻味" in extracted
+    assert "灯塔守卫曾听见钟声" in extracted
+    assert "__MACOSX" not in extracted
+    # Main scenario doc should be prioritized before auxiliary handout
+    assert extracted.index("迷雾庄园主线剧本正文") < extracted.index("灯塔守卫曾听见钟声")
+
+
+def test_cnmods_coc_only_filter_and_browser_download_handoff(tmp_path: Path, monkeypatch):
+    import asyncio
+    import io
+    import json
+    import zipfile
+    from fastapi.testclient import TestClient
+    import app.main as app_main
+    from mcp_server import archives as arch
+
+    captured_calls: list[tuple[str, dict]] = []
+
+    def fake_cnmods_get_json(path: str, params=None, proxy_url: str | None = None):
+        captured_calls.append((path, dict(params or {})))
+        return {
+            "code": 0,
+            "data": {
+                "total": 2,
+                "list": [
+                    {
+                        "keyId": 2001,
+                        "title": "雾港黑影",
+                        "article": "测试作者",
+                        "moduleType": "COC",
+                        "moduleVersion": "7版",
+                        "moduleAge": "现代",
+                        "occurrencePlace": "中国",
+                        "url": "https://cnmods.lanzov.com/iTestCoc123",
+                        "commandFlag": 1,
+                    },
+                    {
+                        "keyId": 2002,
+                        "title": "不该出现的龙与地下城模组",
+                        "article": "某人",
+                        "moduleType": "DND",
+                        "moduleVersion": "5E",
+                        "url": "https://www.jianguoyun.com/p/FakeDnd",
+                        "commandFlag": 1,
+                    },
+                ],
+            },
+        }
+
+    monkeypatch.setattr(arch, "_cnmods_get_json", fake_cnmods_get_json)
+
+    # 1. Verify strict CoC-only query & post-filter
+    res = arch.search_cnmods_coc_modules(query="雾港")
+    assert res["ok"] is True
+    assert any(p.get("parentId") == 1 and p.get("moduleType") == "COC" for _, p in captured_calls)
+    assert len(res["items"]) == 1
+    assert res["items"][0]["title"] == "雾港黑影"
+    assert res["items"][0]["hostKind"] == "lanzou"
+    assert res["items"][0]["directDownloadable"] is False
+
+    # 2. Verify FastAPI /api/modules/cnmods/search & /api/modules/extract (.zip)
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    client = TestClient(app_main.app)
+
+    r_search = client.get("/api/modules/cnmods/search", params={"q": "雾港"})
+    assert r_search.status_code == 200
+    assert len(r_search.json()["items"]) == 1
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("剧本正文.md", ("这是一段足够长的克苏鲁跑团测试模组正文，包含背景、场景与调查线索。" * 6).encode("utf-8"))
+    r_up = client.post(
+        "/api/modules/extract",
+        files={"file": ("test_mod.zip", zbuf.getvalue(), "application/zip")},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["ok"] is True
+    assert r_up.json()["charCount"] >= 80
+
+    # 3. Verify Tauri popup download completion marker handoff (_download_done.json)
+    meta = cm.create_campaign(preference="测试魔都弹窗下载", module_origin="cnmods")
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+
+    monkeypatch.setattr(
+        app_main,
+        "sample_cnmods_coc_module_live",
+        lambda **kwargs: {
+            "ok": True,
+            "status": "needs_browser_download",
+            "module_meta": {
+                "keyId": 2001,
+                "title": "雾港黑影",
+                "article": "测试作者",
+                "internalKey": "mod:cnmods:2001",
+                "source": "魔都 TRPG (cnmods.net)",
+                "url": "https://cnmods.lanzov.com/iTestCoc123",
+                "hostKind": "lanzou",
+            },
+        },
+    )
+
+    events: list[tuple[str, dict]] = []
+
+    async def fake_broadcast(camp_id: str, ev_type: str, payload: dict):
+        events.append((ev_type, payload))
+        if ev_type == "prequel_download_needed":
+            target = Path(payload["targetDir"])
+            dl_file = target / "雾港黑影.zip"
+            dl_file.write_bytes(zbuf.getvalue())
+            (target / "_download_done.json").write_text(
+                json.dumps({"path": str(dl_file), "fileName": dl_file.name}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(app_main.hub, "broadcast", fake_broadcast)
+
+    acquired = asyncio.run(
+        app_main._acquire_cnmods_module_with_browser_wait(
+            campaign_id=cid,
+            cdir=cdir,
+            exclude_titles=set(),
+            proxy_url=None,
+            specific_key_id=2001,
+            preference_hint="",
+        )
+    )
+    assert acquired["title"] == "雾港黑影"
+    assert "克苏鲁跑团测试模组正文" in acquired["text"]
+    ev_types = [t for t, _ in events]
+    assert "prequel_download_needed" in ev_types
+    assert "prequel_download_resolved" in ev_types
+    # Staging directory cleaned up after acquisition
+    assert not (cdir / ".internal" / "dl_staging").exists()
+
+
+
 
 
 

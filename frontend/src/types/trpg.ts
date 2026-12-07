@@ -329,7 +329,7 @@ export interface CampaignSummary {
   acts?: ActRecord[]
   kpDirective?: string
   difficultyMode?: 'classic' | 'beginner'
-  moduleOrigin?: 'original' | 'upload' | 'online_free'
+  moduleOrigin?: 'original' | 'upload' | 'online_free' | 'cnmods'
   moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
   sourceModuleTitle?: string
   shelved?: boolean

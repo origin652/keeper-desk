@@ -78,6 +78,37 @@ export interface CampaignSnapshot {
     size: number
   }
   undoStatus?: UndoStatus
+  pendingDownload?: PrequelDownloadPrompt | null
+}
+
+export interface CnmodsModuleItem {
+  keyId: number
+  title: string
+  article: string
+  moduleType: string
+  moduleVersion: string
+  moduleAge: string
+  occurrencePlace: string
+  minAmount: number | null
+  maxAmount: number | null
+  minDuration: number | null
+  maxDuration: number | null
+  opinion: string
+  url: string
+  hostKind: 'jianguoyun' | 'lanzou' | 'other'
+  directDownloadable: boolean
+  commandFlag: number
+}
+
+export interface PrequelDownloadPrompt {
+  campaignId: string
+  keyId?: number | null
+  title: string
+  article: string
+  url: string
+  hostKind: string
+  targetDir: string
+  allowReroll: boolean
 }
 
 export interface ServerDicePreview {
@@ -283,10 +314,11 @@ export const api = {
     archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any',
     useScifiSparks = false,
     kpDirective = '',
-    moduleOrigin: 'original' | 'upload' | 'online_free' = 'original',
+    moduleOrigin: 'original' | 'upload' | 'online_free' | 'cnmods' = 'original',
     moduleMode: 'faithful' | 'reskin' | 'evolve' = 'reskin',
     stagedModuleToken = '',
-    difficultyMode: 'classic' | 'beginner' = 'classic'
+    difficultyMode: 'classic' | 'beginner' = 'classic',
+    cnmodsKeyId: number | null = null
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -304,8 +336,65 @@ export const api = {
         moduleMode,
         stagedModuleToken,
         difficultyMode,
+        cnmodsKeyId,
       }),
     }),
+
+  searchCnmodsCoc: (params: {
+    q?: string
+    page?: number
+    pageSize?: number
+    version?: string
+    age?: string
+    place?: string
+    commandOnly?: boolean
+  }) => {
+    const sp = new URLSearchParams()
+    if (params.q) sp.set('q', params.q)
+    if (params.page) sp.set('page', String(params.page))
+    if (params.pageSize) sp.set('pageSize', String(params.pageSize))
+    if (params.version) sp.set('version', params.version)
+    if (params.age) sp.set('age', params.age)
+    if (params.place) sp.set('place', params.place)
+    if (params.commandOnly) sp.set('commandOnly', 'true')
+    const qs = sp.toString()
+    return apiJson<{
+      ok: boolean
+      total: number
+      page: number
+      pageSize: number
+      items: CnmodsModuleItem[]
+    }>(`/api/modules/cnmods/search${qs ? `?${qs}` : ''}`)
+  },
+
+  moduleDownloadAction: (campaignId: string, action: 'reroll' | 'cancel') =>
+    apiJson<{ ok: boolean; action: string }>(
+      `/api/campaigns/${campaignId}/module-download/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
+
+  uploadModuleDownload: async (campaignId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch(apiUrl(`/api/campaigns/${campaignId}/module-download/upload`), {
+      method: 'POST',
+      body: fd,
+    })
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { detail?: string }
+        if (j.detail) detail = j.detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+    return (await res.json()) as { ok: boolean; fileName: string; charCount: number }
+  },
 
   extractModuleFile: async (file: File) => {
     const fd = new FormData()

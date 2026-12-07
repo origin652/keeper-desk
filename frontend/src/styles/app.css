@@ -5229,3 +5229,221 @@
 .shelved-banner span {
   flex: 1;
 }
+
+/* ---------- CNMods CoC Search & Popup Download ---------- */
+.cnmods-panel {
+  gap: 8px;
+}
+
+.cnmods-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cnmods-hint-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: auto;
+}
+
+.cnmods-random-note {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-default);
+  background: var(--bg-canvas);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.cnmods-search-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cnmods-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cnmods-search-bar .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.cnmods-cmd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.cnmods-search-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cnmods-selected-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--ok, #4caf78);
+  background: var(--bg-canvas);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.cnmods-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 196px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cnmods-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 18px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.cnmods-result-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.cnmods-result-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.cnmods-result-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.cnmods-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cnmods-item-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cnmods-host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+}
+
+.cnmods-host-badge.direct {
+  color: var(--ok, #4caf78);
+  border-color: var(--ok, #4caf78);
+}
+
+.cnmods-host-badge.popup {
+  color: var(--warn, #d99b38);
+  border-color: var(--warn, #d99b38);
+}
+
+.cnmods-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.prequel-download-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.prequel-download-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.prequel-download-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.prequel-download-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger, #e06c75);
+  background: rgba(224, 108, 117, 0.08);
+  color: var(--danger, #e06c75);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.prequel-download-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.prequel-download-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}

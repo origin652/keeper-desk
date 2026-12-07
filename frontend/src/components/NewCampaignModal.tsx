@@ -9,13 +9,15 @@ import {
   CheckCircle2,
   Loader2,
   ScrollText,
+  Search,
+  ExternalLink,
 } from 'lucide-react'
-import { api, type AcpAuthStatus } from '../services/api'
+import { api, type AcpAuthStatus, type CnmodsModuleItem } from '../services/api'
 
 export type CampaignScope = 'short' | 'standard' | 'long'
 export type DifficultyMode = 'classic' | 'beginner'
 export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
-export type ModuleOrigin = 'original' | 'upload' | 'online_free'
+export type ModuleOrigin = 'original' | 'upload' | 'online_free' | 'cnmods'
 export type ModuleMode = 'faithful' | 'reskin' | 'evolve'
 
 export interface NewCampaignOptions {
@@ -29,6 +31,7 @@ export interface NewCampaignOptions {
   moduleOrigin: ModuleOrigin
   moduleMode: ModuleMode
   stagedModuleToken: string
+  cnmodsKeyId: number | null
   kpModel: string
   kpThoughtLevel: string
   npcModelTier: string
@@ -107,7 +110,16 @@ export function NewCampaignModal({
   onStart,
 }: NewCampaignModalProps) {
   const [sourceTab, setSourceTab] = useState<'original' | 'module'>('original')
-  const [moduleSource, setModuleSource] = useState<'online_free' | 'upload'>('online_free')
+  const [moduleSource, setModuleSource] = useState<'cnmods' | 'online_free' | 'upload'>('cnmods')
+  const [cnmodsPickMode, setCnmodsPickMode] = useState<'random' | 'search'>('random')
+  const [cnmodsQuery, setCnmodsQuery] = useState('')
+  const [cnmodsCommandOnly, setCnmodsCommandOnly] = useState(false)
+  const [cnmodsResults, setCnmodsResults] = useState<CnmodsModuleItem[]>([])
+  const [cnmodsTotal, setCnmodsTotal] = useState(0)
+  const [cnmodsSearching, setCnmodsSearching] = useState(false)
+  const [cnmodsSearched, setCnmodsSearched] = useState(false)
+  const [cnmodsError, setCnmodsError] = useState('')
+  const [selectedCnmods, setSelectedCnmods] = useState<CnmodsModuleItem | null>(null)
   const [moduleMode, setModuleMode] = useState<ModuleMode>('reskin')
   const [stagedModule, setStagedModule] = useState<{
     token: string
@@ -148,7 +160,33 @@ export function NewCampaignModal({
   const effectiveOrigin: ModuleOrigin = sourceTab === 'original' ? 'original' : moduleSource
   const isFaithfulModule = sourceTab === 'module' && moduleMode === 'faithful'
   const canStart =
-    !uploadingMod && (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token))
+    !uploadingMod &&
+    (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token)) &&
+    (effectiveOrigin !== 'cnmods' ||
+      cnmodsPickMode === 'random' ||
+      Boolean(selectedCnmods?.keyId))
+
+  const handleSearchCnmods = async (overrideQuery?: string, overrideCommandOnly?: boolean) => {
+    const q = (overrideQuery ?? cnmodsQuery).trim()
+    const cmdOnly = overrideCommandOnly ?? cnmodsCommandOnly
+    setCnmodsSearching(true)
+    setCnmodsError('')
+    try {
+      const res = await api.searchCnmodsCoc({
+        q,
+        page: 1,
+        pageSize: 12,
+        commandOnly: cmdOnly,
+      })
+      setCnmodsResults(res.items ?? [])
+      setCnmodsTotal(res.total ?? 0)
+      setCnmodsSearched(true)
+    } catch (err) {
+      setCnmodsError(String(err instanceof Error ? err.message : err))
+    } finally {
+      setCnmodsSearching(false)
+    }
+  }
 
   const handleModuleFileChange = async (file: File | undefined) => {
     if (!file) return
@@ -223,27 +261,174 @@ export function NewCampaignModal({
                 <div className="region-chip-row">
                   <button
                     type="button"
+                    className={`region-chip ${moduleSource === 'cnmods' ? 'active' : ''}`}
+                    onClick={() => setModuleSource('cnmods')}
+                  >
+                    魔都 TRPG（CoC 中文模组库）
+                  </button>
+                  <button
+                    type="button"
                     className={`region-chip ${moduleSource === 'online_free' ? 'active' : ''}`}
                     onClick={() => setModuleSource('online_free')}
                   >
-                    在线免 Key 免费模组盲盒（670+ 篇）
+                    海外免费 CoC 盲盒（670+ 篇）
                   </button>
                   <button
                     type="button"
                     className={`region-chip ${moduleSource === 'upload' ? 'active' : ''}`}
                     onClick={() => setModuleSource('upload')}
                   >
-                    导入本地模组文件（PDF / DOCX / MD / TXT）
+                    导入本地模组（压缩包 / 文档）
                   </button>
                 </div>
               </div>
+
+              {moduleSource === 'cnmods' && (
+                <div className="field-group cnmods-panel">
+                  <div className="cnmods-mode-row">
+                    <button
+                      type="button"
+                      className={`region-chip ${cnmodsPickMode === 'random' ? 'active' : ''}`}
+                      onClick={() => setCnmodsPickMode('random')}
+                    >
+                      随机抽 CoC 盲盒
+                    </button>
+                    <button
+                      type="button"
+                      className={`region-chip ${cnmodsPickMode === 'search' ? 'active' : ''}`}
+                      onClick={() => {
+                        setCnmodsPickMode('search')
+                        if (!cnmodsSearched && !cnmodsSearching) {
+                          void handleSearchCnmods('', cnmodsCommandOnly)
+                        }
+                      }}
+                    >
+                      搜索指定 CoC 模组
+                    </button>
+                    <span className="cnmods-hint-tag">仅限 CoC · 弹窗下载后自动关闭并解析</span>
+                  </div>
+
+                  {cnmodsPickMode === 'random' ? (
+                    <div className="cnmods-random-note">
+                      自动从魔都 TRPG（cnmods.net）仅 CoC 分类抽取未跑过的中文模组；若为坚果云直链将静默下载，若为蓝奏云等网盘将自动弹出下载窗口，点击下载完成后自动关闭弹窗并解析压缩包/文档继续开团。
+                    </div>
+                  ) : (
+                    <div className="cnmods-search-wrap">
+                      <div className="cnmods-search-bar">
+                        <input
+                          className="field-input"
+                          placeholder="输入魔都 CoC 模组关键词（如：黑山羊、医院、列车，留空浏览最新）"
+                          value={cnmodsQuery}
+                          onChange={(e) => setCnmodsQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              void handleSearchCnmods()
+                            }
+                          }}
+                        />
+                        <label className="cnmods-cmd-check">
+                          <input
+                            type="checkbox"
+                            checked={cnmodsCommandOnly}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                              setCnmodsCommandOnly(next)
+                              void handleSearchCnmods(cnmodsQuery, next)
+                            }}
+                          />
+                          <span>推荐</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-ghost cnmods-search-btn"
+                          disabled={cnmodsSearching}
+                          onClick={() => void handleSearchCnmods()}
+                        >
+                          {cnmodsSearching ? (
+                            <Loader2 size={13} className="spin" />
+                          ) : (
+                            <Search size={13} />
+                          )}
+                          <span>搜索</span>
+                        </button>
+                      </div>
+
+                      {cnmodsError && <span className="module-upload-err">{cnmodsError}</span>}
+
+                      {selectedCnmods && (
+                        <div className="cnmods-selected-bar">
+                          <CheckCircle2 size={14} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+                          <span>
+                            已选中 CoC 模组：<strong>《{selectedCnmods.title}》</strong>
+                            {selectedCnmods.article ? ` · ${selectedCnmods.article}` : ''}
+                            {selectedCnmods.directDownloadable
+                              ? '（直链自动下载）'
+                              : '（开团时自动弹窗下载）'}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="cnmods-result-list">
+                        {cnmodsSearching && cnmodsResults.length === 0 ? (
+                          <div className="cnmods-empty">
+                            <Loader2 size={14} className="spin" />
+                            <span>正在查询魔都 TRPG CoC 模组库…</span>
+                          </div>
+                        ) : cnmodsResults.length === 0 && cnmodsSearched ? (
+                          <div className="cnmods-empty">未找到匹配的 CoC 模组，请换个关键词试试</div>
+                        ) : (
+                          cnmodsResults.map((item) => {
+                            const active = selectedCnmods?.keyId === item.keyId
+                            return (
+                              <button
+                                key={item.keyId}
+                                type="button"
+                                className={`cnmods-result-item ${active ? 'active' : ''}`}
+                                onClick={() => setSelectedCnmods(item)}
+                              >
+                                <div className="cnmods-item-top">
+                                  <strong className="cnmods-item-title">{item.title}</strong>
+                                  <span
+                                    className={`cnmods-host-badge ${item.directDownloadable ? 'direct' : 'popup'}`}
+                                  >
+                                    {item.directDownloadable ? (
+                                      '直链'
+                                    ) : (
+                                      <>
+                                        <ExternalLink size={10} />
+                                        弹窗下载
+                                      </>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="cnmods-item-meta">
+                                  {item.article && <span>作者：{item.article}</span>}
+                                  {item.moduleVersion && <span>{item.moduleVersion}</span>}
+                                  {item.moduleAge && <span>{item.moduleAge}</span>}
+                                  {item.occurrencePlace && <span>{item.occurrencePlace}</span>}
+                                </div>
+                              </button>
+                            )
+                          })
+                        )}
+                      </div>
+                      {cnmodsTotal > cnmodsResults.length && (
+                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          共匹配 {cnmodsTotal} 篇 CoC 模组（当前显示前 {cnmodsResults.length} 篇，输入更精确关键词可缩小范围）
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {moduleSource === 'upload' && (
                 <div className="field-group">
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".pdf,.docx,.md,.txt,.html,.htm"
+                    accept=".zip,.rar,.7z,.tar,.gz,.tgz,.pdf,.docx,.doc,.xlsx,.pptx,.md,.txt,.html,.htm,.rtf,.csv"
                     style={{ display: 'none' }}
                     onChange={(e) => void handleModuleFileChange(e.target.files?.[0])}
                   />
@@ -256,7 +441,7 @@ export function NewCampaignModal({
                     {uploadingMod ? (
                       <>
                         <Loader2 size={15} className="spin" />
-                        <span>正在提取模组正文至暗仓（防剧透不回显内容）…</span>
+                        <span>正在解压/提取模组正文至暗仓（防剧透不回显内容）…</span>
                       </>
                     ) : stagedModule ? (
                       <>
@@ -269,7 +454,9 @@ export function NewCampaignModal({
                     ) : (
                       <>
                         <Upload size={15} />
-                        <span>点击选择本地模组文件（支持 .pdf / .docx / .md / .txt）</span>
+                        <span>
+                          点击选择本地模组文件（支持 .zip / .rar / .7z / .pdf / .docx / .doc / .xlsx / .pptx / .md / .txt）
+                        </span>
                       </>
                     )}
                   </button>
@@ -503,6 +690,10 @@ export function NewCampaignModal({
                   moduleOrigin: effectiveOrigin,
                   moduleMode,
                   stagedModuleToken: effectiveOrigin === 'upload' ? stagedModule?.token || '' : '',
+                  cnmodsKeyId:
+                    effectiveOrigin === 'cnmods' && cnmodsPickMode === 'search'
+                      ? selectedCnmods?.keyId ?? null
+                      : null,
                   kpModel,
                   kpThoughtLevel,
                   npcModelTier,

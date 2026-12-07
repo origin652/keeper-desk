@@ -267,22 +267,25 @@
 }
 
 .topbar {
-  height: 48px;
+  min-height: 48px;
+  height: auto;
   flex-shrink: 0;
-  padding: 0 14px;
+  padding: 7px 14px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 12px;
   background: var(--bg-canvas);
 }
 
 .topbar-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
-  flex: 1;
+  gap: 6px 9px;
+  flex: 1 1 260px;
   min-width: 0;
   overflow: visible;
 }
@@ -313,11 +316,12 @@
 
 .scene-breadcrumb {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 10px;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .scene-breadcrumb h1 {
@@ -325,44 +329,57 @@
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .scene-clock {
   font-size: 12px;
   color: var(--text-muted);
   display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 9px;
+  white-space: normal;
+  line-height: 1.45;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.scene-clock svg {
+  flex-shrink: 0;
+}
+
+.scene-time {
+  display: inline-flex;
   align-items: center;
   gap: 5px;
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .scene-weather {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 4px;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.45;
+  min-width: 0;
 }
 
-@container (max-width: 680px) {
-  .scene-weather {
-    display: none;
-  }
-}
-
-@container (max-width: 500px) {
-  .scene-clock {
-    display: none;
-  }
+.scene-weather svg {
+  margin-top: 2px;
 }
 
 .topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  margin-left: auto;
+  max-width: 100%;
   position: relative;
 }
 
@@ -696,12 +713,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-@container (max-width: 760px) {
-  .act-nav-title {
-    display: none;
-  }
 }
 
 /* KP Editorial Narration — pure clean flow, no chrome */

@@ -852,14 +852,28 @@ class SyncManager:
             kwargs["proxy"] = proxy
         return httpx.AsyncClient(**kwargs)
 
+    def _mark_campaign_converged(self, campaign_id: str) -> None:
+        self._conflicts.pop(campaign_id, None)
+        self._status["remoteUpdates"].pop(campaign_id, None)
+        self._dirty_campaigns.discard(campaign_id)
+        self._status["lastSyncAt"] = int(time.time() * 1000)
+        self._status["lastError"] = None
+        if not self._conflicts and self._status["state"] in ("conflict", "offline", "syncing"):
+            self._status["state"] = "idle"
+
     def get_status(self) -> dict[str, Any]:
+        effective_state = (
+            "conflict"
+            if self._conflicts
+            else ("idle" if self._status["state"] == "conflict" else self._status["state"])
+        )
         return {
             "config": self.config.to_public_dict(),
-            "state": "conflict" if self._conflicts else self._status["state"],
+            "state": effective_state,
             "lastSyncAt": self._status["lastSyncAt"],
             "lastError": self._status["lastError"],
             "pendingCampaigns": sorted(self._dirty_campaigns),
-            "remoteUpdates": self._status["remoteUpdates"],
+            "remoteUpdates": dict(self._status["remoteUpdates"]),
             "conflicts": list(self._conflicts.values()),
         }
 
@@ -1443,7 +1457,7 @@ class SyncManager:
                         },
                         remote_snap,
                     )
-                    self._conflicts.pop(campaign_id, None)
+                    self._mark_campaign_converged(campaign_id)
                     if self.on_campaign_updated:
                         await self.on_campaign_updated(campaign_id, {"action": "resolved_use_remote", "rev": remote_rev})
                     return {"ok": True, "strategy": strategy, "rev": remote_rev}
@@ -1461,7 +1475,9 @@ class SyncManager:
                         remote_head=remote_head,
                         force_base=True,
                     )
-                    self._conflicts.pop(campaign_id, None)
+                    if not res.get("ok"):
+                        raise RuntimeError("云端版本刚刚发生变化，请重试一次冲突处理")
+                    self._mark_campaign_converged(campaign_id)
                     return {"ok": True, "strategy": strategy, **res}
 
                 # fork_remote: save remote as a brand new campaign ID, and force-push local to current ID
@@ -1495,7 +1511,9 @@ class SyncManager:
                     remote_head=remote_head,
                     force_base=True,
                 )
-                self._conflicts.pop(campaign_id, None)
+                if not res.get("ok"):
+                    raise RuntimeError("云端版本刚刚发生变化，请重试一次冲突处理")
+                self._mark_campaign_converged(campaign_id)
                 return {"ok": True, "strategy": strategy, "forkedCampaignId": new_cid, **res}
 
     # --- Point-in-Time Snapshot Recovery ---
@@ -1547,6 +1565,7 @@ class SyncManager:
                     remote_head=remote_head,
                     force_base=True,
                 )
+                self._mark_campaign_converged(campaign_id)
                 if self.on_campaign_updated:
                     await self.on_campaign_updated(campaign_id, {"action": "restored", "restoredFromRev": target_rev, "rev": push_res["rev"]})
                 return {"ok": True, "restoredFromRev": target_rev, **push_res}
@@ -1560,10 +1579,21 @@ class SyncManager:
             remotes = await self.list_remote_campaigns()
             updates: dict[str, Any] = {}
             for r in remotes:
-                if r["needsPull"]:
-                    updates[r["campaignId"]] = {
+                cid = r["campaignId"]
+                lock = self._locks.get(cid)
+                if lock and lock.locked():
+                    continue
+                # Re-read local syncedRev after the network roundtrip so a concurrent
+                # sync/resolve_conflict cannot be clobbered by a stale poll response.
+                current_local_rev = (
+                    int(self._load_campaign_sync_state(cid).get("syncedRev", 0))
+                    if r.get("hasLocal")
+                    else 0
+                )
+                if int(r["remoteRev"]) > current_local_rev and cid not in self._conflicts:
+                    updates[cid] = {
                         "remoteRev": r["remoteRev"],
-                        "localRev": r["localRev"],
+                        "localRev": current_local_rev,
                         "updatedAt": r["updatedAt"],
                         "deviceName": r["deviceName"],
                         "title": r["title"],

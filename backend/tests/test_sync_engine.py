@@ -21,6 +21,7 @@ from app.sync_crypto import (
     generate_sync_key,
 )
 from app.sync_engine import (
+    SyncManager,
     apply_delta_to_snapshot,
     compute_delta,
     export_canonical_snapshot,
@@ -179,3 +180,86 @@ def test_tier_b_granular_delta_and_three_way_disjoint_auto_merge(tmp_path: Path)
     merged2, conflicts2 = merge_three_way(base_snap, fork_local_delta, remote_delta)
     assert merged2 is None
     assert any("剧情进度" in c for c in conflicts2)
+
+
+def test_conflict_convergence_clears_state_and_stale_remote_updates(tmp_path: Path):
+    import asyncio
+
+    proj_root = Path(__file__).resolve().parents[2]
+    cm = CampaignManager(proj_root, data_dir=tmp_path)
+    meta = cm.create_campaign(preference="冲突清理测试")
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+
+    sm = SyncManager(data_dir=tmp_path, campaign_mgr=cm)
+    sm.update_config(
+        worker_url="https://sync.example.workers.dev",
+        sync_key=generate_sync_key(),
+        enabled=True,
+        auto_sync=True,
+    )
+
+    # Simulate conflict + remoteUpdates banner simultaneously present
+    sm._conflicts[cid] = {
+        "campaignId": cid,
+        "localRev": 57,
+        "remoteRev": 58,
+        "localSummary": "本地改动",
+        "remoteSummary": "远端改动",
+        "remoteDevice": "DESKTOP-TEST (Windows)",
+        "remoteUpdatedAt": 1700000000000,
+        "reasons": ["剧情进度"],
+    }
+    sm._status["state"] = "conflict"
+    sm._status["remoteUpdates"][cid] = {
+        "remoteRev": 58,
+        "localRev": 57,
+        "updatedAt": 1700000000000,
+        "deviceName": "DESKTOP-TEST (Windows)",
+        "title": "冲突清理测试",
+    }
+    sm._dirty_campaigns.add(cid)
+
+    before = sm.get_status()
+    assert before["state"] == "conflict"
+    assert cid in before["remoteUpdates"]
+    assert len(before["conflicts"]) == 1
+
+    # Resolving the conflict converges the campaign and clears BOTH conflict state & banner
+    sm._mark_campaign_converged(cid)
+    after = sm.get_status()
+    assert after["state"] == "idle"
+    assert after["conflicts"] == []
+    assert cid not in after["remoteUpdates"]
+    assert cid not in after["pendingCampaigns"]
+
+    # Defense-in-depth: get_status never reports "conflict" when _conflicts is empty
+    sm._status["state"] = "conflict"
+    assert sm.get_status()["state"] == "idle"
+
+    # Defense-in-depth: stale poll response with remoteRev <= current local syncedRev is ignored
+    sm._save_campaign_sync_state(
+        cid,
+        {"syncedRev": 58, "baseRev": 58, "deltaCount": 0, "lastSyncedAt": 1700000001000},
+        export_canonical_snapshot(cdir),
+    )
+
+    async def _fake_list_remote() -> list[dict[str, Any]]:
+        return [
+            {
+                "campaignId": cid,
+                "title": "冲突清理测试",
+                "remoteRev": 58,
+                "localRev": 57,
+                "hasLocal": True,
+                "needsPull": True,
+                "updatedAt": 1700000000000,
+                "deviceName": "DESKTOP-TEST (Windows)",
+            }
+        ]
+
+    sm.list_remote_campaigns = _fake_list_remote  # type: ignore[method-assign]
+    poll_res = asyncio.run(sm.check_remote_updates())
+    assert poll_res["ok"] is True
+    assert cid not in poll_res["updates"]
+    assert cid not in sm.get_status()["remoteUpdates"]

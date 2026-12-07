@@ -63,7 +63,13 @@ export function SyncModal({
     if (syncStatus?.conflicts && syncStatus.conflicts.length > 0) {
       setTab('conflicts')
     }
-  }, [open, syncStatus])
+  }, [open])
+
+  useEffect(() => {
+    if (tab === 'conflicts' && (syncStatus?.conflicts?.length ?? 0) === 0) {
+      setTab('config')
+    }
+  }, [tab, syncStatus?.conflicts?.length])
 
   useEffect(() => {
     if (!open || tab !== 'cloud' || !syncStatus?.config.configured) return
@@ -219,6 +225,9 @@ export function SyncModal({
     try {
       const res = await api.resolveSyncConflict(cid, strategy)
       onStatusChange(res.status)
+      if ((res.status?.conflicts?.length ?? 0) === 0) {
+        setTab('config')
+      }
       await onCampaignsChanged()
       const label =
         strategy === 'use_remote'

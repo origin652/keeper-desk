@@ -2024,12 +2024,16 @@ export function App() {
             <div className="scene-breadcrumb">
               <h1>{activeCampaign.title}</h1>
               <span className="scene-clock tabular">
-                <Clock size={12} />
-                {activeCampaign.inGameTime}
-                <span className="scene-weather">
-                  <CloudRain size={12} style={{ marginLeft: 4 }} />
-                  {activeCampaign.weather}
+                <span className="scene-time">
+                  <Clock size={12} />
+                  <span>{activeCampaign.inGameTime}</span>
                 </span>
+                {activeCampaign.weather && activeCampaign.weather !== '—' && (
+                  <span className="scene-weather">
+                    <CloudRain size={12} />
+                    <span>{activeCampaign.weather}</span>
+                  </span>
+                )}
               </span>
             </div>
 
@@ -2196,44 +2200,52 @@ export function App() {
               </button>
             )}
 
-            <button
-              className={`ghost-top-btn sync-top-btn ${
-                syncStatus?.state === 'conflict'
-                  ? 'sync-conflict'
-                  : syncStatus?.remoteUpdates?.[activeCampaignId]
-                    ? 'sync-update'
-                    : syncStatus?.state === 'offline'
-                      ? 'sync-offline'
-                      : syncStatus?.config.configured
-                        ? 'sync-ready'
-                        : ''
-              }`}
-              onClick={() => setSyncModalOpen(true)}
-              title="Cloudflare R2 端到端加密云同步"
-            >
-              {syncStatus?.state === 'conflict' ? (
-                <AlertTriangle size={14} />
-              ) : syncStatus?.state === 'offline' ? (
-                <CloudOff size={14} />
-              ) : syncStatus?.state === 'syncing' ? (
-                <RefreshCw size={14} className="spin" />
-              ) : (
-                <Cloud size={14} />
-              )}
-              <span>
-                {syncStatus?.state === 'conflict'
-                  ? '同步冲突'
-                  : syncStatus?.state === 'syncing'
-                    ? '同步中'
-                    : syncStatus?.remoteUpdates?.[activeCampaignId]
-                      ? '云端有更新'
-                      : syncStatus?.state === 'offline'
-                        ? '待同步'
-                        : syncStatus?.config.configured
-                          ? '已同步'
-                          : '云同步'}
-              </span>
-            </button>
+            {(() => {
+              const hasSyncConflict = (syncStatus?.conflicts?.length ?? 0) > 0
+              const hasRemoteUpdate = Boolean(
+                !hasSyncConflict && syncStatus?.remoteUpdates?.[activeCampaignId]
+              )
+              return (
+                <button
+                  className={`ghost-top-btn sync-top-btn ${
+                    hasSyncConflict
+                      ? 'sync-conflict'
+                      : hasRemoteUpdate
+                        ? 'sync-update'
+                        : syncStatus?.state === 'offline'
+                          ? 'sync-offline'
+                          : syncStatus?.config.configured
+                            ? 'sync-ready'
+                            : ''
+                  }`}
+                  onClick={() => setSyncModalOpen(true)}
+                  title="Cloudflare R2 端到端加密云同步"
+                >
+                  {hasSyncConflict ? (
+                    <AlertTriangle size={14} />
+                  ) : syncStatus?.state === 'offline' ? (
+                    <CloudOff size={14} />
+                  ) : syncStatus?.state === 'syncing' ? (
+                    <RefreshCw size={14} className="spin" />
+                  ) : (
+                    <Cloud size={14} />
+                  )}
+                  <span>
+                    {hasSyncConflict
+                      ? '同步冲突'
+                      : syncStatus?.state === 'syncing'
+                        ? '同步中'
+                        : hasRemoteUpdate
+                          ? '云端有更新'
+                          : syncStatus?.state === 'offline'
+                            ? '待同步'
+                            : syncStatus?.config.configured
+                              ? '已同步'
+                              : '云同步'}
+                  </span>
+                </button>
+              )
+            })()}
 
             <button
               className={`ghost-top-btn ${auxOpen ? 'active' : ''}`}
@@ -2268,7 +2280,8 @@ export function App() {
           </div>
         )}
 
-        {syncStatus?.remoteUpdates?.[activeCampaignId] && (
+        {syncStatus?.remoteUpdates?.[activeCampaignId] &&
+          !(syncStatus?.conflicts ?? []).some((c) => c.campaignId === activeCampaignId) && (
           <div className="sync-remote-banner animate-entry">
             <Cloud size={14} />
             <span>
@@ -2284,7 +2297,12 @@ export function App() {
                 try {
                   const res = await api.syncSingleCampaign(activeCampaignId)
                   setSyncStatus(res.status)
-                  if (res.ok) await loadLiveCampaign(activeCampaignId)
+                  if (res.ok) {
+                    await loadLiveCampaign(activeCampaignId)
+                  } else if (res.action === 'conflict') {
+                    setSyncModalOpen(true)
+                    showToast('检测到双端并发冲突，请在弹窗中选择保留方案')
+                  }
                 } catch (err) {
                   showToast(`拉取失败：${String(err)}`)
                 }

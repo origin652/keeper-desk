@@ -29,11 +29,14 @@ import {
   Link2,
   Upload,
   ShieldCheck,
+  GraduationCap,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { ChatStream } from './components/ChatStream'
 import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
 import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
+import { RulesetManagerModal } from './components/RulesetManagerModal'
+import { ModularComposerModal } from './components/ModularComposerModal'
 import { PrequelLoader } from './components/PrequelLoader'
 import { AcpAuthModal } from './components/AcpAuthModal'
 import { SyncModal } from './components/SyncModal'
@@ -70,6 +73,7 @@ import type {
   MapChatMessage,
   PendingDiceRequest,
   PlayerNote,
+  RulesetManifest,
   StashedItem,
   StreamEntry,
   ThemeMode,
@@ -163,6 +167,10 @@ export function App() {
     text: string
   } | null>(null)
   const [newCampaignOpen, setNewCampaignOpen] = useState(false)
+  const [rulesetModalOpen, setRulesetModalOpen] = useState(false)
+  const [composerModalOpen, setComposerModalOpen] = useState(false)
+  const [rulesets, setRulesets] = useState<RulesetManifest[]>([])
+  const [activeRulesetManifest, setActiveRulesetManifest] = useState<RulesetManifest | null>(null)
   const [acpModalOpen, setAcpModalOpen] = useState(false)
   const [syncModalOpen, setSyncModalOpen] = useState(false)
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null)
@@ -343,6 +351,10 @@ export function App() {
       setNovelProgress(null)
       setLastReadyNovelId(null)
       if (snap.investigator) setInvestigator(snap.investigator)
+      setActiveRulesetManifest(snap.rulesetManifest ?? null)
+      if (!snap.rulesetManifest?.ui?.showRulesTab && !snap.rulesetManifest?.hasKnowledgeBase) {
+        setAuxTab((prev) => (prev === 'ruleset' ? 'handouts' : prev))
+      }
       setHandouts(snap.handouts ?? [])
       setSelectedHandoutId(snap.handouts?.[0]?.id ?? null)
       setSelectedHandoutIdsForSend([])
@@ -421,13 +433,15 @@ export function App() {
         await api.checkHealth()
         if (cancelled) return
         setBackendOnline(true)
-        const [authSt, listRes, syncSt] = await Promise.all([
+        const [authSt, listRes, syncSt, rsRes] = await Promise.all([
           api.getAuthStatus(),
           api.listCampaigns(),
           api.getSyncStatus().catch(() => null),
+          api.listRulesets().catch(() => ({ rulesets: [] as RulesetManifest[] })),
         ])
         if (cancelled) return
         setAcpStatus(authSt)
+        if (rsRes?.rulesets?.length) setRulesets(rsRes.rulesets)
         if (authSt.connected) {
           void refreshQuota(false)
         }
@@ -1401,7 +1415,15 @@ export function App() {
           opts.moduleMode,
           opts.stagedModuleToken,
           opts.difficultyMode,
-          opts.cnmodsKeyId
+          opts.cnmodsKeyId,
+          {
+            rulesetId: opts.rulesetId,
+            rulesetEraId: opts.rulesetEraId,
+            tutorialMode: opts.tutorialMode,
+            rulesetScenarioFile: opts.rulesetScenarioFile,
+            rulesetRemoteModuleUrl: opts.rulesetRemoteModuleUrl,
+            rulesetRemoteModuleTitle: opts.rulesetRemoteModuleTitle,
+          }
         )
         setDownloadPrompt(null)
         setDownloadError('')
@@ -1409,6 +1431,8 @@ export function App() {
         const camp = res.campaign
         setCampaigns((prev) => [camp, ...prev])
         setActiveCampaignId(camp.id)
+        const chosenRs = rulesets.find((r) => r.id === opts.rulesetId) ?? null
+        setActiveRulesetManifest(chosenRs)
         setEntries([])
         setHandouts([])
         setSelectedHandoutIdsForSend([])
@@ -1997,6 +2021,7 @@ export function App() {
         campaigns={visibleCampaigns}
         activeCampaignId={activeCampaignId}
         investigator={investigator}
+        rulesetManifest={activeRulesetManifest}
         acpConnected={acpStatus === null ? null : Boolean(acpStatus.connected)}
         subscriptionTier={acpStatus?.subscriptionTier}
         currentModelId={acpStatus?.currentModelId || acpStatus?.currentModel}
@@ -2141,9 +2166,14 @@ export function App() {
 
             {isLiveCampaign && (
               <button
-                className={`ghost-top-btn ${activeCampaign.difficultyMode === 'beginner' ? 'active' : ''}`}
+                className={`ghost-top-btn ${
+                  activeCampaign.tutorialMode || activeCampaign.difficultyMode === 'beginner'
+                    ? 'active'
+                    : ''
+                }`}
+                disabled={Boolean(activeCampaign.tutorialMode)}
                 onClick={async () => {
-                  if (!activeCampaignId) return
+                  if (!activeCampaignId || activeCampaign.tutorialMode) return
                   const next = activeCampaign.difficultyMode === 'beginner' ? 'classic' : 'beginner'
                   try {
                     await api.updateDifficulty(activeCampaignId, next)
@@ -2162,13 +2192,25 @@ export function App() {
                   }
                 }}
                 title={
-                  activeCampaign.difficultyMode === 'beginner'
-                    ? '当前为新手友好模式（点击可切换为经典冷峻 CoC 7e）'
-                    : '当前为经典冷峻 CoC 7e（点击可切换为新手友好模式）'
+                  activeCampaign.tutorialMode
+                    ? '新手引导模式已锁定为「新手友好」难度'
+                    : activeCampaign.difficultyMode === 'beginner'
+                      ? '当前为新手友好模式（点击可切换为经典冷峻 CoC 7e）'
+                      : '当前为经典冷峻 CoC 7e（点击可切换为新手友好模式）'
                 }
               >
-                <ShieldCheck size={14} />
-                <span>{activeCampaign.difficultyMode === 'beginner' ? '新手友好' : '经典模式'}</span>
+                {activeCampaign.tutorialMode ? (
+                  <GraduationCap size={14} />
+                ) : (
+                  <ShieldCheck size={14} />
+                )}
+                <span>
+                  {activeCampaign.tutorialMode
+                    ? '教学新手模式'
+                    : activeCampaign.difficultyMode === 'beginner'
+                      ? '新手友好'
+                      : '经典模式'}
+                </span>
               </button>
             )}
 
@@ -2326,6 +2368,8 @@ export function App() {
           brawlValue={
             investigator.skills.find((s) => s.name === '斗殴')?.value ?? 25
           }
+          investigator={investigator}
+          rulesetManifest={activeRulesetManifest}
           undoStatus={undoStatus}
           undoing={undoing}
           kpBusy={Boolean(focusStatus) || Boolean(streamingKp)}
@@ -2416,7 +2460,18 @@ export function App() {
               </div>
             ) : (
               <>
-                {isLiveCampaign && activeCampaign?.status === 'chargen' && (
+                {isLiveCampaign && activeCampaign?.status === 'chargen' && activeCampaign?.tutorialMode && (
+                  <div className="chargen-link-bar tutorial-chargen-bar animate-entry">
+                    <span className="chargen-link-bar-left">
+                      <GraduationCap size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                      <span>
+                        新手引导车卡中 · 禁止导入外部表格，请跟随守秘人逐项了解属性并完成建卡
+                      </span>
+                    </span>
+                  </div>
+                )}
+
+                {isLiveCampaign && activeCampaign?.status === 'chargen' && !activeCampaign?.tutorialMode && (
                   <div className="chargen-link-bar animate-entry">
                     <span className="chargen-link-bar-left">
                       <Link2 size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
@@ -2692,7 +2747,10 @@ export function App() {
         characterRefreshing={characterRefreshing}
         handoutRefreshing={handoutRefreshing}
         liveMode={isLiveCampaign}
+        campaignId={activeCampaignId}
         campaignStatus={activeCampaign.status}
+        tutorialMode={Boolean(activeCampaign.tutorialMode)}
+        rulesetManifest={activeRulesetManifest}
         mapBoard={mapBoard}
         mapSupplementing={mapSupplementing}
         mapChat={mapChat}
@@ -2745,6 +2803,31 @@ export function App() {
         onUpdateCharacterNote={handleUpdateCharacterNote}
         onRefreshCharacterBoard={() => void handleRefreshCharacterBoard()}
         onRefreshHandouts={(hint) => void handleRefreshHandouts(hint)}
+        onUpdateRulesetSection={async (sectionId, value) => {
+          if (!isLiveCampaign || !activeCampaignId) return
+          try {
+            const res = await api.updateCampaignRulesetState(activeCampaignId, {
+              sectionId,
+              sectionValue: value,
+            })
+            if (res.investigator) setInvestigator(res.investigator)
+          } catch (err) {
+            showToast(`更新状态失败：${String(err)}`)
+          }
+        }}
+        onCastAbility={async (ability) => {
+          if (!isLiveCampaign || !activeCampaignId) return
+          try {
+            const res = await api.updateCampaignRulesetState(activeCampaignId, {
+              castAbility: ability,
+            })
+            if (res.investigator) setInvestigator(res.investigator)
+            if (res.note) showToast(res.note)
+          } catch (err) {
+            showToast(`施放失败：${String(err)}`)
+          }
+        }}
+        onOpenModularComposer={() => setComposerModalOpen(true)}
       />
 
       <SelectionNotePopover onAddNote={handleAddHighlightNote} />
@@ -2752,8 +2835,58 @@ export function App() {
       <NewCampaignModal
         open={newCampaignOpen}
         acpStatus={acpStatus}
+        rulesets={rulesets}
+        onOpenRulesetManager={() => setRulesetModalOpen(true)}
+        onConsentRuleset={async (rid) => {
+          try {
+            const res = await api.consentRulesetExternal(rid)
+            setRulesets(res.rulesets)
+            if (activeRulesetManifest?.id === rid && res.ruleset) {
+              setActiveRulesetManifest(res.ruleset)
+            }
+            showToast('已授权该规则包访问外部百科/模组域名')
+          } catch (err) {
+            showToast(`授权失败：${String(err)}`)
+          }
+        }}
         onClose={() => setNewCampaignOpen(false)}
         onStart={(opts) => void handleStartNewCampaign(opts)}
+      />
+
+      <RulesetManagerModal
+        open={rulesetModalOpen}
+        rulesets={rulesets}
+        onClose={() => setRulesetModalOpen(false)}
+        onRulesetsChanged={(next) => {
+          setRulesets(next)
+          if (activeRulesetManifest) {
+            const updated = next.find((r) => r.id === activeRulesetManifest.id)
+            if (updated) setActiveRulesetManifest(updated)
+          }
+        }}
+        onToast={showToast}
+      />
+
+      <ModularComposerModal
+        open={composerModalOpen}
+        composer={activeRulesetManifest?.mechanics?.modularComposer ?? null}
+        onClose={() => setComposerModalOpen(false)}
+        onSaveItem={async (item) => {
+          const comp = activeRulesetManifest?.mechanics?.modularComposer
+          if (!isLiveCampaign || !activeCampaignId || !comp) return
+          const curRaw = investigator.rulesetData?.sections?.[comp.targetSectionId]
+          const nextList = Array.isArray(curRaw) ? [...curRaw, item] : [item]
+          try {
+            const res = await api.updateCampaignRulesetState(activeCampaignId, {
+              sectionId: comp.targetSectionId,
+              sectionValue: nextList,
+            })
+            if (res.investigator) setInvestigator(res.investigator)
+            showToast(`已构筑并保存「${String(item.name ?? '新能力')}」到角色卡`)
+          } catch (err) {
+            showToast(`保存构筑结果失败：${String(err)}`)
+          }
+        }}
       />
 
       <AcpAuthModal

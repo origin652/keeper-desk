@@ -9,7 +9,14 @@ import {
   Check,
   Forward,
 } from 'lucide-react'
-import type { DiceRollRecord, PendingDiceRequest, RollOutcome } from '../types/trpg'
+import type {
+  DiceRollRecord,
+  InvestigatorSheet,
+  PendingDiceRequest,
+  RollOutcome,
+  RulesetManifest,
+} from '../types/trpg'
+import { isRollModifierAvailable } from '../utils/rulesetEval'
 import {
   calculateLuckNeeded,
   difficultyLabel,
@@ -46,6 +53,8 @@ interface InlineDiceCardProps {
   currentInt: number
   dodgeValue: number
   brawlValue: number
+  investigator?: InvestigatorSheet
+  rulesetManifest?: RulesetManifest | null
   onComplete: (requestId: string, record: DiceRollRecord) => void
   onRequestPush: (request: PendingDiceRequest, failedRoll: number) => void
 }
@@ -62,6 +71,8 @@ export function InlineDiceCard({
   currentInt,
   dodgeValue,
   brawlValue,
+  investigator,
+  rulesetManifest,
   onComplete,
   onRequestPush,
 }: InlineDiceCardProps) {
@@ -305,11 +316,11 @@ export function InlineDiceCard({
     })
   }
 
-  const commitLive = async (spendLuck: boolean) => {
+  const commitLive = async (spendLuck: boolean, modifierId = '') => {
     setCommitting(true)
     setErrorMsg(null)
     try {
-      const res = await api.commitDice(campaignId, request.id, spendLuck)
+      const res = await api.commitDice(campaignId, request.id, spendLuck, modifierId)
       onComplete(request.id, res.record)
     } catch (err) {
       setErrorMsg(`提交检定结果失败：${String(err)}`)
@@ -353,10 +364,24 @@ export function InlineDiceCard({
     sanFormulaUsed !== null &&
     sanLossRolled === null
 
-  const handleConfirm = async (spendLuck: boolean) => {
+  const noPushSkills = rulesetManifest?.mechanics?.noPushSkills ?? []
+  const pushBlockedByRuleset = noPushSkills.includes(effectiveSkillName)
+  const availableUpgradeModifiers = (rulesetManifest?.mechanics?.rollModifiers ?? []).filter(
+    (m) =>
+      m.trigger === 'after_roll' &&
+      m.effect === 'upgrade_success_level' &&
+      outcome !== null &&
+      outcome !== 'critical' &&
+      outcome !== 'extreme' &&
+      outcome !== 'fumble' &&
+      request.kind === 'skill' &&
+      isRollModifierAvailable(m, investigator)
+  )
+
+  const handleConfirm = async (spendLuck: boolean, modifierId = '') => {
     if (rolled === null || outcome === null || committing) return
     if (liveMode) {
-      await commitLive(spendLuck)
+      await commitLive(spendLuck, modifierId)
       return
     }
 
@@ -607,9 +632,23 @@ export function InlineDiceCard({
                 </button>
               )}
 
+              {availableUpgradeModifiers.map((mod) => (
+                <button
+                  key={mod.id}
+                  className="btn-primary btn-sm"
+                  disabled={committing}
+                  onClick={() => handleConfirm(false, mod.id)}
+                  title="发动规则包特长修饰，将本次检定成功等级提升一级"
+                >
+                  <Sparkles size={13} />
+                  {mod.label}
+                </button>
+              ))}
+
               {outcome === 'fail' &&
                 request.kind === 'skill' &&
-                request.allowPush !== false && (
+                request.allowPush !== false &&
+                !pushBlockedByRuleset && (
                   <button
                     className="btn-ghost btn-sm"
                     disabled={committing}

@@ -8,15 +8,17 @@ import {
   Archive,
   ArchiveRestore,
 } from 'lucide-react'
-import type { CampaignSummary, InvestigatorSheet } from '../types/trpg'
+import type { CampaignSummary, InvestigatorSheet, RulesetManifest } from '../types/trpg'
 import type { AcpQuotaResponse } from '../services/api'
 import { formatBucketTooltip, quotaTone, selectQuotaGroup } from '../utils/quotaFormat'
+import { evalRulesetWhen } from '../utils/rulesetEval'
 
 interface SidebarProps {
   collapsed: boolean
   campaigns: CampaignSummary[]
   activeCampaignId: string
   investigator: InvestigatorSheet
+  rulesetManifest?: RulesetManifest | null
   acpConnected: boolean | null
   subscriptionTier?: string | null
   currentModelId?: string
@@ -35,6 +37,7 @@ export function Sidebar({
   campaigns,
   activeCampaignId,
   investigator,
+  rulesetManifest,
   acpConnected,
   subscriptionTier,
   currentModelId,
@@ -55,12 +58,45 @@ export function Sidebar({
   const activeCampaigns = campaigns.filter((c) => !c.shelved)
   const shelvedCampaigns = campaigns.filter((c) => Boolean(c.shelved))
 
+  const activeCampaign = campaigns.find((c) => c.id === activeCampaignId)
+  const brandSub =
+    rulesetManifest?.shortName ||
+    activeCampaign?.rulesetShortName ||
+    'CoC 7e'
+  const term = rulesetManifest?.terminology ?? {}
+  const identityKeys = rulesetManifest?.ui?.sidebarIdentityKeys ?? []
+  const identityParts = identityKeys
+    .map((k) => String(investigator.rulesetData?.identity?.[k] ?? '').trim())
+    .filter(Boolean)
+
+  const sidebarBadgePills: string[] = []
+  for (const b of rulesetManifest?.ui?.sidebarBadges ?? []) {
+    if (sidebarBadgePills.length >= 3) break
+    if (b.when && !evalRulesetWhen(b.when, investigator)) continue
+    if (b.type === 'resource' && b.key) {
+      const val = investigator.rulesetData?.extraResources?.[b.key]
+      if (val !== undefined && val !== '' && val !== 0) {
+        sidebarBadgePills.push(`${b.label || b.key} ${val}`)
+      }
+    } else if (b.type === 'status_mode' && b.sectionId) {
+      const curMode = String(investigator.rulesetData?.sections?.[b.sectionId] ?? '')
+      const sec = rulesetManifest?.sheet?.customSections?.find((s) => s.id === b.sectionId)
+      const modeObj = sec?.modes?.find((m) => m.id === curMode)
+      if (modeObj?.label) sidebarBadgePills.push(modeObj.label)
+    } else if ((b.type === 'trait_count' || b.type === 'ability_count') && b.sectionId) {
+      const arr = investigator.rulesetData?.sections?.[b.sectionId]
+      if (Array.isArray(arr) && arr.length > 0) {
+        sidebarBadgePills.push(`${b.label || b.sectionId} ${arr.length}`)
+      }
+    }
+  }
+
   return (
     <aside className={`sidebar ${collapsed ? 'collapsed' : ''}`}>
       <div className="sidebar-top">
         <div className="brand-mark">
           <span className="brand-name">Keeper Desk</span>
-          <span className="brand-sub">CoC 7e</span>
+          <span className="brand-sub">{brandSub}</span>
         </div>
       </div>
 
@@ -94,7 +130,15 @@ export function Sidebar({
                   className={`campaign-item ${isActive ? 'active' : ''}`}
                   onClick={() => onSelectCampaign(camp.id)}
                 >
-                  <span className="campaign-item-title">{camp.title}</span>
+                  <span className="campaign-item-title">
+                    {camp.tutorialMode && <span className="campaign-mini-tag tutorial">教学</span>}
+                    {camp.rulesetId && camp.rulesetId !== 'coc7e' && (
+                      <span className="campaign-mini-tag">
+                        {camp.rulesetShortName || camp.rulesetId}
+                      </span>
+                    )}
+                    {camp.title}
+                  </span>
                   <span className="campaign-item-meta">
                     {camp.era} · {camp.investigatorName}
                   </span>
@@ -180,7 +224,10 @@ export function Sidebar({
         <div className="vitals-header">
           <div className="vitals-name">
             <strong>{investigator.name}</strong>
-            <span>{investigator.age}岁</span>
+            <span>
+              {identityParts.length > 0 ? `${identityParts.join(' · ')} · ` : ''}
+              {investigator.age}岁
+            </span>
           </div>
           <span
             className={`madness-dot ${
@@ -193,28 +240,38 @@ export function Sidebar({
 
         <div className="vitals-metrics">
           <div className="vital-stat">
-            <span>体力</span>
+            <span>{term.hp || '体力'}</span>
             <strong className={`tabular ${hpLow ? 'low' : ''}`}>
               {vitals.hp}/{vitals.hpMax}
             </strong>
           </div>
           <div className="vital-stat">
-            <span>理智</span>
+            <span>{term.sanity || '理智'}</span>
             <strong className={`tabular ${sanLow ? 'low' : ''}`}>
               {vitals.san}/{vitals.sanMax}
             </strong>
           </div>
           <div className="vital-stat">
-            <span>幸运</span>
+            <span>{term.luck || '幸运'}</span>
             <strong className="tabular">{vitals.luck}</strong>
           </div>
           <div className="vital-stat">
-            <span>魔法</span>
+            <span>{term.magicPoints || '魔法'}</span>
             <strong className="tabular">
               {vitals.mp}/{vitals.mpMax}
             </strong>
           </div>
         </div>
+
+        {sidebarBadgePills.length > 0 && (
+          <div className="vitals-ruleset-badges">
+            {sidebarBadgePills.map((pill, idx) => (
+              <span key={idx} className="vitals-ruleset-pill">
+                {pill}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="vitals-sheet-link">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>

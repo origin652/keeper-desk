@@ -45,6 +45,12 @@ from app.novel_generator import (
     save_generated_novel,
 )
 from app.stealth_filter import sanitize_leaked_thought_text
+from app.ruleset_manager import (
+    BUILTIN_COC7E_ID,
+    RulesetManager,
+    apply_ruleset_sheet_overrides,
+    safe_eval_condition,
+)
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
 from mcp_server.archives import (
@@ -86,6 +92,10 @@ def _resolve_data_dir() -> Path:
 
 DATA_DIR = _resolve_data_dir()
 campaign_mgr = CampaignManager(_PROJECT_ROOT, data_dir=DATA_DIR)
+ruleset_mgr = RulesetManager(
+    builtin_root=campaign_mgr.backend_root / "templates" / "rulesets",
+    data_dir=DATA_DIR,
+)
 RUNTIME_CONFIG_PATH = campaign_mgr.campaigns_root / "runtime_config.json"
 
 
@@ -310,6 +320,14 @@ def _build_style_anchor(
     if str(meta.get("difficultyMode") or "classic") == "beginner":
         extra_clauses.append(
             "8) 新手友好模式（张力不减 · 宽容容错）：保持完整的克苏鲁悬疑、立场冲突与时间压迫，绝不削弱故事矛盾；但在规则上提供缓冲：① 关闭无预警一击即死，致命重击优先转为重伤濒死/昏迷被俘/同行抢救（付出丢装备、留伤疤或局势恶化的真实代价换一线生机）；② 高致命风险动作前把环境危险征兆写得更清晰一分，失败推演优先添麻烦/耗时/轻伤而非卡死主线；③ 掉 SAN 取刻度温和端；④ 玩家一时卡壳时，允许在场友方 NPC 更自然地用符合人设的口吻顺嘴提醒关键疑点（绝不列 1/2/3 菜单或替玩家做决定）。"
+        )
+    if str(meta.get("rulesetId") or BUILTIN_COC7E_ID) != BUILTIN_COC7E_ID:
+        extra_clauses.append(
+            f"9) 扩展规则包生效（{meta.get('rulesetName') or meta.get('rulesetId')}）：严格遵守本规则包的世界观、种族/特质、技能与法术规则，不确定数值时先调 `query_ruleset_kb` 核实；更新扩展角色卡字段用 `update_investigator_ruleset_data`。"
+        )
+    if meta.get("tutorialMode"):
+        extra_clauses.append(
+            "10) 新手引导教学短团纪律：每个规则概念只详细解释一次（不重复唠叨）；第一次触发技能检定时必须讲透「为什么触发检定 + 常见触发检定的场合 + 成功等级」；结团前确保覆盖短模组教学清单全部核心机制（含至少一次暗骰、SC 理智、孤注一掷/烧幸运与低风险冲突），绝不漏讲就草草结束。"
         )
     if presence_note:
         extra_clauses.append(presence_note)
@@ -954,11 +972,22 @@ async def _run_kp_turn(
                 recap_text = "\n".join(recap_lines)
                 encounters_block = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
                 encounters_section = f"\n\n{encounters_block}" if encounters_block else ""
+                rs_id = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+                rs_snap = db.get_kv("ruleset_snapshot", None)
+                rs_phase = "chargen" if meta.get("status") == "chargen" else "play"
+                rs_overlay = ruleset_mgr.compile_prompt_overlay(
+                    rs_id,
+                    snapshot=rs_snap,
+                    era_id=str(meta.get("rulesetEraId") or ""),
+                    tutorial_mode=bool(meta.get("tutorialMode")),
+                    phase=rs_phase,
+                )
+                rs_section = f"\n\n{rs_overlay}" if rs_overlay else ""
                 effective_prompt = (
                     "[系统读档续接：这是一个新启动的会话。请先阅读最新的 `.agents/skills/coc7-kp/SKILL.md`，"
                     "并调用 `read_kp_memo`（含瘦名册与已见面关键人物交谈脉络）、`get_investigator_sheet` 与 `list_handouts` 恢复暗仓真值与角色状态；切勿调用 `run_command` 等终端命令；"
                     "核心角色由独立会话自管记忆，互动或暗部同步时直接调用 `consult_core_npc(npc_id, ...)` 即可——但给已见过调查员的核心角色写 `scene_observation` 时，严禁把调查员误写成陌生人。]"
-                    f"{encounters_section}\n\n"
+                    f"{rs_section}{encounters_section}\n\n"
                     f"最近现场记录（供无缝衔接）：\n{recap_text}\n\n"
                     f"{prompt}"
                 )
@@ -1341,10 +1370,16 @@ class CreateCampaignReq(BaseModel):
     difficultyMode: str = "classic"  # 'classic' | 'beginner'
     archiveRegion: str = "any"       # 'any' | 'random' | 'us' | 'eu' | 'cn'
     kpDirective: str = ""            # Optional freeform global KP directive (persists entire campaign)
-    moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free' | 'cnmods'
+    moduleOrigin: str = "original"   # 'original' | 'upload' | 'online_free' | 'cnmods' | 'ruleset_bundled' | 'ruleset_remote' | 'tutorial'
     moduleMode: str = "reskin"       # 'faithful' | 'reskin' | 'evolve'
     stagedModuleToken: str = ""      # Server-side token returned by /api/modules/extract
     cnmodsKeyId: int | None = None   # Optional specific CoC module keyId chosen from CNMods search
+    rulesetId: str = BUILTIN_COC7E_ID
+    rulesetEraId: str = ""
+    tutorialMode: bool = False
+    rulesetScenarioFile: str = ""
+    rulesetRemoteModuleUrl: str = ""
+    rulesetRemoteModuleTitle: str = ""
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
@@ -1490,7 +1525,10 @@ async def update_campaign_directive(campaign_id: str, req: UpdateDirectiveReq):
 async def update_campaign_difficulty(campaign_id: str, req: UpdateDifficultyReq):
     """Switch this campaign between 'classic' (Classic CoC 7e) and 'beginner' (Beginner-friendly tension) at any time."""
     db = campaign_mgr.get_db(campaign_id)
+    cur_meta = db.get_meta()
     mode = "beginner" if req.difficultyMode == "beginner" else "classic"
+    if cur_meta.get("tutorialMode") and mode != "beginner":
+        raise HTTPException(status_code=400, detail="新手引导模式已锁定为「新手友好」难度，无法切换")
     meta = db.update_meta({"difficultyMode": mode})
     await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
@@ -1562,6 +1600,11 @@ async def get_campaign(campaign_id: str):
         "size": handle.context_size if handle else 1048576,
     }
     snap["undoStatus"] = _public_undo_status(campaign_id, campaign_mgr.get_db(campaign_id))
+    meta_obj = snap.get("meta") or {}
+    rid = str(meta_obj.get("rulesetId") or BUILTIN_COC7E_ID)
+    rs_manifest = ruleset_mgr.get_manifest(rid, snapshot=snap.get("rulesetSnapshot"))
+    if rs_manifest:
+        snap["rulesetManifest"] = rs_manifest
     pending_dl = _pending_module_downloads.get(campaign_id)
     if pending_dl and pending_dl.get("prompt"):
         snap["pendingDownload"] = pending_dl["prompt"]
@@ -1812,8 +1855,81 @@ async def _run_prequel_background(
     try:
         db = campaign_mgr.get_db(campaign_id)
         cdir = campaign_mgr.campaign_dir(campaign_id)
-        origin = module_origin if module_origin in {"original", "upload", "online_free", "cnmods"} else "original"
+        meta = db.get_meta()
+        rs_id = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+        rs_era_id = str(meta.get("rulesetEraId") or "")
+        rs_snap = db.get_kv("ruleset_snapshot", None)
+        tutorial_mode = bool(meta.get("tutorialMode"))
+        origin = (
+            module_origin
+            if module_origin in {"original", "upload", "online_free", "cnmods", "ruleset_bundled", "ruleset_remote", "tutorial"}
+            else "original"
+        )
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
+
+        # FAST TUTORIAL MODE BOOT: skip random prequel evolution & history dedup, jump straight into guided chargen!
+        if tutorial_mode:
+            meta = db.update_meta({"status": "chargen", "difficultyMode": "beginner"})
+            fresh_handle = await _ensure_campaign_session(campaign_id)
+            if kp_model:
+                try:
+                    await acp_mgr.set_config_option(campaign_id, "model", kp_model)
+                except Exception:
+                    pass
+            if kp_thought_level:
+                try:
+                    await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
+                except Exception:
+                    pass
+            fresh_handle.is_fresh_session = False
+
+            tut_overlay = ruleset_mgr.compile_prompt_overlay(
+                rs_id,
+                snapshot=rs_snap,
+                era_id=rs_era_id,
+                tutorial_mode=True,
+                phase="chargen",
+            )
+            briefing_prompt = (
+                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`。\n\n"
+                f"{tut_overlay}\n\n"
+                "现在请作为友善耐心的教学守秘人，向首次体验本规则的新手玩家发出**引导开场白 + 分步车卡第 1 步**：\n"
+                "1. 用简洁温暖的语气介绍本教学短团的舞台与目标（告知本局已锁定为教学新手模式、禁止导入外部表格、每个规则概念出现时只会精讲一次）；\n"
+                "2. 不要一次性把所有属性和技能全甩出来，只推进**车卡第 1 步**（例如请玩家挑选身份/职业，扩展规则包先介绍可选种族与职业特色），并给出清晰易选的推荐选项；\n"
+                "3. 严禁剧透暗仓真相。"
+            )
+            briefing_text = await acp_mgr.send_prompt(
+                fresh_handle, briefing_prompt, suppress_stream=True, timeout=300
+            )
+            divider = {
+                "id": f"div-tut-{uuid.uuid4().hex[:6]}",
+                "type": "system_divider",
+                "label": f"新手引导模式已就绪 · {meta.get('title', '教学短团')}",
+            }
+            db.append_stream_entry(divider)
+            meta = db.get_meta()
+            brief_entry = {
+                "id": f"kp-tut-brief-{uuid.uuid4().hex[:8]}",
+                "type": "kp_narration",
+                "timestamp": "新手引导",
+                "sceneTag": meta.get("title", "新手引导"),
+                "content": briefing_text or "欢迎进入新手引导模式！接下来我会一步步带你完成车卡，并在实战中逐项讲解核心规则。我们先从你的角色身份开始吧！",
+            }
+            db.append_stream_entry(brief_entry)
+            await hub.broadcast(
+                campaign_id,
+                "prequel_complete",
+                {
+                    "meta": meta,
+                    "entries": [divider, brief_entry],
+                    "models": {
+                        "availableModels": fresh_handle.available_models,
+                        "currentModelId": fresh_handle.current_model_id,
+                    },
+                },
+            )
+            sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
+            return
 
         # If drawing from CNMods (魔都 TRPG, CoC-only) or zero-key overseas free CoC pool
         if origin == "cnmods":
@@ -2011,6 +2127,17 @@ async def _run_prequel_background(
                 "全部落盘完成后，只回复“前传归档完成”即可。"
             )
 
+        # Inject ruleset overlay (extension rules, era profile, realEvent adapt instructions, KB/Wiki hints)
+        prequel_rs_overlay = ruleset_mgr.compile_prompt_overlay(
+            rs_id,
+            snapshot=rs_snap,
+            era_id=rs_era_id,
+            tutorial_mode=False,
+            phase="prequel",
+        )
+        if prequel_rs_overlay:
+            prequel_prompt = f"{prequel_prompt}\n\n---\n{prequel_rs_overlay}"
+
         # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
         # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
         await acp_mgr.send_prompt(
@@ -2051,10 +2178,18 @@ async def _run_prequel_background(
             if str(meta.get("difficultyMode") or "classic") == "beginner"
             else ""
         )
+        chargen_rs_overlay = ruleset_mgr.compile_prompt_overlay(
+            rs_id,
+            snapshot=rs_snap,
+            era_id=rs_era_id,
+            tutorial_mode=False,
+            phase="chargen",
+        )
+        chargen_rs_note = f"\n\n{chargen_rs_overlay}\n" if chargen_rs_overlay else ""
         briefing_prompt = (
             "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 并调用 `read_kp_memo` 恢复本局已落盘的前传真相、现场现状与核心角色名册。\n"
             "注意：不要重新演化，也绝对不要剧透暗仓里的任何真相或幕后人物阴谋。"
-            f"{brief_dir_note}{beginner_brief_note}\n"
+            f"{brief_dir_note}{beginner_brief_note}{chargen_rs_note}\n"
             "现在请直接向刚入局的玩家输出：\n"
             "1. 一段克制平实、有真实年代质感的无剧透开局背景简报（时代、地点、气候与把调查员卷入其中的自然契机）；\n"
             "2. 结合本局表层舞台与开局处境，给出简短无剧透的【车卡参考与入局边界】：若本局开局处境对调查员的在场身份前提、随身携带范围或外部联络存在客观限制，务必在车卡前如实说清（导入老卡时说明暂不便随身的大件可先归入「存放他处」），无特殊限制则简略带过；顺带提供若干贴合表层舞台的职业方向软建议（不锁死，亦完全欢迎自由车卡或导入已有 `.xlsx` 车卡）；\n"
@@ -2110,21 +2245,77 @@ async def _run_prequel_background(
 
 @app.post("/api/campaigns")
 async def create_campaign(req: CreateCampaignReq):
-    origin = req.moduleOrigin if req.moduleOrigin in {"original", "upload", "online_free", "cnmods"} else "original"
+    rs_id = str(req.rulesetId or BUILTIN_COC7E_ID).strip() or BUILTIN_COC7E_ID
+    rs_manifest = ruleset_mgr.get_manifest(rs_id)
+    if not rs_manifest:
+        raise HTTPException(status_code=404, detail=f"未找到指定规则包：{rs_id}")
+    rs_snapshot = ruleset_mgr.build_campaign_ruleset_snapshot(rs_id)
+
+    tutorial_mode = bool(req.tutorialMode)
+    if tutorial_mode and not (rs_manifest.get("tutorial") or {}).get("enabled"):
+        raise HTTPException(status_code=400, detail=f"规则包「{rs_manifest.get('name')}」尚未配置新手引导短模组")
+
+    origin = (
+        "tutorial"
+        if tutorial_mode
+        else (
+            req.moduleOrigin
+            if req.moduleOrigin in {"original", "upload", "online_free", "cnmods", "ruleset_bundled", "ruleset_remote"}
+            else "original"
+        )
+    )
     m_mode = req.moduleMode if req.moduleMode in {"faithful", "reskin", "evolve"} else "reskin"
     src_title = ""
     src_text = ""
     src_key = ""
-    if origin == "upload":
+    if not tutorial_mode and origin == "upload":
         staged = _staged_modules.pop(req.stagedModuleToken.strip(), None)
         if not staged:
             raise HTTPException(status_code=400, detail="请先上传并解析本地模组文件（或重新上传后再建团）")
         src_title = str(staged.get("title") or "")
         src_text = str(staged.get("text") or "")
         src_key = f"upload:{staged.get('fileName') or src_title}"
+    elif not tutorial_mode and origin == "ruleset_bundled":
+        if not req.rulesetScenarioFile.strip():
+            raise HTTPException(status_code=400, detail="请选择规则包内置剧本文件")
+        try:
+            fname, raw_bytes = ruleset_mgr.read_bundled_scenario(rs_id, req.rulesetScenarioFile.strip())
+            src_text = await asyncio.to_thread(extract_module_file_text, raw_bytes, fname, 80000)
+            src_title = Path(fname).stem
+            src_key = f"ruleset_bundled:{rs_id}:{fname}"
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"读取规则包内置剧本失败：{exc}")
+    elif not tutorial_mode and origin == "ruleset_remote":
+        if not req.rulesetRemoteModuleUrl.strip():
+            raise HTTPException(status_code=400, detail="请先选择远端模组")
+        if not ruleset_mgr.has_external_consent(rs_id, rs_manifest):
+            raise HTTPException(status_code=403, detail="请先同意该规则包访问外部来源域名")
+        import httpx as _httpx
+        from app.ruleset_manager import extract_public_https_domain
 
-    effective_use_real = False if (origin != "original" and m_mode == "faithful") else req.useRealEventSearch
-    effective_use_sparks = False if (origin != "original" and m_mode == "faithful") else req.useScifiSparks
+        try:
+            extract_public_https_domain(req.rulesetRemoteModuleUrl.strip())
+            proxy = resolve_archive_proxy(campaign_mgr.history_file)
+            client_kw: dict[str, Any] = {"timeout": _httpx.Timeout(25.0, connect=10.0), "follow_redirects": True, "trust_env": False}
+            if proxy:
+                client_kw["proxy"] = proxy
+            async with _httpx.AsyncClient(**client_kw) as client:
+                dl_res = await client.get(req.rulesetRemoteModuleUrl.strip())
+                dl_res.raise_for_status()
+                dl_name = Path(req.rulesetRemoteModuleUrl.split("?")[0]).name or "remote_module.txt"
+                src_text = await asyncio.to_thread(extract_module_file_text, dl_res.content, dl_name, 80000)
+            src_title = req.rulesetRemoteModuleTitle.strip() or Path(dl_name).stem
+            src_key = f"ruleset_remote:{rs_id}:{src_title}"
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"拉取远端规则包模组失败：{exc}")
+
+    real_event_mode = str((rs_manifest.get("worldgen") or {}).get("realEventMode") or "direct")
+    if tutorial_mode or real_event_mode == "disabled":
+        effective_use_real = False
+    else:
+        effective_use_real = False if (origin != "original" and m_mode == "faithful") else req.useRealEventSearch
+    effective_use_sparks = False if (tutorial_mode or (origin != "original" and m_mode == "faithful")) else req.useScifiSparks
+    effective_diff = "beginner" if tutorial_mode else req.difficultyMode
 
     meta = campaign_mgr.create_campaign(
         preference=req.preference,
@@ -2132,16 +2323,22 @@ async def create_campaign(req: CreateCampaignReq):
         kp_model=req.kpModel,
         kp_thought_level=req.kpThoughtLevel,
         npc_model_tier=req.npcModelTier,
-        campaign_scope=req.campaignScope,
+        campaign_scope="short" if tutorial_mode else req.campaignScope,
         archive_region=req.archiveRegion,
         use_scifi_sparks=effective_use_sparks,
         kp_directive=req.kpDirective,
         module_origin=origin,
-        module_mode=m_mode if origin != "original" else "",
+        module_mode=m_mode if origin not in ("original", "tutorial") else "",
         source_module_title=src_title,
         source_module_text=src_text,
         source_module_key=src_key,
-        difficulty_mode=req.difficultyMode,
+        difficulty_mode=effective_diff,
+        ruleset_id=rs_id,
+        ruleset_name=str(rs_manifest.get("name") or rs_id),
+        ruleset_short_name=str(rs_manifest.get("shortName") or rs_manifest.get("name") or rs_id),
+        ruleset_era_id=req.rulesetEraId.strip(),
+        tutorial_mode=tutorial_mode,
+        ruleset_snapshot=rs_snapshot,
     )
     asyncio.create_task(
         _run_prequel_background(
@@ -2151,7 +2348,7 @@ async def create_campaign(req: CreateCampaignReq):
             req.kpModel,
             req.kpThoughtLevel,
             req.npcModelTier,
-            req.campaignScope,
+            "short" if tutorial_mode else req.campaignScope,
             req.archiveRegion,
             effective_use_sparks,
             req.kpDirective,
@@ -2599,6 +2796,10 @@ async def roll_san_loss_die(campaign_id: str, roll_id: str):
 
 class DiceCommitReq(BaseModel):
     spendLuck: bool = False
+    modifierId: str = ""
+
+
+_OUTCOME_LADDER = ["fumble", "fail", "regular", "hard", "extreme", "critical"]
 
 
 @app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/commit")
@@ -2617,12 +2818,36 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
 
     outcome = preview["outcome"]
     luck_spent = 0
+    modifier_note = ""
     if req.spendLuck and preview.get("luckCost"):
         cost = int(preview["luckCost"])
         if cost <= int(vitals["luck"]):
             vitals["luck"] = int(vitals["luck"]) - cost
             luck_spent = cost
             outcome = request.get("difficulty", "regular")
+
+    # Declarative ruleset rollModifier (e.g. upgrade_success_level with 24h cooldown)
+    if req.modifierId.strip() and not luck_spent:
+        meta_cur = db.get_meta()
+        rid = str(meta_cur.get("rulesetId") or BUILTIN_COC7E_ID)
+        manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
+        mods = ((manifest or {}).get("mechanics") or {}).get("rollModifiers") or []
+        chosen_mod = next((m for m in mods if isinstance(m, dict) and m.get("id") == req.modifierId.strip()), None)
+        if chosen_mod and chosen_mod.get("effect") == "upgrade_success_level":
+            max_out = str(chosen_mod.get("maxOutcome") or "extreme")
+            if outcome in _OUTCOME_LADDER and max_out in _OUTCOME_LADDER:
+                cur_idx = _OUTCOME_LADDER.index(outcome)
+                max_idx = _OUTCOME_LADDER.index(max_out)
+                if cur_idx < max_idx:
+                    outcome = _OUTCOME_LADDER[cur_idx + 1]
+                    modifier_note = f"发动「{chosen_mod.get('label', chosen_mod['id'])}」将结果提升为 {outcome}"
+                    rs_data = dict(sheet.get("rulesetData") or {})
+                    cools = dict(rs_data.get("cooldowns") or {})
+                    cd_h = int(chosen_mod.get("cooldownGameHours") or 0)
+                    if cd_h > 0:
+                        cools[chosen_mod["id"]] = f"已使用（冷却 {cd_h}h · {meta_cur.get('inGameTime', '')}）"
+                    rs_data["cooldowns"] = cools
+                    sheet["rulesetData"] = rs_data
 
     san_lost = None
     madness_triggered = None
@@ -2659,6 +2884,8 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     summary_parts = []
     if luck_spent:
         summary_parts.append(f"消耗 {luck_spent} 点幸运改为成功")
+    if modifier_note:
+        summary_parts.append(modifier_note)
     if san_lost is not None:
         summary_parts.append(f"损失 {san_lost} 点 SAN")
     if preview.get("combatChoice"):
@@ -2699,6 +2926,8 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     )
     if luck_spent:
         kp_report += f"（玩家消耗了 {luck_spent} 点幸运，剩余幸运 {vitals['luck']}）"
+    if modifier_note:
+        kp_report += f"（{modifier_note}）"
     if san_lost is not None:
         kp_report += f"（损失 {san_lost} 点 SAN，当前 SAN {vitals['san']}）"
     if madness_triggered:
@@ -2717,6 +2946,14 @@ async def request_push_roll(campaign_id: str, roll_id: str):
     preview = db.get_kv(f"roll_preview:{roll_id}")
     if not pending or not preview:
         raise HTTPException(status_code=404, detail="未找到检定记录")
+
+    meta_cur = db.get_meta()
+    rid = str(meta_cur.get("rulesetId") or BUILTIN_COC7E_ID)
+    manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
+    no_push = set(((manifest or {}).get("mechanics") or {}).get("noPushSkills") or [])
+    sk_name = str(preview.get("skillName") or "")
+    if sk_name in no_push:
+        raise HTTPException(status_code=400, detail=f"规则限制：技能「{sk_name}」不可孤注一掷")
 
     db.resolve_pending_roll(roll_id, "skipped")
     updated = db.update_stream_entry(
@@ -3752,6 +3989,9 @@ class LinkInvestigatorReq(BaseModel):
 @app.post("/api/campaigns/{campaign_id}/link-investigator")
 async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq):
     """Copy an existing campaign's investigator `.xlsx` into this campaign and ask KP to review suitability."""
+    target_db = campaign_mgr.get_db(campaign_id)
+    if target_db.get_meta().get("tutorialMode"):
+        raise HTTPException(status_code=400, detail="新手引导模式禁止关联已有车卡，请跟随守秘人一步步完成建卡")
     source_id = req.sourceCampaignId.strip()
     if not source_id or source_id == campaign_id:
         raise HTTPException(status_code=400, detail="请选择其他存档中的已有调查员车卡")
@@ -3799,6 +4039,9 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
 
 @app.post("/api/campaigns/{campaign_id}/import-excel")
 async def import_excel_sheet(campaign_id: str, file: UploadFile = File(...)):
+    db_check = campaign_mgr.get_db(campaign_id)
+    if db_check.get_meta().get("tutorialMode"):
+        raise HTTPException(status_code=400, detail="新手引导模式禁止上传外部 Excel 车卡，请跟随守秘人一步步完成建卡")
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 CoC 车卡文件")
     cdir = campaign_mgr.campaign_dir(campaign_id)
@@ -4268,7 +4511,155 @@ async def mcp_keeper_http(campaign_id: str, request: Request):
         campaign_dir=cdir,
         history_file=campaign_mgr.history_file,
         bridge_url=BRIDGE_EVENT_URL,
+        ruleset_mgr=ruleset_mgr,
     )
+
+
+# =========================================================================
+# Declarative Ruleset Pack Management, Local FTS5 KB & Campaign State
+# =========================================================================
+
+
+@app.get("/api/rulesets")
+async def list_rulesets():
+    return {"rulesets": ruleset_mgr.list_rulesets()}
+
+
+@app.get("/api/rulesets/{ruleset_id}")
+async def get_ruleset_detail(ruleset_id: str):
+    m = ruleset_mgr.get_manifest(ruleset_id)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"未找到规则包：{ruleset_id}")
+    return {"ruleset": m}
+
+
+@app.post("/api/rulesets/import")
+async def import_ruleset_pack(file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="请上传 .zip 格式的规则包")
+    data = await file.read()
+    if len(data) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="规则包文件不能超过 30 MB")
+    try:
+        installed = await asyncio.to_thread(ruleset_mgr.import_ruleset_zip, data)
+        return {"ok": True, "ruleset": installed, "rulesets": ruleset_mgr.list_rulesets()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/rulesets/{ruleset_id}")
+async def delete_ruleset_pack(ruleset_id: str):
+    try:
+        res = ruleset_mgr.delete_ruleset(ruleset_id)
+        return {**res, "rulesets": ruleset_mgr.list_rulesets()}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/rulesets/{ruleset_id}/consent")
+async def consent_ruleset_external(ruleset_id: str):
+    try:
+        res = ruleset_mgr.grant_external_consent(ruleset_id)
+        return {**res, "ruleset": ruleset_mgr.get_manifest(ruleset_id), "rulesets": ruleset_mgr.list_rulesets()}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/rulesets/{ruleset_id}/kb")
+async def query_ruleset_knowledge_base(
+    ruleset_id: str,
+    q: str = "",
+    category: str = "",
+    limit: int = 12,
+    campaignId: str = "",
+):
+    snap = None
+    if campaignId.strip():
+        try:
+            snap = campaign_mgr.get_db(campaignId.strip()).get_kv("ruleset_snapshot", None)
+        except Exception:
+            snap = None
+    items = ruleset_mgr.query_kb(ruleset_id, q, category=category, limit=limit, snapshot=snap)
+    return {"rulesetId": ruleset_id, "query": q, "category": category, "items": items}
+
+
+@app.get("/api/rulesets/{ruleset_id}/scenarios")
+async def list_ruleset_bundled_scenarios(ruleset_id: str):
+    return {"rulesetId": ruleset_id, "scenarios": ruleset_mgr.list_bundled_scenarios(ruleset_id)}
+
+
+@app.get("/api/rulesets/{ruleset_id}/remote-modules/{source_id}")
+async def search_ruleset_remote_modules(ruleset_id: str, source_id: str, q: str = ""):
+    proxy = resolve_archive_proxy(campaign_mgr.history_file)
+    try:
+        return await ruleset_mgr.search_remote_module_source(ruleset_id, source_id, query=q, proxy_url=proxy)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class UpdateCampaignRulesetStateReq(BaseModel):
+    sectionId: str = ""
+    sectionValue: Any = None
+    identityPatch: dict[str, Any] | None = None
+    castAbility: dict[str, Any] | None = None  # { name, cost, useHpFallback?: bool }
+
+
+@app.put("/api/campaigns/{campaign_id}/ruleset-state")
+async def update_campaign_ruleset_state(campaign_id: str, req: UpdateCampaignRulesetStateReq):
+    """Update player-interactive ruleset state (status mode toggle, composed abilities/spells, or casting resource spend)."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    sheet = db.get_kv("investigator_sheet")
+    if not sheet:
+        raise HTTPException(status_code=404, detail="未找到角色卡")
+
+    rs_data = dict(sheet.get("rulesetData") or {})
+    rs_data.setdefault("identity", {})
+    rs_data.setdefault("extraResources", {})
+    rs_data.setdefault("sections", {})
+    rs_data.setdefault("cooldowns", {})
+
+    if isinstance(req.identityPatch, dict):
+        rs_data["identity"] = {**rs_data["identity"], **req.identityPatch}
+    if req.sectionId.strip():
+        rs_data["sections"] = {**rs_data["sections"], req.sectionId.strip(): req.sectionValue}
+
+    cast_note = ""
+    if isinstance(req.castAbility, dict):
+        cost = max(0, int(req.castAbility.get("cost") or 0))
+        ab_name = str(req.castAbility.get("name") or "能力").strip()
+        use_hp = bool(req.castAbility.get("useHpFallback"))
+        vitals = sheet.get("vitals") or {}
+        cur_mp = int(vitals.get("mp", 0) or 0)
+        cur_hp = int(vitals.get("hp", 0) or 0)
+        if not use_hp:
+            if cost > cur_mp:
+                raise HTTPException(status_code=400, detail=f"当前魔法值不足（需要 {cost}，剩余 {cur_mp}）")
+            vitals["mp"] = cur_mp - cost
+            cast_note = f"发动「{ab_name}」（消耗 {cost} 点 MP，剩余 {vitals['mp']}）"
+        else:
+            if cost >= cur_hp:
+                raise HTTPException(status_code=400, detail=f"当前体力不足以血代蓝（需要 {cost}，剩余 {cur_hp}）")
+            vitals["hp"] = cur_hp - cost
+            cast_note = f"奋力一搏发动「{ab_name}」（消耗 {cost} 点体力，剩余 {vitals['hp']}）"
+        sheet["vitals"] = vitals
+
+    sheet["rulesetData"] = rs_data
+    rid = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
+    if manifest:
+        sheet = apply_ruleset_sheet_overrides(sheet, manifest)
+
+    db.set_kv("investigator_sheet", sheet)
+    await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+    return {"ok": True, "investigator": sheet, "note": cast_note}
 
 
 @app.get("/mcp/keeper/{campaign_id}")

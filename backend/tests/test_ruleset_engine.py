@@ -1,0 +1,249 @@
+"""Comprehensive tests for the declarative Ruleset Pack Engine, FTS5 KB, Tutorial Locks & Excel Mapping."""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import openpyxl
+import pytest
+
+from app.campaign_manager import CampaignManager
+from app.ruleset_manager import (
+    BUILTIN_COC7E_ID,
+    RulesetManager,
+    apply_ruleset_sheet_overrides,
+    extract_public_https_domain,
+    safe_eval_condition,
+    safe_eval_expr,
+)
+from mcp_server import server as keeper_mcp
+from mcp_server.excel_sheet import read_mapped_excel_to_state
+
+
+def _make_zip(files: dict[str, str | bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content.encode("utf-8") if isinstance(content, str) else content)
+    return buf.getvalue()
+
+
+def test_builtin_coc7e_locked_and_external_zip_security(tmp_path: Path):
+    proj_root = Path(__file__).resolve().parents[2]
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+
+    packs = rm.list_rulesets()
+    assert len(packs) == 1
+    coc = packs[0]
+    assert coc["id"] == BUILTIN_COC7E_ID
+    assert coc["builtin"] is True
+    assert coc["locked"] is True
+    assert coc["tutorial"]["enabled"] is True
+
+    # Built-in coc7e cannot be deleted
+    with pytest.raises(PermissionError):
+        rm.delete_ruleset(BUILTIN_COC7E_ID)
+
+    # Reject executable scripts inside uploaded ruleset zip
+    evil_zip = _make_zip(
+        {
+            "bad/manifest.json": json.dumps({"id": "bad_pack", "name": "Bad", "version": "1.0.0"}),
+            "bad/exploit.py": "import os; os.system('echo hi')",
+        }
+    )
+    with pytest.raises(ValueError, match="可执行脚本"):
+        rm.import_ruleset_zip(evil_zip)
+
+    # Reject SSRF localhost URLs
+    with pytest.raises(ValueError, match="内网|本机"):
+        extract_public_https_domain("https://127.0.0.1/api.php")
+    with pytest.raises(ValueError, match="HTTPS"):
+        extract_public_https_domain("http://example.org/api.php")
+
+    # Reject overwriting builtin coc7e
+    overwrite_zip = _make_zip(
+        {"manifest.json": json.dumps({"id": "coc7e", "name": "Fake", "version": "9.9.9"})}
+    )
+    with pytest.raises(ValueError, match="coc7e"):
+        rm.import_ruleset_zip(overwrite_zip)
+
+
+def test_external_ruleset_import_fts5_kb_snapshot_and_formulas(tmp_path: Path):
+    proj_root = Path(__file__).resolve().parents[2]
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+
+    manifest = {
+        "schemaVersion": 1,
+        "id": "arcane_test",
+        "name": "奥秘测试规则包",
+        "shortName": "奥秘测试",
+        "version": "1.0.0",
+        "extends": "coc7e",
+        "prompts": {"rules": "prompts/rules.md"},
+        "knowledge": {
+            "dir": "knowledge",
+            "categories": [
+                {"id": "species", "label": "血脉"},
+                {"id": "spells", "label": "符文法术"},
+            ],
+        },
+        "worldgen": {
+            "realEventMode": "adapt_to_setting",
+            "wikiSources": [
+                {
+                    "id": "demo_wiki",
+                    "name": "示例百科",
+                    "type": "mediawiki",
+                    "apiUrl": "https://en.wikipedia.org/w/api.php",
+                }
+            ],
+        },
+        "sheet": {
+            "identityFields": [{"key": "lineage", "label": "血脉", "options": ["秘术师", "翼行者"]}],
+            "skillPatches": {
+                "rename": {"人类学": "异界行为学"},
+                "add": [
+                    {"name": "御风", "base": 0, "baseFormula": "DEX", "when": "identity.lineage == '翼行者'"},
+                    {"name": "符文技艺", "base": 5, "when": "identity.lineage == '秘术师'"},
+                ],
+            },
+            "derivedOverrides": [
+                {"target": "maxMp", "formula": "floor(skill['符文技艺'] / 5)", "when": "identity.lineage == '秘术师'"}
+            ],
+            "extraResources": [
+                {"key": "runeSlots", "label": "符文槽", "formula": "floor(skill['符文技艺'] / 20)", "when": "identity.lineage == '秘术师'"}
+            ],
+            "customSections": [
+                {"id": "traits", "title": "印记", "kind": "traits"},
+                {"id": "spells", "title": "符文", "kind": "abilities"},
+            ],
+        },
+    }
+
+    zbytes = _make_zip(
+        {
+            "arcane_test/manifest.json": json.dumps(manifest, ensure_ascii=False),
+            "arcane_test/prompts/rules.md": "# 奥秘核心规则\n符文施法消耗魔力值。",
+            "arcane_test/knowledge/species.json": json.dumps(
+                [{"name": "秘术师", "category": "species", "content": "秘术师可使用符文构筑术。"}],
+                ensure_ascii=False,
+            ),
+            "arcane_test/knowledge/lore.md": "## 苍穹浮岛\n漂浮于云海之上的古老学院。\n## 幽暗地窟\n埋藏失落遗物的地下迷宫。",
+        }
+    )
+
+    installed = rm.import_ruleset_zip(zbytes)
+    assert installed["id"] == "arcane_test"
+    assert installed["hasKnowledgeBase"] is True
+    assert installed["externalConsentGranted"] is False
+
+    # Grant external domain consent
+    rm.grant_external_consent("arcane_test")
+    assert rm.has_external_consent("arcane_test") is True
+
+    # Query FTS5 knowledge base
+    hits = rm.query_kb("arcane_test", "苍穹浮岛")
+    assert any("苍穹浮岛" in h["title"] for h in hits)
+    sp_hits = rm.query_kb("arcane_test", "符文", category="species")
+    assert len(sp_hits) == 1 and sp_hits[0]["title"] == "秘术师"
+
+    # Safe expression & derived formula overrides
+    base_sheet = {
+        "name": "测试者",
+        "age": 24,
+        "characteristics": {"STR": 50, "CON": 50, "SIZ": 55, "DEX": 70, "APP": 50, "INT": 60, "POW": 50, "EDU": 60},
+        "vitals": {"hp": 10, "hpMax": 10, "mp": 10, "mpMax": 10, "san": 50, "sanMax": 99, "luck": 50, "mov": 8},
+        "skills": [
+            {"name": "人类学", "category": "学术", "base": 1, "value": 10},
+            {"name": "符文技艺", "category": "学术", "base": 5, "value": 65},
+        ],
+        "rulesetData": {"identity": {"lineage": "秘术师"}, "extraResources": {}, "sections": {}, "cooldowns": {}},
+    }
+    assert safe_eval_condition("identity.lineage == '秘术师'", base_sheet) is True
+    assert safe_eval_expr("floor(skill['符文技艺'] / 5)", base_sheet) == 13
+
+    patched = apply_ruleset_sheet_overrides(base_sheet, installed)
+    skill_names = {s["name"] for s in patched["skills"]}
+    assert "异界行为学" in skill_names and "人类学" not in skill_names
+    assert patched["vitals"]["mpMax"] == 13
+    assert patched["rulesetData"]["extraResources"]["runeSlots"] == 3
+
+    # Build snapshot -> delete external pack -> verify cross-device R2 snapshot portability!
+    snap = rm.build_campaign_ruleset_snapshot("arcane_test")
+    rm.delete_ruleset("arcane_test")
+    assert len(rm.list_rulesets()) == 1
+
+    fallback_manifest = rm.get_manifest("arcane_test", snapshot=snap)
+    assert fallback_manifest is not None and fallback_manifest["id"] == "arcane_test"
+    fallback_kb = rm.query_kb("arcane_test", "苍穹浮岛", snapshot=snap)
+    assert any("苍穹浮岛" in h["title"] for h in fallback_kb)
+
+
+def test_tutorial_mode_one_time_hidden_roll_tip_and_custom_excel_mapping(tmp_path: Path):
+    proj_root = Path(__file__).resolve().parents[2]
+    cm = CampaignManager(proj_root, data_dir=tmp_path)
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+    snap = rm.build_campaign_ruleset_snapshot(BUILTIN_COC7E_ID)
+
+    meta = cm.create_campaign(
+        ruleset_id=BUILTIN_COC7E_ID,
+        tutorial_mode=True,
+        difficulty_mode="classic",  # Must be forced to beginner!
+        ruleset_snapshot=snap,
+    )
+    assert meta["tutorialMode"] is True
+    assert meta["difficultyMode"] == "beginner"
+
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+    db = cm.get_db(cid)
+
+    # First hidden_roll in tutorial mode emits ONE tutorial_rule_tip; second does NOT repeat!
+    with keeper_mcp.use_campaign_context(db, cdir, cm.history_file, bridge_url="", ruleset_mgr=rm):
+        r1 = keeper_mcp.hidden_roll("侦查", "regular")
+        r2 = keeper_mcp.hidden_roll("聆听", "regular")
+    assert r1["secret"] is True and r2["secret"] is True
+    tips = [e for e in db.list_stream_entries() if e.get("type") == "tutorial_rule_tip"]
+    assert len(tips) == 1
+    assert "暗骰" in tips[0]["content"]
+    assert str(r1["rolled"]) not in tips[0]["content"]  # Never leaks actual roll number!
+
+    # Custom Excel mapping test
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CustomSheet"
+    ws["C3"] = "云旅者"
+    ws["C4"] = "翼行者"
+    ws["C7"] = "探险家"
+    ws["F5"] = 22
+    ws["J3"] = 55
+    ws["K3"] = 10
+    ws["M3"] = 70
+    ws["P7"] = 65
+    ws["C20"] = "侦查"
+    ws["E20"] = 25
+    ws["I20"] = 68
+    ws["P87"] = "星罗盘"
+    xlsx_path = tmp_path / "custom_mapped.xlsx"
+    wb.save(xlsx_path)
+    wb.close()
+
+    mapping = {
+        "sheetName": "CustomSheet",
+        "basicCells": {"name": "C3", "occupation": "C7", "age": "F5"},
+        "identityCells": {"lineage": "C4"},
+        "characteristicCells": {"STR": {"base": "J3", "mod": "K3"}, "DEX": "M3"},
+        "vitalCells": {"luck": "P7"},
+        "skillRanges": [{"startRow": 20, "endRow": 20, "nameCol": "C", "baseCol": "E", "valueCol": "I"}],
+        "sectionRanges": {"traits": {"singleCell": "P87"}},
+    }
+    parsed = read_mapped_excel_to_state(xlsx_path, mapping)
+    assert parsed["name"] == "云旅者"
+    assert parsed["characteristics"]["STR"] == 65
+    assert parsed["characteristics"]["DEX"] == 70
+    assert parsed["rulesetData"]["identity"]["lineage"] == "翼行者"
+    assert parsed["rulesetData"]["sections"]["traits"][0]["name"] == "星罗盘"
+    assert any(s["name"] == "侦查" and s["value"] == 68 for s in parsed["skills"])

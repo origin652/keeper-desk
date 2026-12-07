@@ -12,13 +12,24 @@ import {
   Search,
   ExternalLink,
   ShieldAlert,
+  GraduationCap,
+  Layers,
+  Lock,
 } from 'lucide-react'
 import { api, type AcpAuthStatus, type CnmodsModuleItem } from '../services/api'
+import type { RulesetManifest } from '../types/trpg'
 
 export type CampaignScope = 'short' | 'standard' | 'long'
 export type DifficultyMode = 'classic' | 'beginner'
 export type ArchiveRegion = 'any' | 'random' | 'us' | 'eu' | 'cn'
-export type ModuleOrigin = 'original' | 'upload' | 'online_free' | 'cnmods'
+export type ModuleOrigin =
+  | 'original'
+  | 'upload'
+  | 'online_free'
+  | 'cnmods'
+  | 'ruleset_bundled'
+  | 'ruleset_remote'
+  | 'tutorial'
 export type ModuleMode = 'faithful' | 'reskin' | 'evolve'
 
 export interface NewCampaignOptions {
@@ -36,11 +47,20 @@ export interface NewCampaignOptions {
   kpModel: string
   kpThoughtLevel: string
   npcModelTier: string
+  rulesetId: string
+  rulesetEraId: string
+  tutorialMode: boolean
+  rulesetScenarioFile: string
+  rulesetRemoteModuleUrl: string
+  rulesetRemoteModuleTitle: string
 }
 
 interface NewCampaignModalProps {
   open: boolean
   acpStatus: AcpAuthStatus | null
+  rulesets: RulesetManifest[]
+  onOpenRulesetManager: () => void
+  onConsentRuleset: (rulesetId: string) => Promise<void> | void
   onClose: () => void
   onStart: (options: NewCampaignOptions) => void
 }
@@ -107,11 +127,33 @@ const MODULE_MODE_OPTS: Array<{ value: ModuleMode; label: string; desc: string }
 export function NewCampaignModal({
   open,
   acpStatus,
+  rulesets,
+  onOpenRulesetManager,
+  onConsentRuleset,
   onClose,
   onStart,
 }: NewCampaignModalProps) {
-  const [sourceTab, setSourceTab] = useState<'original' | 'module'>('original')
-  const [moduleSource, setModuleSource] = useState<'cnmods' | 'online_free' | 'upload'>('online_free')
+  const [selectedRulesetId, setSelectedRulesetId] = useState('coc7e')
+  const [rulesetEraId, setRulesetEraId] = useState('')
+  const [bundledScenarios, setBundledScenarios] = useState<
+    Array<{ fileName: string; title: string; sizeBytes: number; preview: string }>
+  >([])
+  const [selectedBundledFile, setSelectedBundledFile] = useState('')
+  const [selectedRemoteSourceId, setSelectedRemoteSourceId] = useState('')
+  const [remoteQuery, setRemoteQuery] = useState('')
+  const [remoteItems, setRemoteItems] = useState<
+    Array<{ id: string; title: string; summary: string; era: string; downloadUrl: string }>
+  >([])
+  const [remoteLoading, setRemoteLoading] = useState(false)
+  const [selectedRemoteItem, setSelectedRemoteItem] = useState<{
+    title: string
+    downloadUrl: string
+  } | null>(null)
+
+  const [sourceTab, setSourceTab] = useState<'original' | 'module' | 'tutorial'>('original')
+  const [moduleSource, setModuleSource] = useState<
+    'cnmods' | 'online_free' | 'upload' | 'ruleset_bundled' | 'ruleset_remote'
+  >('online_free')
   const [cnmodsAgreed, setCnmodsAgreed] = useState(false)
   const [cnmodsDisclaimerOpen, setCnmodsDisclaimerOpen] = useState(false)
   const [cnmodsPickMode, setCnmodsPickMode] = useState<'random' | 'search'>('random')
@@ -150,6 +192,60 @@ export function NewCampaignModal({
       ? acpStatus.thoughtOptions
       : DEFAULT_THOUGHT_OPTS
 
+  const selectedRuleset =
+    rulesets.find((r) => r.id === selectedRulesetId) ??
+    rulesets[0] ?? {
+      id: 'coc7e',
+      name: '克苏鲁的呼唤 7e（标准主规则）',
+      shortName: 'CoC 7e',
+      version: '1.0.0',
+      builtin: true,
+      locked: true,
+    }
+
+  const inheritCore = selectedRuleset.moduleSources?.inheritCoreSources !== false
+  const remoteSources = selectedRuleset.moduleSources?.remoteSources ?? []
+  const eras = selectedRuleset.worldgen?.eras ?? []
+  const realEventMode = selectedRuleset.worldgen?.realEventMode ?? 'direct'
+  const tutorialCfg = selectedRuleset.tutorial
+  const needsExtConsent =
+    (selectedRuleset.externalDomains?.length ?? 0) > 0 && !selectedRuleset.externalConsentGranted
+
+  useEffect(() => {
+    if (!open) return
+    const exists = rulesets.some((r) => r.id === selectedRulesetId)
+    if (!exists && rulesets.length > 0) {
+      setSelectedRulesetId(rulesets[0].id)
+    }
+  }, [open, rulesets, selectedRulesetId])
+
+  useEffect(() => {
+    if (!open) return
+    setRulesetEraId('')
+    setSelectedBundledFile('')
+    setSelectedRemoteItem(null)
+    setRemoteItems([])
+    if (sourceTab === 'tutorial' && !tutorialCfg?.enabled) {
+      setSourceTab('original')
+    }
+    if (!inheritCore && (moduleSource === 'cnmods' || moduleSource === 'online_free')) {
+      setModuleSource('upload')
+    }
+    void api
+      .listRulesetScenarios(selectedRuleset.id)
+      .then((res) => {
+        const list = res.scenarios ?? []
+        setBundledScenarios(list)
+        if (list.length > 0) setSelectedBundledFile(list[0].fileName)
+      })
+      .catch(() => setBundledScenarios([]))
+    if (remoteSources.length > 0) {
+      setSelectedRemoteSourceId(remoteSources[0].id)
+    } else {
+      setSelectedRemoteSourceId('')
+    }
+  }, [open, selectedRuleset.id])
+
   useEffect(() => {
     if (open && acpStatus) {
       if (acpStatus.currentModel) setKpModel(acpStatus.currentModel)
@@ -160,13 +256,21 @@ export function NewCampaignModal({
 
   if (!open) return null
 
-  const effectiveOrigin: ModuleOrigin = sourceTab === 'original' ? 'original' : moduleSource
+  const isTutorial = sourceTab === 'tutorial' && Boolean(tutorialCfg?.enabled)
+  const effectiveOrigin: ModuleOrigin = isTutorial
+    ? 'tutorial'
+    : sourceTab === 'original'
+      ? 'original'
+      : moduleSource
   const isFaithfulModule = sourceTab === 'module' && moduleMode === 'faithful'
-  const canStart =
-    !uploadingMod &&
-    (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token)) &&
-    (effectiveOrigin !== 'cnmods' ||
-      (cnmodsAgreed && (cnmodsPickMode === 'random' || Boolean(selectedCnmods?.keyId))))
+  const canStart = isTutorial
+    ? true
+    : !uploadingMod &&
+      (effectiveOrigin !== 'upload' || Boolean(stagedModule?.token)) &&
+      (effectiveOrigin !== 'ruleset_bundled' || Boolean(selectedBundledFile)) &&
+      (effectiveOrigin !== 'ruleset_remote' || Boolean(selectedRemoteItem?.downloadUrl)) &&
+      (effectiveOrigin !== 'cnmods' ||
+        (cnmodsAgreed && (cnmodsPickMode === 'random' || Boolean(selectedCnmods?.keyId))))
 
   const handleSelectCnmods = () => {
     if (!cnmodsAgreed) {
@@ -229,7 +333,9 @@ export function NewCampaignModal({
         <div className="modal-header">
           <div>
             <div className="modal-kicker">NEW CAMPAIGN · 开局创世</div>
-            <h2 className="modal-title">新开一局 CoC 7e 调查团</h2>
+            <h2 className="modal-title">
+              新开一局 {selectedRuleset.shortName || selectedRuleset.name} 调查团
+            </h2>
           </div>
           <button className="icon-btn" onClick={onClose}>
             <X size={16} />
@@ -237,9 +343,61 @@ export function NewCampaignModal({
         </div>
 
         <div className="modal-body">
+          {/* Ruleset selector bar (minimal when only built-in coc7e is installed) */}
+          <div className="ruleset-selector-bar">
+            <div className="ruleset-selector-left">
+              <Layers size={14} className="muted-icon" />
+              <span className="ruleset-selector-label">规则包：</span>
+              {rulesets.length <= 1 ? (
+                <span className="ruleset-current-badge">
+                  <Lock size={11} />
+                  {selectedRuleset.name}
+                </span>
+              ) : (
+                <div className="ruleset-pill-row">
+                  {rulesets.map((rs) => (
+                    <button
+                      key={rs.id}
+                      type="button"
+                      className={`region-chip ${selectedRuleset.id === rs.id ? 'active' : ''}`}
+                      onClick={() => setSelectedRulesetId(rs.id)}
+                    >
+                      {rs.shortName || rs.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="ruleset-manage-link"
+              onClick={onOpenRulesetManager}
+            >
+              管理 / 导入规则包
+            </button>
+          </div>
+
+          {needsExtConsent && (
+            <div className="ruleset-inline-consent">
+              <ShieldAlert size={14} />
+              <span>
+                此规则包声明联网访问外部百科/模组域名（
+                {(selectedRuleset.externalDomains ?? []).map((d) => d.domain).join('、')}
+                ），授权后前传与 KP 才可实时考据：
+              </span>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => void onConsentRuleset(selectedRuleset.id)}
+              >
+                同意授权
+              </button>
+            </div>
+          )}
+
           {/* Mutually exclusive campaign source switcher */}
           <div className="field-group">
-            <label className="field-label">剧本来源</label>
+            <label className="field-label">开团模式</label>
             <div className="source-tab-row" role="tablist">
               <button
                 type="button"
@@ -261,28 +419,87 @@ export function NewCampaignModal({
                 <BookOpen size={14} />
                 <span>已有跑团模组开团</span>
               </button>
+              {tutorialCfg?.enabled && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceTab === 'tutorial'}
+                  className={`source-tab-btn tutorial-tab-btn ${sourceTab === 'tutorial' ? 'active' : ''}`}
+                  onClick={() => setSourceTab('tutorial')}
+                >
+                  <GraduationCap size={14} />
+                  <span>新手引导模式</span>
+                </button>
+              )}
             </div>
           </div>
+
+          {isTutorial && tutorialCfg && (
+            <div className="tutorial-preview-card">
+              <div className="tutorial-preview-head">
+                <GraduationCap size={16} />
+                <strong>{tutorialCfg.title}</strong>
+                {tutorialCfg.estimatedMinutes && (
+                  <span className="ruleset-id-pill">约 {tutorialCfg.estimatedMinutes} 分钟</span>
+                )}
+              </div>
+              <p>{tutorialCfg.summary}</p>
+              <div className="tutorial-lock-pills">
+                <span>✓ 强制锁定新手友好模式</span>
+                <span>✓ 禁止上传外部 Excel，AI 逐项解释属性手把手车卡</span>
+                <span>✓ 每项规则仅在首次出现时精讲一次（含暗骰教学透视）</span>
+              </div>
+              {tutorialCfg.checkpoints && tutorialCfg.checkpoints.length > 0 && (
+                <ul className="tutorial-checkpoint-list">
+                  {tutorialCfg.checkpoints.map((cp, idx) => (
+                    <li key={idx}>{cp}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {sourceTab === 'module' && (
             <div className="module-panel">
               <div className="field-group">
                 <label className="field-label">模组获取方式</label>
                 <div className="region-chip-row">
-                  <button
-                    type="button"
-                    className={`region-chip ${moduleSource === 'cnmods' ? 'active' : ''}`}
-                    onClick={handleSelectCnmods}
-                  >
-                    魔都 TRPG（CoC 中文模组库）
-                  </button>
-                  <button
-                    type="button"
-                    className={`region-chip ${moduleSource === 'online_free' ? 'active' : ''}`}
-                    onClick={() => setModuleSource('online_free')}
-                  >
-                    海外免费 CoC 盲盒（670+ 篇）
-                  </button>
+                  {inheritCore && (
+                    <>
+                      <button
+                        type="button"
+                        className={`region-chip ${moduleSource === 'cnmods' ? 'active' : ''}`}
+                        onClick={handleSelectCnmods}
+                      >
+                        魔都 TRPG（CoC 中文模组库）
+                      </button>
+                      <button
+                        type="button"
+                        className={`region-chip ${moduleSource === 'online_free' ? 'active' : ''}`}
+                        onClick={() => setModuleSource('online_free')}
+                      >
+                        海外免费 CoC 盲盒（670+ 篇）
+                      </button>
+                    </>
+                  )}
+                  {bundledScenarios.length > 0 && (
+                    <button
+                      type="button"
+                      className={`region-chip ${moduleSource === 'ruleset_bundled' ? 'active' : ''}`}
+                      onClick={() => setModuleSource('ruleset_bundled')}
+                    >
+                      规则包内置剧本（{bundledScenarios.length} 份）
+                    </button>
+                  )}
+                  {remoteSources.length > 0 && (
+                    <button
+                      type="button"
+                      className={`region-chip ${moduleSource === 'ruleset_remote' ? 'active' : ''}`}
+                      onClick={() => setModuleSource('ruleset_remote')}
+                    >
+                      规则包自定义远端源
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`region-chip ${moduleSource === 'upload' ? 'active' : ''}`}
@@ -292,6 +509,88 @@ export function NewCampaignModal({
                   </button>
                 </div>
               </div>
+
+              {moduleSource === 'ruleset_bundled' && bundledScenarios.length > 0 && (
+                <div className="field-group">
+                  <label className="field-label">选择规则包内置剧本</label>
+                  <select
+                    className="field-input"
+                    value={selectedBundledFile}
+                    onChange={(e) => setSelectedBundledFile(e.target.value)}
+                  >
+                    {bundledScenarios.map((sc) => (
+                      <option key={sc.fileName} value={sc.fileName}>
+                        {sc.title}（{sc.fileName}）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {moduleSource === 'ruleset_remote' && remoteSources.length > 0 && (
+                <div className="field-group">
+                  <div className="cnmods-search-bar">
+                    <select
+                      className="field-input"
+                      style={{ maxWidth: 160 }}
+                      value={selectedRemoteSourceId}
+                      onChange={(e) => setSelectedRemoteSourceId(e.target.value)}
+                    >
+                      {remoteSources.map((rs) => (
+                        <option key={rs.id} value={rs.id}>
+                          {rs.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      className="field-input"
+                      placeholder="搜索规则包远端模组…"
+                      value={remoteQuery}
+                      onChange={(e) => setRemoteQuery(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost cnmods-search-btn"
+                      disabled={remoteLoading || !selectedRemoteSourceId}
+                      onClick={async () => {
+                        setRemoteLoading(true)
+                        try {
+                          const res = await api.searchRulesetRemoteModules(
+                            selectedRuleset.id,
+                            selectedRemoteSourceId,
+                            remoteQuery
+                          )
+                          setRemoteItems(res.items ?? [])
+                        } finally {
+                          setRemoteLoading(false)
+                        }
+                      }}
+                    >
+                      {remoteLoading ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
+                      检索
+                    </button>
+                  </div>
+                  {remoteItems.length > 0 && (
+                    <div className="cnmods-result-list" style={{ marginTop: 6 }}>
+                      {remoteItems.map((it) => (
+                        <button
+                          key={it.id}
+                          type="button"
+                          className={`cnmods-result-item ${
+                            selectedRemoteItem?.downloadUrl === it.downloadUrl ? 'active' : ''
+                          }`}
+                          onClick={() =>
+                            setSelectedRemoteItem({ title: it.title, downloadUrl: it.downloadUrl })
+                          }
+                        >
+                          <strong>{it.title}</strong>
+                          {it.summary && <span>{it.summary}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {moduleSource === 'cnmods' && (
                 <div className="field-group cnmods-panel">
@@ -501,62 +800,98 @@ export function NewCampaignModal({
             </div>
           )}
 
-          <div className="field-group">
-            <label className="field-label">
-              {sourceTab === 'module'
-                ? '补充方向偏好（可选，留空由模组自然决定）'
-                : '题材 / 时代偏好（可选，留空完全自由构思）'}
-            </label>
-            <input
-              className="field-input"
-              placeholder={
-                sourceTab === 'module'
-                  ? '可选填写你希望侧重的时代或氛围（原汁原味模式留空即可）'
-                  : '留空完全自由构思，或写下你偏好的时代、地域或氛围'
-              }
-              value={preference}
-              onChange={(e) => setPreference(e.target.value)}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <ScrollText size={13} style={{ color: 'var(--warn)' }} />
-              全局 KP 指令（可选 · 贯穿整局与压缩记忆，开局后也可随时修改）
-            </label>
-            <textarea
-              className="field-input field-textarea"
-              rows={2}
-              maxLength={800}
-              placeholder="留空按默认规则带团；也可直接写下本局全程要求 KP 遵守的特别准则"
-              value={kpDirective}
-              onChange={(e) => setKpDirective(e.target.value)}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">规则体验模式（开局后也可随时在顶栏切换）</label>
-            <div
-              className="scope-grid"
-              style={{ gridTemplateColumns: '1fr 1fr' }}
-              role="radiogroup"
-              aria-label="规则体验模式"
-            >
-              {DIFFICULTY_OPTS.map((opt) => (
+          {!isTutorial && eras.length > 0 && (
+            <div className="field-group">
+              <label className="field-label">时代背景（{selectedRuleset.shortName || selectedRuleset.name}）</label>
+              <div className="region-chip-row">
                 <button
-                  key={opt.value}
                   type="button"
-                  className={`scope-option ${difficultyMode === opt.value ? 'active' : ''}`}
-                  onClick={() => setDifficultyMode(opt.value)}
+                  className={`region-chip ${rulesetEraId === '' ? 'active' : ''}`}
+                  onClick={() => setRulesetEraId('')}
                 >
-                  <strong>{opt.label}</strong>
-                  <span>{opt.desc}</span>
+                  自由决定
                 </button>
-              ))}
+                {eras.map((era) => (
+                  <button
+                    key={era.id}
+                    type="button"
+                    className={`region-chip ${rulesetEraId === era.id ? 'active' : ''}`}
+                    onClick={() => setRulesetEraId(era.id)}
+                    title={era.summary}
+                  >
+                    {era.name}
+                  </button>
+                ))}
+              </div>
+              {rulesetEraId && (
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  {eras.find((e) => e.id === rulesetEraId)?.summary}
+                </span>
+              )}
             </div>
-          </div>
+          )}
 
-          {!isFaithfulModule && (
+          {!isTutorial && (
+            <>
+              <div className="field-group">
+                <label className="field-label">
+                  {sourceTab === 'module'
+                    ? '补充方向偏好（可选，留空由模组自然决定）'
+                    : '题材 / 时代偏好（可选，留空完全自由构思）'}
+                </label>
+                <input
+                  className="field-input"
+                  placeholder={
+                    sourceTab === 'module'
+                      ? '可选填写你希望侧重的时代或氛围（原汁原味模式留空即可）'
+                      : selectedRuleset.worldgen?.preferencePlaceholder ||
+                        '留空完全自由构思，或写下你偏好的时代、地域或氛围'
+                  }
+                  value={preference}
+                  onChange={(e) => setPreference(e.target.value)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <ScrollText size={13} style={{ color: 'var(--warn)' }} />
+                  全局 KP 指令（可选 · 贯穿整局与压缩记忆，开局后也可随时修改）
+                </label>
+                <textarea
+                  className="field-input field-textarea"
+                  rows={2}
+                  maxLength={800}
+                  placeholder="留空按默认规则带团；也可直接写下本局全程要求 KP 遵守的特别准则"
+                  value={kpDirective}
+                  onChange={(e) => setKpDirective(e.target.value)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">规则体验模式（开局后也可随时在顶栏切换）</label>
+                <div
+                  className="scope-grid"
+                  style={{ gridTemplateColumns: '1fr 1fr' }}
+                  role="radiogroup"
+                  aria-label="规则体验模式"
+                >
+                  {DIFFICULTY_OPTS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`scope-option ${difficultyMode === opt.value ? 'active' : ''}`}
+                      onClick={() => setDifficultyMode(opt.value)}
+                    >
+                      <strong>{opt.label}</strong>
+                      <span>{opt.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {!isTutorial && !isFaithfulModule && (
             <>
               <div className="field-group">
                 <label className="field-label">预期体量（软控制舞台与核心角色规模）</label>
@@ -575,41 +910,49 @@ export function NewCampaignModal({
                 </div>
               </div>
 
-              <div
-                className="toggle-row"
-                onClick={() => setUseRealEventSearch((v) => !v)}
-                role="switch"
-                aria-checked={useRealEventSearch}
-                tabIndex={0}
-              >
-                <div>
-                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <Globe size={14} style={{ color: 'var(--accent)' }} />
-                    基于真实历史档案检索起步
-                  </strong>
-                  <span>
-                    先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节
-                  </span>
-                </div>
-                <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
-              </div>
-
-              {useRealEventSearch && (
-                <div className="field-group">
-                  <label className="field-label">史料档案库地域倾向</label>
-                  <div className="region-chip-row">
-                    {REGION_OPTS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={`region-chip ${archiveRegion === opt.value ? 'active' : ''}`}
-                        onClick={() => setArchiveRegion(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+              {realEventMode !== 'disabled' && (
+                <>
+                  <div
+                    className="toggle-row"
+                    onClick={() => setUseRealEventSearch((v) => !v)}
+                    role="switch"
+                    aria-checked={useRealEventSearch}
+                    tabIndex={0}
+                  >
+                    <div>
+                      <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Globe size={14} style={{ color: 'var(--accent)' }} />
+                        {realEventMode === 'adapt_to_setting'
+                          ? '搜现实奇闻作骨架并自动转译到本规则世界观'
+                          : '基于真实历史档案检索起步'}
+                      </strong>
+                      <span>
+                        {realEventMode === 'adapt_to_setting'
+                          ? '以真实历史事件的悬疑逻辑为灵感，前传 AI 自动改写为所选时代与世界观本土事件（并结合外部 Wiki 考据）'
+                          : '先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节'}
+                      </span>
+                    </div>
+                    <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
                   </div>
-                </div>
+
+                  {useRealEventSearch && (
+                    <div className="field-group">
+                      <label className="field-label">史料档案库地域倾向</label>
+                      <div className="region-chip-row">
+                        {REGION_OPTS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={`region-chip ${archiveRegion === opt.value ? 'active' : ''}`}
+                            onClick={() => setArchiveRegion(opt.value)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
 
               <div
@@ -702,13 +1045,16 @@ export function NewCampaignModal({
                   return
                 }
                 onStart({
-                  preference,
-                  useRealEventSearch: isFaithfulModule ? false : useRealEventSearch,
-                  useScifiSparks: isFaithfulModule ? false : useScifiSparks,
-                  campaignScope,
-                  difficultyMode,
+                  preference: isTutorial ? '' : preference,
+                  useRealEventSearch:
+                    isTutorial || isFaithfulModule || realEventMode === 'disabled'
+                      ? false
+                      : useRealEventSearch,
+                  useScifiSparks: isTutorial || isFaithfulModule ? false : useScifiSparks,
+                  campaignScope: isTutorial ? 'short' : campaignScope,
+                  difficultyMode: isTutorial ? 'beginner' : difficultyMode,
                   archiveRegion,
-                  kpDirective: kpDirective.trim(),
+                  kpDirective: isTutorial ? '' : kpDirective.trim(),
                   moduleOrigin: effectiveOrigin,
                   moduleMode,
                   stagedModuleToken: effectiveOrigin === 'upload' ? stagedModule?.token || '' : '',
@@ -719,17 +1065,30 @@ export function NewCampaignModal({
                   kpModel,
                   kpThoughtLevel,
                   npcModelTier,
+                  rulesetId: selectedRuleset.id,
+                  rulesetEraId: isTutorial ? '' : rulesetEraId,
+                  tutorialMode: isTutorial,
+                  rulesetScenarioFile:
+                    effectiveOrigin === 'ruleset_bundled' ? selectedBundledFile : '',
+                  rulesetRemoteModuleUrl:
+                    effectiveOrigin === 'ruleset_remote'
+                      ? selectedRemoteItem?.downloadUrl || ''
+                      : '',
+                  rulesetRemoteModuleTitle:
+                    effectiveOrigin === 'ruleset_remote' ? selectedRemoteItem?.title || '' : '',
                 })
               }}
             >
-              <Compass size={15} />
-              {sourceTab === 'module'
-                ? moduleMode === 'faithful'
-                  ? '载入原模组开团'
-                  : moduleMode === 'reskin'
-                    ? '换貌重构开团'
-                    : '启动模组前传演化'
-                : '开始世界演化'}
+              {isTutorial ? <GraduationCap size={15} /> : <Compass size={15} />}
+              {isTutorial
+                ? '立即开始新手引导短团'
+                : sourceTab === 'module'
+                  ? moduleMode === 'faithful'
+                    ? '载入原模组开团'
+                    : moduleMode === 'reskin'
+                      ? '换貌重构开团'
+                      : '启动模组前传演化'
+                  : '开始世界演化'}
             </button>
           </div>
         </div>

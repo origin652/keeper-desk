@@ -1,0 +1,201 @@
+import { useMemo, useState } from 'react'
+import { X, Sparkles, Check } from 'lucide-react'
+import type { RulesetModularComposer } from '../types/trpg'
+
+interface ModularComposerModalProps {
+  open: boolean
+  composer: RulesetModularComposer | null
+  onClose: () => void
+  onSaveItem: (item: Record<string, unknown>) => Promise<void> | void
+}
+
+export function ModularComposerModal({
+  open,
+  composer,
+  onClose,
+  onSaveItem,
+}: ModularComposerModalProps) {
+  const [name, setName] = useState('')
+  const [effectNote, setEffectNote] = useState('')
+  const [selected, setSelected] = useState<Record<string, string[]>>({})
+  const [saving, setSaving] = useState(false)
+
+  const calc = useMemo(() => {
+    if (!composer) return { totalCost: 0, basePositive: 0, reduction: 0, labels: [] as string[], valid: false }
+    let basePositive = 0
+    let rawReduction = 0
+    const labels: string[] = []
+    let allRequiredMet = true
+
+    for (const dim of composer.dimensions) {
+      const picks = selected[dim.id] ?? []
+      if (dim.required && picks.length === 0) {
+        allRequiredMet = false
+      }
+      for (const oid of picks) {
+        const opt = dim.options.find((o) => o.id === oid)
+        if (!opt) continue
+        labels.push(`${dim.label}:${opt.label}`)
+        if (opt.cost < 0 || opt.isReduction) {
+          rawReduction += Math.abs(opt.cost)
+        } else {
+          basePositive += opt.cost
+        }
+      }
+    }
+
+    const maxRed = composer.maxReduction ?? 3
+    const appliedReduction = Math.min(rawReduction, maxRed)
+    const minCost = composer.minCost ?? 1
+    const totalCost = Math.max(minCost, basePositive - appliedReduction)
+    return {
+      totalCost,
+      basePositive,
+      reduction: appliedReduction,
+      labels,
+      valid: allRequiredMet && name.trim().length > 0,
+    }
+  }, [composer, selected, name])
+
+  if (!open || !composer) return null
+
+  const toggleOption = (dimId: string, optId: string, multi: boolean) => {
+    setSelected((prev) => {
+      const cur = prev[dimId] ?? []
+      if (!multi) {
+        return { ...prev, [dimId]: cur.includes(optId) ? [] : [optId] }
+      }
+      return {
+        ...prev,
+        [dimId]: cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId],
+      }
+    })
+  }
+
+  const handleSubmit = async () => {
+    if (!calc.valid || saving) return
+    setSaving(true)
+    try {
+      await onSaveItem({
+        name: name.trim(),
+        components: calc.labels.join(' + '),
+        cost: calc.totalCost,
+        effect: effectNote.trim() || calc.labels.join('，'),
+      })
+      setName('')
+      setEffectNote('')
+      setSelected({})
+      onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card composer-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Sparkles size={16} />
+            <strong>{composer.title}</strong>
+          </div>
+          <button className="icon-btn" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body composer-modal-body">
+          <div className="composer-top-inputs">
+            <label className="composer-field">
+              <span>名称（必填）</span>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：念力推击、荧光护盾、短距瞬移…"
+              />
+            </label>
+            <label className="composer-field">
+              <span>效果备注（选填）</span>
+              <input
+                type="text"
+                value={effectNote}
+                onChange={(e) => setEffectNote(e.target.value)}
+                placeholder="简述具体用途、形态或限制…"
+              />
+            </label>
+          </div>
+
+          <div className="composer-dims">
+            {composer.dimensions.map((dim) => {
+              const picks = selected[dim.id] ?? []
+              return (
+                <div key={dim.id} className="composer-dim-block">
+                  <div className="composer-dim-head">
+                    <strong>{dim.label}</strong>
+                    <span className="composer-dim-hint">
+                      {dim.required ? '必选' : '可选'} · {dim.multi ? '可多选' : '单选'}
+                    </span>
+                  </div>
+                  <div className="composer-opt-grid">
+                    {dim.options.map((opt) => {
+                      const active = picks.includes(opt.id)
+                      const costText =
+                        opt.cost > 0 ? `+${opt.cost}` : opt.cost < 0 ? `${opt.cost}` : '0'
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`composer-opt-btn ${active ? 'active' : ''} ${
+                            opt.cost < 0 ? 'reduction' : ''
+                          }`}
+                          onClick={() => toggleOption(dim.id, opt.id, Boolean(dim.multi))}
+                          title={opt.summary || opt.label}
+                        >
+                          <div className="composer-opt-row">
+                            <span className="composer-opt-label">
+                              {active && <Check size={11} />}
+                              {opt.label}
+                            </span>
+                            <span className="composer-opt-cost tabular">{costText}</span>
+                          </div>
+                          {opt.summary && <div className="composer-opt-sub">{opt.summary}</div>}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="modal-footer composer-modal-footer">
+          <div className="composer-summary">
+            <span>
+              总复杂度 / 消耗：<strong className="tabular">{calc.totalCost}</strong>
+            </span>
+            {calc.reduction > 0 && (
+              <span className="composer-summary-sub">
+                （基础 {calc.basePositive} − 制约减免 {calc.reduction}，上限 {composer.maxReduction ?? 3}）
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="btn-secondary" onClick={onClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={!calc.valid || saving}
+              onClick={() => void handleSubmit()}
+            >
+              {saving ? '保存中…' : '保存并加入角色卡'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

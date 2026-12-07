@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "id": "coc7e",
+  "name": "克苏鲁的呼唤 7e（标准主规则）",
+  "shortName": "CoC 7e",
+  "version": "1.0.0",
+  "author": "Keeper Desk",
+  "description": "《克苏鲁的呼唤》第七版（Call of Cthulhu 7e）官方标准核心规则基座，内置不可删除。",
+  "tags": ["coc7e", "classic", "builtin"],
+  "engine": "coc7e_d100",
+  "extends": null,
+  "terminology": {
+    "investigator": "调查员",
+    "keeper": "守秘人",
+    "sanity": "理智",
+    "magicPoints": "魔法",
+    "luck": "幸运",
+    "hp": "体力",
+    "currency": "美元"
+  },
+  "prompts": {
+    "overridePolicy": "base"
+  },
+  "worldgen": {
+    "realEventMode": "direct",
+    "preferencePlaceholder": "例如：1920s 新英格兰渔港雾夜、1980s 东北国营林场旧档、民国江南水乡老宅…",
+    "eras": [
+      {
+        "id": "1920s",
+        "name": "1920s 经典时代",
+        "summary": "爵士时代、电报、蒸汽列车与老式胶片相机的经典克苏鲁调查氛围。",
+        "techLevel": "早期电气化、电报电话、蒸汽与早期内燃机、机械相机",
+        "namingStyle": "符合历史地区与年代的真实感命名",
+        "forbiddenConcepts": []
+      },
+      {
+        "id": "modern",
+        "name": "现代（1990s–2020s）",
+        "summary": "当代都市、档案数字化、监控与网络通讯并存的现代调查。",
+        "techLevel": "现代互联网、智能手机、现代刑侦与医学",
+        "namingStyle": "真实自然当代命名",
+        "forbiddenConcepts": []
+      },
+      {
+        "id": "vintage_cn",
+        "name": "近代 / 民国 / 1950s–1980s",
+        "summary": "旧报馆、铁路支线、矿区招待所与纸质公文时代的本土冷峻悬疑。",
+        "techLevel": "有线电话、油印文件、绿皮车与老式无线电",
+        "namingStyle": "符合时代地域特征的朴素姓名",
+        "forbiddenConcepts": []
+      }
+    ],
+    "wikiSources": []
+  },
+  "sheet": {
+    "identityFields": [],
+    "skillPatches": {
+      "rename": {},
+      "add": [],
+      "remove": []
+    },
+    "derivedOverrides": [],
+    "extraResources": [],
+    "customSections": []
+  },
+  "mechanics": {
+    "enableMadnessBout": true,
+    "allowHpForMp": false,
+    "noPushSkills": ["克苏鲁神话"],
+    "rollModifiers": []
+  },
+  "moduleSources": {
+    "inheritCoreSources": true,
+    "allowFreeGenerate": true,
+    "allowLocalUpload": true,
+    "remoteSources": []
+  },
+  "ui": {
+    "showRulesTab": false,
+    "sidebarIdentityKeys": [],
+    "sidebarBadges": []
+  },
+  "tutorial": {
+    "enabled": true,
+    "title": "新手引导短团：灰礁灯塔值班夜",
+    "summary": "约 15–20 分钟的固定教学短模组：手把手逐项解释属性车卡，完整体验首次检定、孤注一掷、烧幸运、暗骰原理、理智检定与低风险冲突收尾。",
+    "estimatedMinutes": 20,
+    "era": "1920s",
+    "location": "马萨诸塞近海·灰礁灯塔",
+    "scenarioFile": "prompts/tutorial_scenario.md",
+    "chargenGuideFile": "prompts/tutorial_chargen.md",
+    "forceBeginnerMode": true,
+    "disableSheetImport": true,
+    "explainHiddenRolls": true,
+    "checkpoints": [
+      "分步车卡并逐一解释核心属性与衍生数值的用途",
+      "首次技能检定：说明为什么触发、常见触发检定的场合与成功等级",
+      "孤注一掷与消耗幸运的规则说明",
+      "首次暗骰教学（解释暗骰原理但不剧透暗仓真相）",
+      "理智检定（SC）与低风险冲突/收尾"
+    ]
+  }
+}

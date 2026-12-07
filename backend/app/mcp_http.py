@@ -168,6 +168,7 @@ async def handle_keeper_mcp_request(
     campaign_dir: Path,
     history_file: Path,
     bridge_url: str,
+    ruleset_mgr: Any = None,
 ) -> Response:
     return await _dispatch_mcp_rpc(
         request,
@@ -180,6 +181,7 @@ async def handle_keeper_mcp_request(
             campaign_dir=campaign_dir,
             history_file=history_file,
             bridge_url=bridge_url,
+            ruleset_mgr=ruleset_mgr,
         ),
     )
 

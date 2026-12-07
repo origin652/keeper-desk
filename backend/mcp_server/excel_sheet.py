@@ -547,6 +547,203 @@ def inspect_any_excel(excel_path: str | Path, max_rows: int = 80, max_cols: int 
     return result
 
 
+def _parse_int_cell(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return default
+    try:
+        return int(float(text))
+    except Exception:
+        return default
+
+
+def read_mapped_excel_to_state(
+    excel_path: str | Path,
+    mapping: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read a custom `.xlsx` character sheet using a ruleset's declarative `excel_mapping.json`."""
+    path = Path(excel_path)
+    wb = openpyxl.load_workbook(path, data_only=True)
+    sheet_name = str(mapping.get("sheetName") or wb.sheetnames[0])
+    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb[wb.sheetnames[0]]
+
+    def _cell(coord: str | None) -> Any:
+        if not coord:
+            return None
+        if "!" in coord:
+            sname, c = coord.split("!", 1)
+            target_ws = wb[sname] if sname in wb.sheetnames else ws
+            return target_ws[c].value
+        return ws[coord].value
+
+    basic_cfg = mapping.get("basicCells") or {}
+    name = str(_cell(basic_cfg.get("name")) or "未命名调查员").strip() or "未命名调查员"
+    occupation = str(_cell(basic_cfg.get("occupation")) or "待定").strip() or "待定"
+    age = max(10, _parse_int_cell(_cell(basic_cfg.get("age")), 25))
+    era = str(_cell(basic_cfg.get("era")) or "1920s").strip() or "1920s"
+    residence = str(_cell(basic_cfg.get("residence")) or "").strip()
+    credit_rating = _parse_int_cell(_cell(basic_cfg.get("creditRating")), 0)
+    cash = str(_cell(basic_cfg.get("cash")) or "").strip()
+
+    char_cfg = mapping.get("characteristicCells") or {}
+    chars: dict[str, int] = {}
+    for k in ("STR", "CON", "SIZ", "DEX", "APP", "INT", "POW", "EDU"):
+        spec = char_cfg.get(k)
+        if isinstance(spec, dict):
+            base_v = _parse_int_cell(_cell(spec.get("base")), 50)
+            mod_v = _parse_int_cell(_cell(spec.get("mod")), 0)
+            chars[k] = max(1, base_v + mod_v)
+        else:
+            chars[k] = max(1, _parse_int_cell(_cell(spec), 50))
+
+    vital_cfg = mapping.get("vitalCells") or {}
+    luck = _parse_int_cell(_cell(vital_cfg.get("luck")), 50) or 50
+
+    skills: list[dict[str, Any]] = []
+    seen_skills: set[str] = set()
+    for rng in mapping.get("skillRanges") or []:
+        if not isinstance(rng, dict):
+            continue
+        r_ws = wb[rng["sheet"]] if rng.get("sheet") and rng["sheet"] in wb.sheetnames else ws
+        start_r = int(rng.get("startRow", 1))
+        end_r = int(rng.get("endRow", start_r))
+        name_col = str(rng.get("nameCol", "C"))
+        sub_col = str(rng.get("subNameCol") or "")
+        base_col = str(rng.get("baseCol") or "")
+        val_col = str(rng.get("valueCol") or "")
+        for r in range(start_r, end_r + 1):
+            raw_name = str(r_ws[f"{name_col}{r}"].value or "").strip()
+            if not raw_name:
+                continue
+            sub = str(r_ws[f"{sub_col}{r}"].value or "").strip() if sub_col else ""
+            if raw_name.endswith(("：", ":")) and sub:
+                full_name = f"{raw_name}{sub}"
+            elif raw_name.endswith(("：", ":")) and not sub:
+                continue
+            else:
+                full_name = raw_name
+            if full_name in seen_skills:
+                continue
+            b_val = _parse_int_cell(r_ws[f"{base_col}{r}"].value, 0) if base_col else 0
+            t_val = _parse_int_cell(r_ws[f"{val_col}{r}"].value, b_val) if val_col else b_val
+            if t_val <= 0 and b_val > 0:
+                t_val = b_val
+            skills.append(
+                {
+                    "name": full_name,
+                    "category": "专业",
+                    "base": max(0, b_val),
+                    "value": max(0, min(99, t_val)),
+                    "ticked": False,
+                }
+            )
+            seen_skills.add(full_name)
+
+    cm_val = next((s["value"] for s in skills if s["name"] == "克苏鲁神话"), 0)
+    derived = compute_derived_stats(chars, age=age, mythos_skill=cm_val)
+
+    # Identity fields & custom sections
+    identity: dict[str, Any] = {}
+    for ik, coord in (mapping.get("identityCells") or {}).items():
+        v = str(_cell(coord) or "").strip()
+        if v:
+            identity[str(ik)] = v
+
+    sections: dict[str, Any] = {}
+    for sid, sec_spec in (mapping.get("sectionRanges") or {}).items():
+        if not isinstance(sec_spec, dict):
+            continue
+        s_ws = wb[sec_spec["sheet"]] if sec_spec.get("sheet") and sec_spec["sheet"] in wb.sheetnames else ws
+        items_out: list[dict[str, Any]] = []
+        if sec_spec.get("singleCell"):
+            txt = str(_cell(sec_spec["singleCell"]) or "").strip()
+            if txt:
+                items_out.append({"name": txt, "category": "", "effect": ""})
+        else:
+            s_r = int(sec_spec.get("startRow", 1))
+            e_r = int(sec_spec.get("endRow", s_r))
+            cols_map = sec_spec.get("cols") or {}
+            for r in range(s_r, e_r + 1):
+                row_obj: dict[str, str] = {}
+                has_any = False
+                for fk, col_letter in cols_map.items():
+                    v = str(s_ws[f"{col_letter}{r}"].value or "").strip()
+                    if v:
+                        has_any = True
+                    row_obj[str(fk)] = v
+                if has_any:
+                    items_out.append(row_obj)
+        sections[str(sid)] = items_out
+
+    backstory: list[dict[str, str]] = []
+    for bs in mapping.get("backstoryCells") or []:
+        if isinstance(bs, dict) and bs.get("label") and bs.get("cell"):
+            backstory.append({"label": str(bs["label"]), "value": str(_cell(bs["cell"]) or "").strip()})
+
+    gear: list[str] = []
+    for gspec in mapping.get("gearRanges") or []:
+        if not isinstance(gspec, dict):
+            continue
+        g_ws = wb[gspec["sheet"]] if gspec.get("sheet") and gspec["sheet"] in wb.sheetnames else ws
+        col = str(gspec.get("col", "D"))
+        for r in range(int(gspec.get("startRow", 1)), int(gspec.get("endRow", 1)) + 1):
+            gv = str(g_ws[f"{col}{r}"].value or "").strip()
+            if gv:
+                gear.append(gv)
+
+    hp_val = _parse_int_cell(_cell(vital_cfg.get("hp")), derived["hp_max"]) or derived["hp_max"]
+    mp_val = _parse_int_cell(_cell(vital_cfg.get("mp")), derived["mp_max"]) or derived["mp_max"]
+    san_val = _parse_int_cell(_cell(vital_cfg.get("san")), derived["starting_san"]) or derived["starting_san"]
+    wb.close()
+
+    sheet_dict: dict[str, Any] = {
+        "name": name,
+        "occupation": occupation,
+        "age": age,
+        "era": era,
+        "residence": residence,
+        "excelFileName": path.name,
+        "characteristics": chars,
+        "vitals": {
+            "hp": hp_val,
+            "hpMax": derived["hp_max"],
+            "mp": mp_val,
+            "mpMax": derived["mp_max"],
+            "san": san_val,
+            "sanMax": derived["san_max"],
+            "sanStartOfDay": san_val,
+            "luck": luck,
+            "db": derived["db"],
+            "build": derived["build"],
+            "mov": derived["mov"],
+            "majorWound": False,
+        },
+        "madnessState": "清醒",
+        "creditRating": credit_rating,
+        "cash": cash,
+        "skills": skills or default_skills_for_chars(chars),
+        "backstory": backstory,
+        "gear": gear,
+        "rulesetData": {
+            "identity": identity,
+            "extraResources": {},
+            "sections": sections,
+            "cooldowns": {},
+        },
+    }
+
+    if manifest:
+        from app.ruleset_manager import apply_ruleset_sheet_overrides
+
+        sheet_dict = apply_ruleset_sheet_overrides(sheet_dict, manifest)
+    return sheet_dict
+
+
 def create_handout_excel(
     output_path: str | Path,
     sheet_name: str,

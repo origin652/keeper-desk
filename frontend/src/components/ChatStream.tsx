@@ -8,11 +8,14 @@ import {
   ChevronRight,
   Undo2,
   Lock,
+  GraduationCap,
 } from 'lucide-react'
 import type {
   DiceRollRecord,
   HandoutCategory,
+  InvestigatorSheet,
   PendingDiceRequest,
+  RulesetManifest,
   StreamEntry,
   UndoStatus,
 } from '../types/trpg'
@@ -29,6 +32,8 @@ interface ChatStreamProps {
   currentInt: number
   dodgeValue: number
   brawlValue: number
+  investigator?: InvestigatorSheet
+  rulesetManifest?: RulesetManifest | null
   undoStatus?: UndoStatus | null
   undoing?: boolean
   kpBusy?: boolean
@@ -61,6 +66,8 @@ export function ChatStream({
   currentInt,
   dodgeValue,
   brawlValue,
+  investigator,
+  rulesetManifest,
   undoStatus,
   undoing,
   kpBusy,
@@ -100,6 +107,21 @@ export function ChatStream({
             return (
               <div key={entry.id} data-entry-id={entry.id} className="stream-divider animate-entry">
                 <span>{entry.label}</span>
+              </div>
+            )
+          }
+
+          if (entry.type === 'tutorial_rule_tip') {
+            return (
+              <div key={entry.id} data-entry-id={entry.id} className="tutorial-tip-card animate-entry">
+                <div className="tutorial-tip-head">
+                  <GraduationCap size={14} />
+                  <strong>规则教学 · {entry.topic}</strong>
+                  {entry.timestamp && <span className="tabular">{entry.timestamp}</span>}
+                </div>
+                <div className="tutorial-tip-body">
+                  <MarkdownContent content={entry.content} />
+                </div>
               </div>
             )
           }
@@ -299,6 +321,8 @@ export function ChatStream({
                   currentInt={currentInt}
                   dodgeValue={dodgeValue}
                   brawlValue={brawlValue}
+                  investigator={investigator}
+                  rulesetManifest={rulesetManifest}
                   onComplete={onDiceComplete}
                   onRequestPush={onRequestPush}
                 />

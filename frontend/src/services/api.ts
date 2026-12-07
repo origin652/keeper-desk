@@ -8,6 +8,8 @@ import type {
   MapBoard,
   MapChatMessage,
   PlayerNote,
+  RulesetKbItem,
+  RulesetManifest,
   StashedItem,
   StreamEntry,
   UndoStatus,
@@ -81,6 +83,7 @@ export interface CampaignSnapshot {
   }
   undoStatus?: UndoStatus
   pendingDownload?: PrequelDownloadPrompt | null
+  rulesetManifest?: RulesetManifest | null
 }
 
 export interface CnmodsModuleItem {
@@ -316,11 +319,26 @@ export const api = {
     archiveRegion: 'any' | 'random' | 'us' | 'eu' | 'cn' = 'any',
     useScifiSparks = false,
     kpDirective = '',
-    moduleOrigin: 'original' | 'upload' | 'online_free' | 'cnmods' = 'original',
+    moduleOrigin:
+      | 'original'
+      | 'upload'
+      | 'online_free'
+      | 'cnmods'
+      | 'ruleset_bundled'
+      | 'ruleset_remote'
+      | 'tutorial' = 'original',
     moduleMode: 'faithful' | 'reskin' | 'evolve' = 'reskin',
     stagedModuleToken = '',
     difficultyMode: 'classic' | 'beginner' = 'classic',
-    cnmodsKeyId: number | null = null
+    cnmodsKeyId: number | null = null,
+    rulesetOpts?: {
+      rulesetId?: string
+      rulesetEraId?: string
+      tutorialMode?: boolean
+      rulesetScenarioFile?: string
+      rulesetRemoteModuleUrl?: string
+      rulesetRemoteModuleTitle?: string
+    }
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
       method: 'POST',
@@ -339,6 +357,12 @@ export const api = {
         stagedModuleToken,
         difficultyMode,
         cnmodsKeyId,
+        rulesetId: rulesetOpts?.rulesetId ?? 'coc7e',
+        rulesetEraId: rulesetOpts?.rulesetEraId ?? '',
+        tutorialMode: Boolean(rulesetOpts?.tutorialMode),
+        rulesetScenarioFile: rulesetOpts?.rulesetScenarioFile ?? '',
+        rulesetRemoteModuleUrl: rulesetOpts?.rulesetRemoteModuleUrl ?? '',
+        rulesetRemoteModuleTitle: rulesetOpts?.rulesetRemoteModuleTitle ?? '',
       }),
     }),
 
@@ -518,12 +542,12 @@ export const api = {
       { method: 'POST' }
     ),
 
-  commitDice: (id: string, rollId: string, spendLuck = false) =>
+  commitDice: (id: string, rollId: string, spendLuck = false, modifierId = '') =>
     apiJson<{ record: DiceRollRecord; investigator: InvestigatorSheet }>(
       `/api/campaigns/${id}/dice/${rollId}/commit`,
       {
         method: 'POST',
-        body: JSON.stringify({ spendLuck }),
+        body: JSON.stringify({ spendLuck, modifierId }),
       }
     ),
 
@@ -769,6 +793,107 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ sourceDir }),
     }),
+
+  // --- Declarative Ruleset Pack API ---
+  listRulesets: () => apiJson<{ rulesets: RulesetManifest[] }>('/api/rulesets'),
+  getRuleset: (rulesetId: string) =>
+    apiJson<{ ruleset: RulesetManifest }>(`/api/rulesets/${encodeURIComponent(rulesetId)}`),
+  importRulesetZip: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch(apiUrl('/api/rulesets/import'), {
+      method: 'POST',
+      body: fd,
+    })
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { detail?: string }
+        if (j.detail) detail = j.detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+    return (await res.json()) as {
+      ok: boolean
+      ruleset: RulesetManifest
+      rulesets: RulesetManifest[]
+    }
+  },
+  deleteRuleset: (rulesetId: string) =>
+    apiJson<{ deleted: boolean; id: string; rulesets: RulesetManifest[] }>(
+      `/api/rulesets/${encodeURIComponent(rulesetId)}`,
+      { method: 'DELETE' }
+    ),
+  consentRulesetExternal: (rulesetId: string) =>
+    apiJson<{
+      ok: boolean
+      rulesetId: string
+      domains: string[]
+      ruleset: RulesetManifest
+      rulesets: RulesetManifest[]
+    }>(`/api/rulesets/${encodeURIComponent(rulesetId)}/consent`, { method: 'POST' }),
+  queryRulesetKb: (
+    rulesetId: string,
+    q = '',
+    category = '',
+    limit = 16,
+    campaignId = ''
+  ) => {
+    const sp = new URLSearchParams()
+    if (q) sp.set('q', q)
+    if (category) sp.set('category', category)
+    sp.set('limit', String(limit))
+    if (campaignId) sp.set('campaignId', campaignId)
+    return apiJson<{
+      rulesetId: string
+      query: string
+      category: string
+      items: RulesetKbItem[]
+    }>(`/api/rulesets/${encodeURIComponent(rulesetId)}/kb?${sp.toString()}`)
+  },
+  listRulesetScenarios: (rulesetId: string) =>
+    apiJson<{
+      rulesetId: string
+      scenarios: Array<{ fileName: string; title: string; sizeBytes: number; preview: string }>
+    }>(`/api/rulesets/${encodeURIComponent(rulesetId)}/scenarios`),
+  searchRulesetRemoteModules: (rulesetId: string, sourceId: string, q = '') => {
+    const sp = new URLSearchParams()
+    if (q) sp.set('q', q)
+    const qs = sp.toString()
+    return apiJson<{
+      ok: boolean
+      source: string
+      items: Array<{
+        id: string
+        title: string
+        summary: string
+        era: string
+        tags: string[]
+        downloadUrl: string
+        downloadMode: string
+      }>
+    }>(
+      `/api/rulesets/${encodeURIComponent(rulesetId)}/remote-modules/${encodeURIComponent(sourceId)}${qs ? `?${qs}` : ''}`
+    )
+  },
+  updateCampaignRulesetState: (
+    campaignId: string,
+    payload: {
+      sectionId?: string
+      sectionValue?: unknown
+      identityPatch?: Record<string, string>
+      castAbility?: { name: string; cost: number; useHpFallback?: boolean }
+    }
+  ) =>
+    apiJson<{ ok: boolean; investigator: InvestigatorSheet; note?: string }>(
+      `/api/campaigns/${campaignId}/ruleset-state`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   connectCampaignWs: (
     campaignId: string,

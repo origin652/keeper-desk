@@ -24,6 +24,10 @@ import {
   Lock,
   Share2,
   RefreshCw,
+  BookOpen,
+  Search,
+  Sparkles,
+  Flame,
 } from 'lucide-react'
 import type {
   CampaignSummary,
@@ -34,13 +38,17 @@ import type {
   MapBoard,
   MapChatMessage,
   PlayerNote,
+  RulesetKbItem,
+  RulesetManifest,
   StashedItem,
 } from '../types/trpg'
+import { api } from '../services/api'
+import { evalRulesetWhen } from '../utils/rulesetEval'
 import { MarkdownContent } from './MarkdownContent'
 import { CharacterBoardView } from './CharacterBoardView'
 import { MapBoardView } from './MapBoardView'
 
-export type AuxTabKey = 'handouts' | 'notes' | 'characters' | 'map' | 'sheet'
+export type AuxTabKey = 'handouts' | 'notes' | 'characters' | 'map' | 'sheet' | 'ruleset'
 
 interface CaseFileDrawerProps {
   open: boolean
@@ -54,7 +62,10 @@ interface CaseFileDrawerProps {
   characterRefreshing?: boolean
   handoutRefreshing?: boolean
   liveMode?: boolean
+  campaignId?: string
   campaignStatus?: CampaignSummary['status']
+  tutorialMode?: boolean
+  rulesetManifest?: RulesetManifest | null
   mapBoard: MapBoard
   mapSupplementing?: boolean
   mapChat: MapChatMessage[]
@@ -92,6 +103,9 @@ interface CaseFileDrawerProps {
   onUpdateCharacterNote: (charId: string, note: string) => void
   onRefreshCharacterBoard?: () => void
   onRefreshHandouts?: (hint?: string) => void
+  onUpdateRulesetSection?: (sectionId: string, value: unknown) => Promise<void> | void
+  onCastAbility?: (ability: { name: string; cost: number; useHpFallback?: boolean }) => Promise<void> | void
+  onOpenModularComposer?: () => void
 }
 
 function formatHandoutParagraphs(paragraphs: string[] | undefined): string {
@@ -286,7 +300,10 @@ export function CaseFileDrawer({
   characterRefreshing,
   handoutRefreshing,
   liveMode,
+  campaignId,
   campaignStatus,
+  tutorialMode,
+  rulesetManifest,
   mapBoard,
   mapSupplementing,
   mapChat,
@@ -320,6 +337,9 @@ export function CaseFileDrawer({
   onUpdateCharacterNote,
   onRefreshCharacterBoard,
   onRefreshHandouts,
+  onUpdateRulesetSection,
+  onCastAbility,
+  onOpenModularComposer,
 }: CaseFileDrawerProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | HandoutCategory>('all')
   const [backfillOpen, setBackfillOpen] = useState(false)
@@ -343,6 +363,35 @@ export function CaseFileDrawer({
   })
   const [resizingDrawer, setResizingDrawer] = useState(false)
   const [inventoryOpen, setInventoryOpen] = useState(true)
+  const [kbQuery, setKbQuery] = useState('')
+  const [kbCategory, setKbCategory] = useState('')
+  const [kbItems, setKbItems] = useState<RulesetKbItem[]>([])
+  const [kbLoading, setKbLoading] = useState(false)
+
+  const showRulesTab = Boolean(
+    rulesetManifest &&
+      (rulesetManifest.ui?.showRulesTab || rulesetManifest.hasKnowledgeBase)
+  )
+
+  useEffect(() => {
+    if (!open || activeTab !== 'ruleset' || !rulesetManifest?.id) return
+    let cancelled = false
+    setKbLoading(true)
+    void api
+      .queryRulesetKb(rulesetManifest.id, kbQuery.trim(), kbCategory, 20, campaignId ?? '')
+      .then((res) => {
+        if (!cancelled) setKbItems(res.items ?? [])
+      })
+      .catch(() => {
+        if (!cancelled) setKbItems([])
+      })
+      .finally(() => {
+        if (!cancelled) setKbLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, activeTab, rulesetManifest?.id, kbQuery, kbCategory, campaignId])
   const [stashingIdx, setStashingIdx] = useState<number | null>(null)
   const [stashLocInput, setStashLocInput] = useState('')
   const [selectedGearItems, setSelectedGearItems] = useState<string[]>([])
@@ -470,6 +519,15 @@ export function CaseFileDrawer({
             <FileSpreadsheet size={13} />
             角色卡
           </button>
+          {showRulesTab && (
+            <button
+              className={`aux-tab ${activeTab === 'ruleset' ? 'active' : ''}`}
+              onClick={() => onTabChange('ruleset')}
+            >
+              <BookOpen size={13} />
+              规则
+            </button>
+          )}
         </div>
 
         <button className="icon-btn" onClick={onClose} title="收起侧栏">
@@ -1065,9 +1123,83 @@ export function CaseFileDrawer({
           onSendMapMessage={onSendMapMessage}
           onClearMapChat={onClearMapChat}
         />
+      ) : activeTab === 'ruleset' && rulesetManifest ? (
+        <div className="aux-body">
+          <div className="ruleset-tab-header">
+            <div>
+              <strong>{rulesetManifest.name}</strong>
+              <span className="ruleset-id-pill">v{rulesetManifest.version}</span>
+            </div>
+            {rulesetManifest.mechanics?.modularComposer &&
+              evalRulesetWhen(rulesetManifest.mechanics.modularComposer.when, investigator) &&
+              onOpenModularComposer && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={onOpenModularComposer}
+                >
+                  <Sparkles size={13} />
+                  {rulesetManifest.mechanics.modularComposer.title}
+                </button>
+              )}
+          </div>
+
+          <div className="ruleset-kb-search">
+            <Search size={13} className="muted-icon" />
+            <input
+              type="text"
+              value={kbQuery}
+              onChange={(e) => setKbQuery(e.target.value)}
+              placeholder="搜索本地规则知识库（种族、职业、法术组件、怪物、背景）…"
+            />
+          </div>
+
+          {rulesetManifest.knowledge?.categories &&
+            rulesetManifest.knowledge.categories.length > 0 && (
+              <div className="filter-row">
+                <button
+                  type="button"
+                  className={`filter-chip ${kbCategory === '' ? 'active' : ''}`}
+                  onClick={() => setKbCategory('')}
+                >
+                  全部
+                </button>
+                {rulesetManifest.knowledge.categories.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    className={`filter-chip ${kbCategory === cat.id ? 'active' : ''}`}
+                    onClick={() => setKbCategory(cat.id)}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+          {kbLoading ? (
+            <div className="ruleset-kb-empty">正在检索规则知识库…</div>
+          ) : kbItems.length === 0 ? (
+            <div className="ruleset-kb-empty">未找到匹配词条，可换个关键词或切换分类。</div>
+          ) : (
+            <div className="ruleset-kb-list">
+              {kbItems.map((item, idx) => (
+                <div key={`${item.source}-${idx}`} className="ruleset-kb-card">
+                  <div className="ruleset-kb-card-head">
+                    <strong>{item.title}</strong>
+                    <span className="ruleset-kb-cat">{item.category}</span>
+                  </div>
+                  <div className="ruleset-kb-card-body">
+                    <MarkdownContent content={item.content} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       ) : (
         <div className="aux-body">
-          {campaignStatus === 'chargen' && (
+          {campaignStatus === 'chargen' && !tutorialMode && (
             <>
               <input
                 ref={fileInputRef}
@@ -1125,6 +1257,19 @@ export function CaseFileDrawer({
             <div style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
               {investigator.occupation} · 住地：{investigator.residence}
             </div>
+            {(rulesetManifest?.sheet?.identityFields ?? []).length > 0 && (
+              <div className="sheet-identity-row">
+                {(rulesetManifest?.sheet?.identityFields ?? []).map((f) => {
+                  const val = investigator.rulesetData?.identity?.[f.key]
+                  if (!val) return null
+                  return (
+                    <span key={f.key} className="sheet-identity-pill">
+                      {f.label}：{val}
+                    </span>
+                  )
+                })}
+              </div>
+            )}
             <div style={{ color: 'var(--text-muted)', marginTop: 3, fontSize: 11.5 }}>
               信用评级 {investigator.creditRating} · {investigator.cash}
             </div>
@@ -1155,7 +1300,184 @@ export function CaseFileDrawer({
               <span>移动力 MOV</span>
               <strong className="tabular">{investigator.vitals.mov}</strong>
             </div>
+            {(rulesetManifest?.sheet?.extraResources ?? [])
+              .filter((r) => evalRulesetWhen(r.when, investigator))
+              .map((r) => {
+                const val = investigator.rulesetData?.extraResources?.[r.key] ?? r.default ?? 0
+                return (
+                  <div key={r.key} className="char-cell">
+                    <span>{r.label}</span>
+                    <strong className="tabular">{String(val)}</strong>
+                  </div>
+                )
+              })}
           </div>
+
+          {(rulesetManifest?.sheet?.customSections ?? [])
+            .filter((sec) => evalRulesetWhen(sec.when, investigator))
+            .map((sec) => {
+              const rawVal = investigator.rulesetData?.sections?.[sec.id]
+              if (sec.kind === 'status_modes') {
+                const curMode = String(rawVal ?? sec.modes?.[0]?.id ?? '')
+                const curObj = sec.modes?.find((m) => m.id === curMode)
+                return (
+                  <div key={sec.id} className="ruleset-section-card">
+                    <div className="ruleset-section-head">
+                      <strong>{sec.title}</strong>
+                    </div>
+                    <div className="ruleset-mode-bar">
+                      {(sec.modes ?? []).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`ruleset-mode-btn ${curMode === m.id ? 'active' : ''}`}
+                          onClick={() => void onUpdateRulesetSection?.(sec.id, m.id)}
+                          title={m.summary || m.label}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    {curObj?.summary && (
+                      <div className="ruleset-section-hint">{curObj.summary}</div>
+                    )}
+                  </div>
+                )
+              }
+
+              if (sec.kind === 'abilities') {
+                const list = Array.isArray(rawVal) ? (rawVal as Array<Record<string, unknown>>) : []
+                const composer = rulesetManifest?.mechanics?.modularComposer
+                const showComposer =
+                  composer &&
+                  composer.targetSectionId === sec.id &&
+                  evalRulesetWhen(composer.when, investigator) &&
+                  Boolean(onOpenModularComposer)
+                const slotLimit = investigator.rulesetData?.extraResources?.memorySlots
+                return (
+                  <div key={sec.id} className="ruleset-section-card">
+                    <div className="ruleset-section-head">
+                      <strong>
+                        {sec.title}
+                        {slotLimit !== undefined && (
+                          <span className="ruleset-slot-count tabular">
+                            （{list.length} / {String(slotLimit)}）
+                          </span>
+                        )}
+                      </strong>
+                      {showComposer && (
+                        <button
+                          type="button"
+                          className="handout-sync-btn"
+                          onClick={onOpenModularComposer}
+                        >
+                          <Sparkles size={11} />
+                          构筑
+                        </button>
+                      )}
+                    </div>
+                    {list.length === 0 ? (
+                      <div className="ruleset-section-empty">暂未记录能力或法术。</div>
+                    ) : (
+                      <div className="ruleset-item-list">
+                        {list.map((ab, idx) => {
+                          const abName = String(ab.name ?? `项目 #${idx + 1}`)
+                          const cost = Number(ab.cost ?? 0)
+                          const canSpendMp = cost <= investigator.vitals.mp
+                          return (
+                            <div key={idx} className="ruleset-item-row">
+                              <div className="ruleset-item-main">
+                                <div className="ruleset-item-title">
+                                  <strong>{abName}</strong>
+                                  {cost > 0 && (
+                                    <span className="ruleset-cost-pill tabular">消耗 {cost}</span>
+                                  )}
+                                </div>
+                                {Boolean(ab.components) && (
+                                  <div className="ruleset-item-sub">{String(ab.components)}</div>
+                                )}
+                                {Boolean(ab.effect) && (
+                                  <div className="ruleset-item-desc">{String(ab.effect)}</div>
+                                )}
+                              </div>
+                              {liveMode && onCastAbility && cost > 0 && (
+                                <div className="ruleset-item-actions">
+                                  <button
+                                    type="button"
+                                    className="ruleset-cast-btn"
+                                    disabled={!canSpendMp}
+                                    onClick={() =>
+                                      void onCastAbility({ name: abName, cost, useHpFallback: false })
+                                    }
+                                    title={canSpendMp ? `消耗 ${cost} 点魔力发动` : '当前魔力不足'}
+                                  >
+                                    施放
+                                  </button>
+                                  {sec.allowHpFallback && !canSpendMp && (
+                                    <button
+                                      type="button"
+                                      className="ruleset-cast-btn danger"
+                                      onClick={() =>
+                                        void onCastAbility({
+                                          name: abName,
+                                          cost,
+                                          useHpFallback: true,
+                                        })
+                                      }
+                                      title="奋力一搏：消耗等量体力替代魔力值发动"
+                                    >
+                                      <Flame size={11} />
+                                      以血代蓝
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+
+              if (sec.kind === 'traits') {
+                const list = Array.isArray(rawVal) ? (rawVal as Array<Record<string, unknown>>) : []
+                return (
+                  <div key={sec.id} className="ruleset-section-card">
+                    <div className="ruleset-section-head">
+                      <strong>{sec.title}</strong>
+                    </div>
+                    {list.length === 0 ? (
+                      <div className="ruleset-section-empty">尚未登记。</div>
+                    ) : (
+                      <div className="ruleset-item-list">
+                        {list.map((tr, idx) => (
+                          <div key={idx} className="ruleset-item-row">
+                            <div className="ruleset-item-main">
+                              <div className="ruleset-item-title">
+                                <strong>{String(tr.name ?? `特质 #${idx + 1}`)}</strong>
+                                {Boolean(tr.category) && (
+                                  <span className="ruleset-kb-cat">{String(tr.category)}</span>
+                                )}
+                              </div>
+                              {Boolean(tr.effect) && (
+                                <div className="ruleset-item-desc">{String(tr.effect)}</div>
+                              )}
+                              {Boolean(tr.cooldownNote) && (
+                                <div className="ruleset-item-sub">{String(tr.cooldownNote)}</div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+
+              return null
+            })}
 
           <div className="inventory-card">
             <button

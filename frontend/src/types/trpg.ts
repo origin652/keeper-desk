@@ -187,6 +187,13 @@ export type StreamEntry =
       weather?: string
       timestamp?: string
     }
+  | {
+      id: string
+      type: 'tutorial_rule_tip'
+      timestamp?: string
+      topic: string
+      content: string
+    }
 
 export interface ActRecord {
   id: string
@@ -254,6 +261,207 @@ export interface InvestigatorSheet {
   backstory: Array<{ label: string; value: string }>
   gear: string[]
   stashedGear?: StashedItem[]
+  rulesetData?: InvestigatorRulesetData
+}
+
+export interface InvestigatorRulesetData {
+  identity?: Record<string, string>
+  extraResources?: Record<string, number | string>
+  sections?: Record<string, unknown>
+  cooldowns?: Record<string, string>
+}
+
+export interface RulesetExternalDomain {
+  kind: 'wiki' | 'module' | string
+  id: string
+  name: string
+  domain: string
+  url: string
+  disclaimer?: string
+}
+
+export interface RulesetEra {
+  id: string
+  name: string
+  summary?: string
+  techLevel?: string
+  namingStyle?: string
+  forbiddenConcepts?: string[]
+  promptAddon?: string
+}
+
+export interface RulesetCustomSection {
+  id: string
+  title: string
+  kind: 'traits' | 'abilities' | 'status_modes' | 'key_value'
+  when?: string
+  fields?: string[]
+  resourceKey?: string
+  allowHpFallback?: boolean
+  modes?: Array<{ id: string; label: string; summary?: string }>
+}
+
+export interface RulesetRollModifier {
+  id: string
+  label: string
+  trigger: 'after_roll' | 'on_push' | 'on_fumble'
+  effect: 'upgrade_success_level' | 'bonus_dice' | 'invert_to_critical'
+  maxOutcome?: RollOutcome
+  value?: number
+  cooldownGameHours?: number
+  whenSectionHas?: { sectionId: string; category?: string }
+  when?: string
+}
+
+export interface RulesetComposerOption {
+  id: string
+  label: string
+  cost: number
+  rarity?: string
+  summary?: string
+  isReduction?: boolean
+}
+
+export interface RulesetModularComposer {
+  id: string
+  title: string
+  targetSectionId: string
+  when?: string
+  minCost?: number
+  maxReduction?: number
+  dimensions: Array<{
+    id: string
+    label: string
+    required?: boolean
+    multi?: boolean
+    options: RulesetComposerOption[]
+  }>
+}
+
+export interface RulesetRemoteModuleSource {
+  id: string
+  name: string
+  type: 'json_index' | 'http_search'
+  indexUrl?: string
+  searchUrlTemplate?: string
+  disclaimer?: string
+  downloadMode?: string
+}
+
+export interface RulesetSidebarBadge {
+  type: 'resource' | 'status_mode' | 'trait_count' | 'ability_count'
+  key?: string
+  sectionId?: string
+  label?: string
+  when?: string
+}
+
+export interface RulesetTutorialConfig {
+  enabled: boolean
+  title: string
+  summary: string
+  estimatedMinutes?: number
+  era?: string
+  location?: string
+  forceBeginnerMode?: boolean
+  disableSheetImport?: boolean
+  explainHiddenRolls?: boolean
+  checkpoints?: string[]
+}
+
+export interface RulesetManifest {
+  schemaVersion?: number
+  id: string
+  name: string
+  shortName?: string
+  version: string
+  author?: string
+  description?: string
+  tags?: string[]
+  engine?: string
+  extends?: string | null
+  builtin?: boolean
+  locked?: boolean
+  fromCampaignSnapshot?: boolean
+  hasKnowledgeBase?: boolean
+  hasExcelMapping?: boolean
+  bundledScenarioCount?: number
+  externalDomains?: RulesetExternalDomain[]
+  externalConsentGranted?: boolean
+  terminology?: {
+    investigator?: string
+    keeper?: string
+    sanity?: string
+    magicPoints?: string
+    luck?: string
+    hp?: string
+    currency?: string
+  }
+  knowledge?: {
+    dir?: string
+    categories?: Array<{ id: string; label: string }>
+    injectTocIntoPrompt?: boolean
+  }
+  worldgen?: {
+    realEventMode?: 'direct' | 'adapt_to_setting' | 'disabled'
+    realEventAdaptPrompt?: string
+    preferencePlaceholder?: string
+    eras?: RulesetEra[]
+    wikiSources?: Array<{
+      id: string
+      name: string
+      type: string
+      apiUrl: string
+      usage?: string
+      description?: string
+      disclaimer?: string
+    }>
+  }
+  sheet?: {
+    identityFields?: Array<{
+      key: string
+      label: string
+      placeholder?: string
+      options?: string[]
+      allowCustom?: boolean
+    }>
+    extraResources?: Array<{
+      key: string
+      label: string
+      formula?: string
+      default?: number | string
+      when?: string
+    }>
+    customSections?: RulesetCustomSection[]
+  }
+  mechanics?: {
+    enableMadnessBout?: boolean
+    allowHpForMp?: boolean
+    noPushSkills?: string[]
+    rollModifiers?: RulesetRollModifier[]
+    modularComposer?: RulesetModularComposer
+  }
+  moduleSources?: {
+    inheritCoreSources?: boolean
+    allowFreeGenerate?: boolean
+    allowLocalUpload?: boolean
+    bundledScenariosDir?: string
+    remoteSources?: RulesetRemoteModuleSource[]
+  }
+  ui?: {
+    showRulesTab?: boolean
+    sidebarIdentityKeys?: string[]
+    sidebarBadges?: RulesetSidebarBadge[]
+  }
+  tutorial?: RulesetTutorialConfig
+}
+
+export interface RulesetKbItem {
+  category: string
+  title: string
+  tags: string
+  content: string
+  source: string
 }
 
 export interface PlayerNote {
@@ -395,8 +603,20 @@ export interface CampaignSummary {
   acts?: ActRecord[]
   kpDirective?: string
   difficultyMode?: 'classic' | 'beginner'
-  moduleOrigin?: 'original' | 'upload' | 'online_free' | 'cnmods'
+  moduleOrigin?:
+    | 'original'
+    | 'upload'
+    | 'online_free'
+    | 'cnmods'
+    | 'ruleset_bundled'
+    | 'ruleset_remote'
+    | 'tutorial'
   moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
   sourceModuleTitle?: string
   shelved?: boolean
+  rulesetId?: string
+  rulesetName?: string
+  rulesetShortName?: string
+  rulesetEraId?: string
+  tutorialMode?: boolean
 }

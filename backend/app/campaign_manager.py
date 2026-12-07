@@ -84,6 +84,12 @@ class CampaignManager:
         source_module_text: str = "",
         source_module_key: str = "",
         difficulty_mode: str = "classic",
+        ruleset_id: str = "coc7e",
+        ruleset_name: str = "克苏鲁的呼唤 7e（标准主规则）",
+        ruleset_short_name: str = "CoC 7e",
+        ruleset_era_id: str = "",
+        tutorial_mode: bool = False,
+        ruleset_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -101,9 +107,13 @@ class CampaignManager:
 
         scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
         region = archive_region if archive_region in {"any", "random", "us", "eu", "cn"} else "any"
-        origin = module_origin if module_origin in {"original", "upload", "online_free", "cnmods"} else "original"
+        origin = (
+            module_origin
+            if module_origin in {"original", "upload", "online_free", "cnmods", "ruleset_bundled", "ruleset_remote", "tutorial"}
+            else "original"
+        )
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else ("reskin" if origin != "original" else "")
-        diff_mode = difficulty_mode if difficulty_mode in {"classic", "beginner"} else "classic"
+        diff_mode = "beginner" if tutorial_mode else (difficulty_mode if difficulty_mode in {"classic", "beginner"} else "classic")
 
         if source_module_text.strip():
             (cdir / ".internal" / "source_module.md").write_text(
@@ -111,35 +121,49 @@ class CampaignManager:
             )
 
         db = CampaignDB(cdir)
-        title = f"{preference[:16]} · 新档案" if preference.strip() else "新调查团（演化中）"
+        manifest = (ruleset_snapshot or {}).get("manifest") if isinstance(ruleset_snapshot, dict) else None
+        tut_cfg = (manifest or {}).get("tutorial") if isinstance(manifest, dict) else {}
+        if tutorial_mode and isinstance(tut_cfg, dict) and tut_cfg.get("title"):
+            title = str(tut_cfg["title"])
+        else:
+            title = f"{preference[:16]} · 新档案" if preference.strip() else "新调查团（演化中）"
+        init_era = str(tut_cfg.get("era") or "教学模式") if (tutorial_mode and isinstance(tut_cfg, dict)) else "演化中"
+        init_loc = str(tut_cfg.get("location") or "待定") if (tutorial_mode and isinstance(tut_cfg, dict)) else "待定"
         meta = db.update_meta(
             {
                 "id": cid,
                 "title": title,
-                "era": "演化中",
-                "location": "待定",
-                "inGameTime": "筹备中",
+                "era": init_era,
+                "location": init_loc,
+                "inGameTime": "教学准备中" if tutorial_mode else "筹备中",
                 "weather": "—",
                 "clockMinutes": 9 * 60,
                 "day": 1,
                 "status": "prequel",
                 "investigatorName": "待车卡",
                 "preference": preference.strip(),
-                "useRealEventSearch": bool(use_real_event_search),
-                "useScifiSparks": bool(use_scifi_sparks),
-                "campaignScope": scope,
+                "useRealEventSearch": False if tutorial_mode else bool(use_real_event_search),
+                "useScifiSparks": False if tutorial_mode else bool(use_scifi_sparks),
+                "campaignScope": "short" if tutorial_mode else scope,
                 "difficultyMode": diff_mode,
                 "archiveRegion": region,
                 "kpDirective": kp_directive.strip()[:800],
-                "moduleOrigin": origin,
+                "moduleOrigin": "tutorial" if tutorial_mode else origin,
                 "moduleMode": m_mode,
                 "sourceModuleTitle": source_module_title.strip(),
                 "sourceModuleKey": source_module_key.strip(),
                 "kpModel": kp_model.strip(),
                 "kpThoughtLevel": kp_thought_level.strip(),
                 "npcModelTier": npc_model_tier or "inherit",
+                "rulesetId": str(ruleset_id or "coc7e"),
+                "rulesetName": str(ruleset_name or "克苏鲁的呼唤 7e（标准主规则）"),
+                "rulesetShortName": str(ruleset_short_name or "CoC 7e"),
+                "rulesetEraId": str(ruleset_era_id or ""),
+                "tutorialMode": bool(tutorial_mode),
             }
         )
+        if isinstance(ruleset_snapshot, dict):
+            db.set_kv("ruleset_snapshot", ruleset_snapshot)
 
         # Seed default blank investigator state
         chars = {"STR": 50, "CON": 50, "SIZ": 55, "DEX": 50, "APP": 50, "INT": 60, "POW": 50, "EDU": 60}
@@ -181,7 +205,17 @@ class CampaignManager:
             ],
             "gear": [],
             "stashedGear": [],
+            "rulesetData": {
+                "identity": {},
+                "extraResources": {},
+                "sections": {},
+                "cooldowns": {},
+            },
         }
+        if isinstance(manifest, dict):
+            from app.ruleset_manager import apply_ruleset_sheet_overrides
+
+            blank_sheet = apply_ruleset_sheet_overrides(blank_sheet, manifest)
         db.set_kv("investigator_sheet", blank_sheet)
         return meta
 
@@ -236,6 +270,7 @@ class CampaignManager:
             "mapBoard": db.get_map_board(),
             "madnessBout": db.get_kv("madness_bout", None),
             "characterBoard": db.get_kv("character_board", {"characters": [], "relations": []}),
+            "rulesetSnapshot": db.get_kv("ruleset_snapshot", None),
         }
 
     def save_player_notes(self, campaign_id: str, notes: list[dict[str, Any]]) -> list[dict[str, Any]]:

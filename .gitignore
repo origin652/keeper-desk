@@ -5,8 +5,11 @@ runtime_config.json
 .env.*
 !.env.example
 
-# Personal Campaign Saves & Local Databases
+# Personal Campaign Saves, External Ruleset Packs & Local Databases
 campaigns/
+/rulesets/
+.ruleset_cache/
+ruleset_consents.json
 *.db
 *.db-shm
 *.db-wal

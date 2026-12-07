@@ -115,6 +115,7 @@ _CTX_DB: contextvars.ContextVar[CampaignDB | None] = contextvars.ContextVar("kee
 _CTX_CDIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("keeper_cdir", default=None)
 _CTX_HFILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("keeper_hfile", default=None)
 _CTX_BURL: contextvars.ContextVar[str | None] = contextvars.ContextVar("keeper_burl", default=None)
+_CTX_RMGR: contextvars.ContextVar[Any] = contextvars.ContextVar("keeper_rmgr", default=None)
 
 
 def _cdir() -> Path:
@@ -140,17 +141,36 @@ def _db() -> CampaignDB:
     return DB
 
 
+def _rmgr() -> Any:
+    return _CTX_RMGR.get()
+
+
+def _active_ruleset_manifest() -> dict[str, Any] | None:
+    db = _db()
+    meta = db.get_meta()
+    rid = str(meta.get("rulesetId") or "coc7e")
+    snap = db.get_kv("ruleset_snapshot", None)
+    rmgr = _rmgr()
+    if rmgr is not None:
+        return rmgr.get_manifest(rid, snapshot=snap)
+    if isinstance(snap, dict) and isinstance(snap.get("manifest"), dict):
+        return snap["manifest"]
+    return None
+
+
 @contextmanager
 def use_campaign_context(
     db: CampaignDB,
     campaign_dir: Path,
     history_file: Path,
     bridge_url: str = "",
+    ruleset_mgr: Any = None,
 ) -> Iterator[None]:
     t1 = _CTX_DB.set(db)
     t2 = _CTX_CDIR.set(Path(campaign_dir).resolve())
     t3 = _CTX_HFILE.set(Path(history_file).resolve())
     t4 = _CTX_BURL.set(bridge_url)
+    t5 = _CTX_RMGR.set(ruleset_mgr)
     try:
         yield
     finally:
@@ -158,6 +178,7 @@ def use_campaign_context(
         _CTX_CDIR.reset(t2)
         _CTX_HFILE.reset(t3)
         _CTX_BURL.reset(t4)
+        _CTX_RMGR.reset(t5)
 
 
 def _push_ui_event(event_type: str, payload: dict[str, Any]) -> None:
@@ -461,6 +482,27 @@ def hidden_roll(
                 sk["ticked"] = True
                 _save_sheet(sheet, sync_excel=True)
                 break
+
+    # In Tutorial Mode, emit ONE gentle educational card on the FIRST hidden roll (zero spoilers/numbers!)
+    meta = _db().get_meta()
+    if meta.get("tutorialMode"):
+        explained = list(_db().get_kv("tutorial_explained_topics", []) or [])
+        if "hidden_roll" not in explained:
+            explained.append("hidden_roll")
+            _db().set_kv("tutorial_explained_topics", explained)
+            tip_entry = {
+                "id": f"tut-hidden-{uuid.uuid4().hex[:8]}",
+                "type": "tutorial_rule_tip",
+                "timestamp": meta.get("inGameTime", ""),
+                "topic": "暗骰机制（Hidden Roll）",
+                "content": (
+                    "刚才守秘人在后台悄悄进行了一次**暗骰**。\n\n"
+                    "**什么是暗骰？** 当检定结果本身如果暴露就会引发“上帝视角猜真相”时（例如：判断对方是否撒谎的心理学、是否察觉暗处潜伏/陷阱的被动侦查或聆听、辨别伪造品与毒物），守秘人会替你在后台私下掷骰并直接把对应感知写进叙事。\n\n"
+                    "**正式团里不会弹出本提示**——这是教学模式特意为你演示的一次幕后透视，具体点数与暗仓信息仍会为你保留悬念！"
+                ),
+            }
+            _db().append_stream_entry(tip_entry)
+            _push_ui_event("stream_entry", {"entry": tip_entry})
 
     return {
         "secret": True,
@@ -1063,6 +1105,12 @@ def update_investigator_sheet(
                 stashed.append(obj)
     sheet["stashedGear"] = stashed
 
+    manifest = _active_ruleset_manifest()
+    if manifest:
+        from app.ruleset_manager import apply_ruleset_sheet_overrides
+
+        sheet = apply_ruleset_sheet_overrides(sheet, manifest)
+
     saved = _save_sheet(sheet, sync_excel=True)
     return {"saved": True, "excel_file": saved["excelFileName"], "investigator": saved}
 
@@ -1081,6 +1129,22 @@ def inspect_excel_file(relative_path: str) -> dict[str, Any]:
         s["name"] == "技能表" for s in info["sheets"]
     ):
         info["standard_coc7_parsed"] = read_standard_excel_to_state(safe_path)
+    else:
+        rmgr = _rmgr()
+        db = _db()
+        meta = db.get_meta()
+        rid = str(meta.get("rulesetId") or "coc7e")
+        snap = db.get_kv("ruleset_snapshot", None)
+        mapping = rmgr.get_excel_mapping(rid, snapshot=snap) if rmgr else (snap or {}).get("excelMapping")
+        if isinstance(mapping, dict):
+            try:
+                from .excel_sheet import read_mapped_excel_to_state
+
+                info["ruleset_mapped_parsed"] = read_mapped_excel_to_state(
+                    safe_path, mapping, manifest=_active_ruleset_manifest()
+                )
+            except Exception as exc:
+                info["ruleset_mapped_error"] = str(exc)
     return info
 
 
@@ -2270,6 +2334,110 @@ def read_source_module(offset: int = 0, limit: int = 8000) -> dict[str, Any]:
         "hasMore": end < total,
         "text": chunk,
     }
+
+
+@mcp.tool()
+def query_ruleset_kb(query: str, category: str = "", limit: int = 6) -> dict[str, Any]:
+    """查询当前跑团规则包的本地知识库（种族、职业、法术组件、怪物卡、背景设定等）。"""
+    db = _db()
+    meta = db.get_meta()
+    rid = str(meta.get("rulesetId") or "coc7e")
+    snap = db.get_kv("ruleset_snapshot", None)
+    rmgr = _rmgr()
+    if rmgr is not None:
+        items = rmgr.query_kb(rid, query, category=category, limit=limit, snapshot=snap)
+    elif isinstance(snap, dict) and isinstance(snap.get("kbEntries"), list):
+        ql = str(query or "").strip().lower()
+        cl = str(category or "").strip().lower()
+        items = []
+        for ent in snap["kbEntries"]:
+            if not isinstance(ent, dict):
+                continue
+            if cl and str(ent.get("category") or "").lower() != cl:
+                continue
+            if ql and ql not in f"{ent.get('title', '')} {ent.get('tags', '')} {ent.get('content', '')}".lower():
+                continue
+            items.append(ent)
+            if len(items) >= max(1, min(20, int(limit or 6))):
+                break
+    else:
+        items = []
+    return {"rulesetId": rid, "query": query, "category": category, "count": len(items), "items": items}
+
+
+@mcp.tool()
+def search_ruleset_wiki(source_id: str, query: str, limit: int = 3) -> dict[str, Any]:
+    """检索当前规则包白名单中声明的外部 MediaWiki 百科（需已获用户域名授权；失败自动降级）。"""
+    import asyncio as _asyncio
+
+    db = _db()
+    meta = db.get_meta()
+    rid = str(meta.get("rulesetId") or "coc7e")
+    snap = db.get_kv("ruleset_snapshot", None)
+    rmgr = _rmgr()
+    if rmgr is None:
+        return {"ok": False, "error": "RulesetManager 未初始化", "results": []}
+    proxy = resolve_archive_proxy(_hfile())
+    try:
+        return _asyncio.run(
+            rmgr.search_wiki(
+                rid,
+                source_id,
+                query,
+                limit=max(1, min(5, int(limit or 3))),
+                proxy_url=proxy,
+                snapshot=snap,
+            )
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "results": []}
+
+
+@mcp.tool()
+def update_investigator_ruleset_data(
+    identity_patch: dict[str, Any] | None = None,
+    extra_resources_patch: dict[str, Any] | None = None,
+    section_id: str = "",
+    section_value: Any = None,
+    cooldown_key: str = "",
+    cooldown_until: str = "",
+) -> dict[str, Any]:
+    """更新当前调查员的规则包扩展字段（如身份/血脉、特质/天赋、法术/能力槽、姿态状态与冷却），并自动重算规则包衍生属性。"""
+    sheet = _get_sheet()
+    rs_data = dict(sheet.get("rulesetData") or {})
+    ident = dict(rs_data.get("identity") or {})
+    extra = dict(rs_data.get("extraResources") or {})
+    secs = dict(rs_data.get("sections") or {})
+    cools = dict(rs_data.get("cooldowns") or {})
+
+    if isinstance(identity_patch, dict):
+        for k, v in identity_patch.items():
+            ident[str(k)] = v
+    if isinstance(extra_resources_patch, dict):
+        for k, v in extra_resources_patch.items():
+            extra[str(k)] = v
+    if section_id.strip():
+        secs[section_id.strip()] = section_value
+    if cooldown_key.strip():
+        if cooldown_until.strip():
+            cools[cooldown_key.strip()] = cooldown_until.strip()
+        else:
+            cools.pop(cooldown_key.strip(), None)
+
+    rs_data["identity"] = ident
+    rs_data["extraResources"] = extra
+    rs_data["sections"] = secs
+    rs_data["cooldowns"] = cools
+    sheet["rulesetData"] = rs_data
+
+    manifest = _active_ruleset_manifest()
+    if manifest:
+        from app.ruleset_manager import apply_ruleset_sheet_overrides
+
+        sheet = apply_ruleset_sheet_overrides(sheet, manifest)
+
+    saved = _save_sheet(sheet, sync_excel=True)
+    return {"saved": True, "rulesetData": saved.get("rulesetData"), "vitals": saved.get("vitals")}
 
 
 if __name__ == "__main__":

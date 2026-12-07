@@ -1686,7 +1686,7 @@
   margin: 0 0 10px;
   font-size: 13.5px;
   line-height: 1.84;
-  text-indent: 2em;
+  text-indent: 0;
 }
 
 .paper-marginalia {

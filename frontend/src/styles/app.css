@@ -4412,8 +4412,10 @@
   border-color: var(--warn);
 }
 
+.modal-card.novel-modal,
 .novel-modal {
   width: min(980px, 94vw);
+  max-width: 980px;
   height: min(760px, 88vh);
   display: flex;
   flex-direction: column;
@@ -4422,6 +4424,10 @@
 }
 
 .novel-modal .modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 13px 18px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -4841,8 +4847,10 @@
 /* =========================================================
    Existing Module Setup & Global KP Directive Controls
    ========================================================= */
+.modal-card.modal-card-wide,
 .modal-card-wide {
   width: min(600px, 94vw);
+  max-width: 600px;
   max-height: 90vh;
   overflow-y: auto;
 }

@@ -1873,7 +1873,7 @@ async def _run_prequel_background(
         )
         m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
 
-        # FAST TUTORIAL MODE BOOT: skip random prequel evolution & history dedup!
+        # FAST TUTORIAL MODE BOOT: skip random prequel evolution & full-screen worldgen loader — stream opening directly into chat!
         if tutorial_mode:
             track_id = str(meta.get("tutorialTrackId") or "")
             rs_manifest = ruleset_mgr.get_manifest(rs_id, snapshot=rs_snap)
@@ -1891,6 +1891,17 @@ async def _run_prequel_background(
             else:
                 meta = db.update_meta({"status": "chargen", "difficultyMode": "beginner"})
 
+            await hub.broadcast(
+                campaign_id,
+                "focus",
+                {
+                    "text": (
+                        "教学守秘人正在布置专项演练舞台…"
+                        if is_preset_track
+                        else "教学守秘人正在准备引导开场白…"
+                    )
+                },
+            )
             fresh_handle = await _ensure_campaign_session(campaign_id)
             if kp_model:
                 try:
@@ -1930,26 +1941,21 @@ async def _run_prequel_background(
                     "2. 不要一次性把所有属性和技能全甩出来，只推进**车卡第 1 步**（例如请玩家挑选身份/职业，扩展规则包先介绍可选种族与职业特色），并给出清晰易选的推荐选项；\n"
                     "3. 严禁剧透暗仓真相。"
                 )
+
+            stream_id = f"kp-tut-brief-{uuid.uuid4().hex[:8]}"
+            ts_label = "专项演练" if is_preset_track else "新手引导"
+            await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": ts_label})
             briefing_text = await acp_mgr.send_prompt(
-                fresh_handle, briefing_prompt, suppress_stream=True, timeout=300
+                fresh_handle, briefing_prompt, suppress_stream=False, timeout=300
             )
-            divider = {
-                "id": f"div-tut-{uuid.uuid4().hex[:6]}",
-                "type": "system_divider",
-                "label": (
-                    f"专项演练已就绪（预设角色直进） · {meta.get('title', '专项演练')}"
-                    if is_preset_track
-                    else f"新手引导模式已就绪 · {meta.get('title', '教学短团')}"
-                ),
-            }
-            db.append_stream_entry(divider)
+            cleaned_brief = sanitize_leaked_thought_text(briefing_text or "").strip()
             meta = db.get_meta()
             brief_entry = {
-                "id": f"kp-tut-brief-{uuid.uuid4().hex[:8]}",
+                "id": stream_id,
                 "type": "kp_narration",
-                "timestamp": "专项演练" if is_preset_track else "新手引导",
+                "timestamp": ts_label,
                 "sceneTag": meta.get("title", "新手引导"),
-                "content": briefing_text
+                "content": cleaned_brief
                 or (
                     "欢迎进入专项教学演练！预设角色卡已为你准备就绪，我们直接进入第一关实操。"
                     if is_preset_track
@@ -1957,13 +1963,20 @@ async def _run_prequel_background(
                 ),
             }
             db.append_stream_entry(brief_entry)
+            await hub.broadcast(campaign_id, "kp_stream_end", {"id": stream_id, "entry": brief_entry})
+            await hub.broadcast(campaign_id, "focus", {"text": None})
+            await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+            inv_now = db.get_kv("investigator_sheet", None)
+            if inv_now:
+                await hub.broadcast(campaign_id, "sheet_updated", {"investigator": inv_now})
             await hub.broadcast(
                 campaign_id,
                 "prequel_complete",
                 {
                     "meta": meta,
-                    "entries": [divider, brief_entry],
-                    "investigator": db.get_kv("investigator_sheet", None),
+                    "entries": [brief_entry],
+                    "investigator": inv_now,
+                    "silentToast": True,
                     "models": {
                         "availableModels": fresh_handle.available_models,
                         "currentModelId": fresh_handle.current_model_id,

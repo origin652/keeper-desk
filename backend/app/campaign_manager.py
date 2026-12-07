@@ -157,7 +157,7 @@ class CampaignManager:
                 "weather": "—",
                 "clockMinutes": 9 * 60,
                 "day": 1,
-                "status": "prequel",
+                "status": ("active" if preset_sheet else "chargen") if tutorial_mode else "prequel",
                 "investigatorName": str(preset_sheet.get("name") or "待车卡") if isinstance(preset_sheet, dict) else "待车卡",
                 "preference": preference.strip(),
                 "useRealEventSearch": False if tutorial_mode else bool(use_real_event_search),
@@ -295,6 +295,18 @@ class CampaignManager:
                 blank_sheet["vitals"]["mp"] = blank_sheet["vitals"]["mpMax"]
                 blank_sheet["vitals"]["hp"] = blank_sheet["vitals"]["hpMax"]
         db.set_kv("investigator_sheet", blank_sheet)
+        if tutorial_mode:
+            db.append_stream_entry(
+                {
+                    "id": f"div-tut-{uuid.uuid4().hex[:6]}",
+                    "type": "system_divider",
+                    "label": (
+                        f"专项演练已就绪（预设角色直进） · {meta.get('title', '专项演练')}"
+                        if preset_sheet
+                        else f"新手引导模式已就绪 · {meta.get('title', '教学短团')}"
+                    ),
+                }
+            )
         return meta
 
     def delete_campaign(self, campaign_id: str) -> bool:

@@ -511,6 +511,7 @@ export function App() {
         } else if (type === 'kp_stream_end') {
           const finalEntry = payload.entry as StreamEntry | null
           setStreamingKp(null)
+          setFocusStatus(null)
           if (finalEntry) {
             setEntries((prev) =>
               prev.some((e) => e.id === finalEntry.id) ? prev : [...prev, finalEntry]
@@ -626,6 +627,7 @@ export function App() {
             | { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string }
             | undefined
           setPrequelState((prev) => ({ ...prev, running: false }))
+          setFocusStatus(null)
           setDownloadPrompt(null)
           setDownloadError('')
           lastAutoOpenedDownloadRef.current = ''
@@ -636,7 +638,11 @@ export function App() {
             )
           }
           if (newEntries.length) {
-            setEntries((prev) => [...prev, ...newEntries])
+            setEntries((prev) => {
+              const seen = new Set(prev.map((e) => e.id))
+              const fresh = newEntries.filter((e) => !seen.has(e.id))
+              return fresh.length ? [...prev, ...fresh] : prev
+            })
           }
           if (invSheet) {
             setInvestigator(invSheet)
@@ -652,7 +658,9 @@ export function App() {
                 : prev
             )
           }
-          showToast('前传演化完成，进入 KP 指导车卡阶段')
+          if (!payload.silentToast) {
+            showToast('前传演化完成，进入 KP 指导车卡阶段')
+          }
         } else if (type === 'usage_update') {
           const used = Number(payload.used ?? 0)
           const size = Number(payload.size ?? 1048576)
@@ -759,6 +767,7 @@ export function App() {
           showToast('已取消本次开团并清理未完成存档')
         } else if (type === 'prequel_error' || type === 'error') {
           setPrequelState((prev) => ({ ...prev, running: false }))
+          setFocusStatus(null)
           setDownloadPrompt(null)
           setDownloadError('')
           lastAutoOpenedDownloadRef.current = ''
@@ -770,11 +779,20 @@ export function App() {
 
       ws.onopen = () => {
         if (hasConnectedOnce && !disposed) {
-          // Resync any messages persisted while the socket was temporarily disconnected
+          // Resync any messages and status persisted while the socket was temporarily disconnected
           void api
             .getCampaign(activeCampaignId)
             .then((snap) => {
               if (disposed) return
+              if (snap.meta) {
+                setCampaigns((prev) =>
+                  prev.map((c) => (c.id === activeCampaignId ? { ...c, ...snap.meta } : c))
+                )
+                setPrequelState((prev) => ({
+                  ...prev,
+                  running: snap.meta.status === 'prequel',
+                }))
+              }
               if (snap.investigator) setInvestigator(snap.investigator)
               setHandouts(snap.handouts ?? [])
               setEntries(snap.entries ?? [])
@@ -815,6 +833,33 @@ export function App() {
     closeDownloadPopup,
     removeCancelledCampaignFromUi,
   ])
+
+  // Safety-net polling while prequel overlay is visible: prevents ever getting stuck if a WS completion packet was missed
+  useEffect(() => {
+    if (!prequelState.running || !isLiveCampaign || !activeCampaignId) return
+    let stopped = false
+    const timer = window.setInterval(() => {
+      void api
+        .getCampaign(activeCampaignId)
+        .then((snap) => {
+          if (stopped) return
+          if (snap.meta && snap.meta.status !== 'prequel') {
+            setCampaigns((prev) =>
+              prev.map((c) => (c.id === activeCampaignId ? { ...c, ...snap.meta } : c))
+            )
+            if (snap.investigator) setInvestigator(snap.investigator)
+            setEntries(snap.entries ?? [])
+            setHandouts(snap.handouts ?? [])
+            setPrequelState((prev) => ({ ...prev, running: false }))
+          }
+        })
+        .catch(() => {})
+    }, 3000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [prequelState.running, isLiveCampaign, activeCampaignId])
 
   const openHandout = (handoutId: string) => {
     setHandouts((prev) =>
@@ -1460,6 +1505,16 @@ export function App() {
               }
             : prev
         )
+        if (opts.tutorialMode) {
+          setPrequelState({
+            running: false,
+            preference: '',
+            useRealEventSearch: false,
+          })
+          await loadLiveCampaign(camp.id)
+          setFocusStatus('教学守秘人正在准备引导开场白…')
+          return
+        }
         setPrequelState({
           running: true,
           preference: opts.preference,

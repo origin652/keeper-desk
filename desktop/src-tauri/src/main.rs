@@ -135,7 +135,7 @@ fn spawn_sidecar(port: u16, data_dir: &PathBuf) -> Option<Child> {
 }
 
 #[tauri::command]
-fn close_module_download_window(app: tauri::AppHandle) -> Result<(), String> {
+async fn close_module_download_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("module-download") {
         let _ = win.close();
     }
@@ -143,7 +143,7 @@ fn close_module_download_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_module_download_window(
+async fn open_module_download_window(
     app: tauri::AppHandle,
     url: String,
     title: String,
@@ -165,7 +165,7 @@ fn open_module_download_window(
 
     if let Some(existing) = app.get_webview_window("module-download") {
         let _ = existing.close();
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(120));
     }
 
     let win_title = if title.trim().is_empty() {
@@ -174,14 +174,20 @@ fn open_module_download_window(
         format!("下载魔都 CoC 模组 · {}（下载完成后将自动关闭）", title.trim())
     };
 
-    // Keep target="_blank" download buttons (common on Lanzou) inside this popup window
-    // so WebView2 on_download reliably captures the file and auto-closes the window.
+    // Keep target="_blank" download links (including inside Lanzou's download iframe) inside this
+    // popup WebView2 so on_download reliably captures the file and auto-closes the window.
     let same_win_js = r#"
         try {
-            window.open = function(u) { if (u) { window.location.href = u; } return window; };
+            window.open = function(u) {
+                if (typeof u === 'string' && u) { window.location.href = u; }
+                return window;
+            };
             document.addEventListener('click', function(ev) {
-                var a = ev.target && ev.target.closest ? ev.target.closest('a[target="_blank"]') : null;
-                if (a && a.href) { a.removeAttribute('target'); }
+                var el = ev.target;
+                var a = el && el.closest ? el.closest('a[target]') : null;
+                if (a && a.href && a.getAttribute('target') === '_blank') {
+                    a.removeAttribute('target');
+                }
             }, true);
         } catch (_) {}
     "#;
@@ -197,7 +203,7 @@ fn open_module_download_window(
     .title(&win_title)
     .inner_size(980.0, 700.0)
     .center()
-    .initialization_script(same_win_js)
+    .initialization_script_for_all_frames(same_win_js)
     .on_download(move |webview, event| {
         match event {
             DownloadEvent::Requested { url: _, destination } => {
@@ -230,7 +236,11 @@ fn open_module_download_window(
                         if std::fs::write(&tmp_marker, payload.to_string()).is_ok() {
                             let _ = std::fs::rename(&tmp_marker, &marker_for_cb);
                         }
-                        let _ = webview.window().close();
+                        let win = webview.window();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(120));
+                            let _ = win.close();
+                        });
                     }
                 }
                 true

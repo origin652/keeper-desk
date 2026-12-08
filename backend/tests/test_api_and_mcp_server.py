@@ -2854,7 +2854,7 @@ def test_map_board_merge_preserves_player_state_and_targeted_supplement(tmp_path
 def test_acp_read_loop_eof_fails_pending_futures_immediately():
     import asyncio
     from types import SimpleNamespace
-    from app.acp_client import AcpManager, AcpSessionHandle
+    from app.acp_client import AcpSessionHandle, AcpSessionManager
 
     class _FakeStream:
         def __init__(self, data: bytes = b""):
@@ -2867,7 +2867,7 @@ def test_acp_read_loop_eof_fails_pending_futures_immediately():
             return self._data
 
     async def _run():
-        mgr = AcpManager(project_root=Path("."))
+        mgr = AcpSessionManager(project_root=Path("."))
         fake_proc = SimpleNamespace(
             stdout=_FakeStream(),
             stderr=_FakeStream(b"unexpected exit"),

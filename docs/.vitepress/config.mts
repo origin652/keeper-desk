@@ -17,6 +17,7 @@ export default defineConfig({
       { text: '快速入门', link: '/guide/install', activeMatch: '/guide/(intro|install|acp-setup|start-campaign|chargen)' },
       { text: '游玩与工作台', link: '/guide/playing', activeMatch: '/guide/(playing|workspace|utilities)' },
       { text: '云同步', link: '/guide/cloud-sync' },
+      { text: '规则包开发', link: '/developer/ruleset-pack', activeMatch: '/developer/' },
       { text: 'KP 提示词', link: '/guide/kp-prompt' },
       { text: '下载 Release', link: 'https://github.com/origin652/keeper-desk/releases' },
     ],
@@ -35,8 +36,14 @@ export default defineConfig({
         text: '游玩与工作台',
         items: [
           { text: '核心游玩与控骰规则', link: '/guide/playing' },
-          { text: '右侧五大工作台', link: '/guide/workspace' },
+          { text: '右侧工作台与规则速查', link: '/guide/workspace' },
           { text: '防作弊撤回与额度显示', link: '/guide/utilities' },
+        ],
+      },
+      {
+        text: '开发者 · 规则包与模组构建',
+        items: [
+          { text: '规则包与扩展模组构建指南', link: '/developer/ruleset-pack' },
         ],
       },
       {

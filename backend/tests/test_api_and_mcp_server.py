@@ -1513,13 +1513,16 @@ def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, 
     )
 
     assert resets == [cid]
-    assert len(prompts) == 2
-    assert prompts[0][0] == 1  # Session #1: prequel evolution
-    assert "5~6 名" in prompts[0][1]
-    assert "不可归约的克苏鲁超自然核心" in prompts[0][1]
-    assert "search_historical_archives" in prompts[0][1]
-    assert prompts[1][0] == 2  # Session #2: clean fresh session for opening briefing!
-    assert "read_kp_memo" in prompts[1][1]
+    assert len(prompts) == 3
+    assert prompts[0][0] == 1  # Session #1a: fast blind-bait default idea
+    assert "不要调用任何工具" in prompts[0][1]
+    assert prompts[1][0] == 1  # Session #1b: contrastive prequel evolution discarding decoy
+    assert "反套路发散指令" in prompts[1][1]
+    assert "5~6 名" in prompts[1][1]
+    assert "不可归约的克苏鲁超自然核心" in prompts[1][1]
+    assert "search_historical_archives" in prompts[1][1]
+    assert prompts[2][0] == 2  # Session #2: clean fresh session for opening briefing!
+    assert "read_kp_memo" in prompts[2][1]
     entries = cm.get_db(cid).list_stream_entries()
     assert any("浓雾笼罩" in str(e.get("content", "")) for e in entries)
 

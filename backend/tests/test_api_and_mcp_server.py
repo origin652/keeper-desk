@@ -2867,7 +2867,12 @@ def test_acp_read_loop_eof_fails_pending_futures_immediately():
             return self._data
 
     async def _run():
-        mgr = AcpSessionManager(project_root=Path("."))
+        mgr = AcpSessionManager(
+            python_exe=Path("python"),
+            mcp_server_script=Path("server.py"),
+            history_file=Path("history.txt"),
+            bridge_url="http://127.0.0.1:8765",
+        )
         fake_proc = SimpleNamespace(
             stdout=_FakeStream(),
             stderr=_FakeStream(b"unexpected exit"),

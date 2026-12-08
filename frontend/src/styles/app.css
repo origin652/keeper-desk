@@ -7054,6 +7054,31 @@
   color: var(--text-primary);
 }
 
+.composer-missing-hint {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.composer-req-tag {
+  margin-left: 6px;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.composer-dim-hint.missing {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.composer-dim-hint.done {
+  color: var(--ok);
+  font-weight: 600;
+}
+
 .composer-summary-sub {
   font-size: 11.5px;
   color: var(--text-muted);

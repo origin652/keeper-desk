@@ -40,6 +40,7 @@ export function ModularComposerModal({
         basePositive: 0,
         reduction: 0,
         labels: [] as string[],
+        missing: [] as string[],
         difficulty: 'regular' as 'regular' | 'hard' | 'extreme',
         difficultyLabel: '常规',
         valid: false,
@@ -48,12 +49,16 @@ export function ModularComposerModal({
     let rawReduction = 0
     let maxTierRank = 0 // 0=basic, 1=advanced, 2=ultimate
     const labels: string[] = []
-    let allRequiredMet = true
+    const missing: string[] = []
+
+    if (!name.trim()) {
+      missing.push('名称')
+    }
 
     for (const dim of composer.dimensions) {
       const picks = selected[dim.id] ?? []
       if (dim.required && picks.length === 0) {
-        allRequiredMet = false
+        missing.push(dim.label.replace(/（.*?）/g, '').trim())
       }
       for (const oid of picks) {
         const opt = dim.options.find((o) => o.id === oid)
@@ -87,24 +92,39 @@ export function ModularComposerModal({
       basePositive,
       reduction: appliedReduction,
       labels,
+      missing,
       difficulty,
       difficultyLabel,
-      valid: allRequiredMet && name.trim().length > 0,
+      valid: missing.length === 0,
     }
   }, [composer, selected, name])
 
   if (!open || !composer) return null
 
   const toggleOption = (dimId: string, optId: string, multi: boolean) => {
+    const dim = composer.dimensions.find((d) => d.id === dimId)
+    const targetOpt = dim?.options.find((o) => o.id === optId)
     setSelected((prev) => {
       const cur = prev[dimId] ?? []
       if (!multi) {
         return { ...prev, [dimId]: cur.includes(optId) ? [] : [optId] }
       }
-      return {
-        ...prev,
-        [dimId]: cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId],
+      if (cur.includes(optId)) {
+        return { ...prev, [dimId]: cur.filter((x) => x !== optId) }
       }
+      // Exclusive option clears all others in this dimension; picking any non-exclusive clears exclusive options
+      if (targetOpt?.exclusive) {
+        return { ...prev, [dimId]: [optId] }
+      }
+      let next = cur.filter((x) => {
+        const existing = dim?.options.find((o) => o.id === x)
+        if (!existing) return false
+        if (existing.exclusive) return false
+        if (targetOpt?.group && existing.group === targetOpt.group) return false
+        return true
+      })
+      next = [...next, optId]
+      return { ...prev, [dimId]: next }
     })
   }
 
@@ -173,7 +193,10 @@ export function ModularComposerModal({
 
           <div className="composer-top-inputs">
             <label className="composer-field">
-              <span>名称（必填）</span>
+              <span>
+                名称（必填）
+                {!name.trim() && <em className="composer-req-tag">待填</em>}
+              </span>
               <input
                 type="text"
                 value={name}
@@ -199,8 +222,17 @@ export function ModularComposerModal({
                 <div key={dim.id} className="composer-dim-block">
                   <div className="composer-dim-head">
                     <strong>{dim.label}</strong>
-                    <span className="composer-dim-hint">
-                      {dim.required ? '必选' : '可选'} · {dim.multi ? '可多选' : '单选'}
+                    <span
+                      className={`composer-dim-hint ${
+                        dim.required ? (picks.length === 0 ? 'missing' : 'done') : ''
+                      }`}
+                    >
+                      {dim.required
+                        ? picks.length === 0
+                          ? '待选（必选）'
+                          : `✓ 已选 ${picks.length} 项`
+                        : '可选'}{' '}
+                      · {dim.multi ? '同类互斥 · 可组合多选' : '单选'}
                     </span>
                   </div>
                   <div className="composer-opt-grid">
@@ -250,6 +282,11 @@ export function ModularComposerModal({
               <span className="composer-summary-sub">
                 （基础 {calc.basePositive} − 制约减免 {calc.reduction}，上限 {composer.maxReduction ?? 3}）
               </span>
+            )}
+            {calc.missing.length > 0 && (
+              <div className="composer-missing-hint">
+                还差必填项：{calc.missing.join('、')}
+              </div>
             )}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>

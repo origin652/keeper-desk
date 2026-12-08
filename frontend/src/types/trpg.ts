@@ -338,6 +338,8 @@ export interface RulesetComposerOption {
   cost: number
   tier?: 'basic' | 'advanced' | 'ultimate'
   rarity?: string
+  group?: string
+  exclusive?: boolean
   summary?: string
   isReduction?: boolean
 }

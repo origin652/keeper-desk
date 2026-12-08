@@ -2511,6 +2511,46 @@ async def _run_prequel_background(
             )
 
         if not skip_session1:
+            # Fast two-step contrastive anti-cliche pivot for fresh original campaigns:
+            # 1) Blindly capture the model's highest-probability default idea in 2 sentences (low thought, zero tools, ~2-4s).
+            # 2) Discard that decoy and ask KP to diverge into 2 genuinely different concepts and pick the stronger one.
+            if origin == "original" and not resume and handle is not None:
+                await _record_prequel_activity(campaign_id, "正在做快速反套路发散，跳过默认常规构思…")
+                bait_draft = ""
+                try:
+                    try:
+                        await acp_mgr.set_config_option(campaign_id, "thought_level", "low")
+                    except Exception:
+                        pass
+                    rs_label = str(meta.get("rulesetName") or rs_id)
+                    era_part = f" · {rs_era_id}" if rs_era_id else ""
+                    bait_prompt = (
+                        "请不要调用任何工具，也不要解释，只用 2 句话（合计 60 字以内）快速写出你针对本次跑团脑中第一个浮现的故事雏形"
+                        "（写清舞台、核心反常与调查切入点即可）。\n"
+                        f"- 规则背景：{rs_label}{era_part}\n"
+                        f"- {pref_clause}"
+                    )
+                    bait_raw = await acp_mgr.send_prompt(
+                        handle, bait_prompt, suppress_stream=True, timeout=45
+                    )
+                    bait_draft = sanitize_leaked_thought_text(bait_raw or "").strip()
+                except Exception:
+                    bait_draft = ""
+                finally:
+                    if kp_thought_level:
+                        try:
+                            await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
+                        except Exception:
+                            pass
+                if bait_draft:
+                    clean_bait = re.sub(r"\s+", " ", bait_draft)[:240]
+                    prequel_prompt += (
+                        "\n\n【反套路发散指令】你刚才脱口而出的初步设想属于最常规的默认路径，请将其整体弃用："
+                        f"「{clean_bait}」。\n"
+                        "请以它为反面参照，先在脑中快速另拟 2 个与该设想在底层异常机制、核心人物关系和调查切入方式上截然不同的单句雏形（无需为被淘汰方案调用工具），"
+                        "从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
+                    )
+
             # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
             # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
             await _record_prequel_activity(campaign_id, "守秘人正在构思世界骨架与多方动机…")

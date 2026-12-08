@@ -36,7 +36,7 @@
 ## 5. 按战役体量登记独立核心角色并推演前传
 - 严格遵循本次指定的体量预算（短团 2~3 名 / 标准 3~4 名 / 长团 5~6 名核心角色），先勿脸谱化贴标签。
 - 对每位核心角色先调用 `register_core_npc` 登记基础身份、**专属声线语态档案（`voice_profile`）**与第一人称初始背景记忆（`initial_memory_md` 与 `current_plan`）；后端自动托管物理隔离的独立记忆会话。
-- 调用 `consult_core_npc(npc_id, scene_observation, mode="prequel")` 让核心角色在各自有限视野里自然推演前传事件，由你作为客观世界裁判汇总碰撞、记录现实痕迹与异变副作用，直到暗流绷紧并自然浮现把调查员卷入的现实切口。
+- 调用 `consult_core_npc(npc_id, scene_observation, mode="prequel")` 让核心角色在各自有限视野里自然推演前传事件，由你作为客观世界裁判汇总碰撞、记录现实痕迹与异变副作用，直到暗流绷紧并自然浮现把调查员卷入的现实切口（同一拍内彼此独立的多个角色咨询可在同一轮并行发起，减少串行等待）。
 
 ## 6. 暗仓落盘与四维归档
 1. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘定稿的前传脉络、双层真相与当前现场现状；

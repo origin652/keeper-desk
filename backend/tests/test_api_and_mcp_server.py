@@ -2851,6 +2851,54 @@ def test_map_board_merge_preserves_player_state_and_targeted_supplement(tmp_path
     assert r_empty.status_code == 400
 
 
+def test_acp_read_loop_eof_fails_pending_futures_immediately():
+    import asyncio
+    from types import SimpleNamespace
+    from app.acp_client import AcpManager, AcpSessionHandle
+
+    class _FakeStream:
+        def __init__(self, data: bytes = b""):
+            self._data = data
+
+        async def readline(self) -> bytes:
+            return b""
+
+        async def read(self, n: int = -1) -> bytes:
+            return self._data
+
+    async def _run():
+        mgr = AcpManager(project_root=Path("."))
+        fake_proc = SimpleNamespace(
+            stdout=_FakeStream(),
+            stderr=_FakeStream(b"unexpected exit"),
+            stdin=None,
+            returncode=1,
+            wait=lambda: asyncio.sleep(0, result=1),
+        )
+        handle = AcpSessionHandle(
+            campaign_id="camp-eof-test",
+            session_id="sid-1",
+            proc=fake_proc,  # type: ignore[arg-type]
+            cwd=Path("."),
+        )
+        mgr.sessions["camp-eof-test"] = handle
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        handle.pending_futures[42] = fut
+
+        await mgr._read_loop(handle)
+        assert fut.done()
+        try:
+            fut.result()
+            assert False, "Expected pending future to fail on EOF"
+        except RuntimeError as exc:
+            assert "意外中断退出" in str(exc)
+            assert "code=1" in str(exc)
+        assert "camp-eof-test" not in mgr.sessions
+
+    asyncio.run(_run())
+
+
+
 
 
 

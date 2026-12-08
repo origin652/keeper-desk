@@ -1272,6 +1272,9 @@ class AcpSessionManager:
                 continue
             if handle.reader_task:
                 handle.reader_task.cancel()
+            for fut in list(handle.pending_futures.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("ACP 会话已关闭"))
             if handle.proc.returncode is None:
                 handle.proc.terminate()
                 try:
@@ -1300,15 +1303,19 @@ class AcpSessionManager:
         params: dict[str, Any],
         timeout: float = 60,
     ) -> dict[str, Any]:
+        if handle.proc.returncode is not None:
+            raise RuntimeError(
+                f"ACP 子进程已退出（code={handle.proc.returncode}），无法发送 {method}，请重试。"
+            )
         rpc_id = handle.next_rpc_id
         handle.next_rpc_id += 1
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         handle.pending_futures[rpc_id] = fut
-        await self._send_raw(
-            handle,
-            {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
-        )
         try:
+            await self._send_raw(
+                handle,
+                {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
+            )
             resp = await asyncio.wait_for(fut, timeout=timeout)
         finally:
             handle.pending_futures.pop(rpc_id, None)
@@ -1320,6 +1327,7 @@ class AcpSessionManager:
 
     async def _read_loop(self, handle: AcpSessionHandle) -> None:
         assert handle.proc.stdout is not None
+        exit_exc: Exception | None = None
         try:
             while True:
                 line = await handle.proc.stdout.readline()
@@ -1346,11 +1354,39 @@ class AcpSessionManager:
                 if obj.get("method") == "session/update":
                     await self._handle_session_update(handle, obj.get("params") or {})
         except asyncio.CancelledError:
+            exit_exc = RuntimeError("ACP 读取循环已取消")
             return
         except Exception as exc:
-            for fut in handle.pending_futures.values():
+            exit_exc = exc
+        finally:
+            # Always wake any in-flight RPC futures immediately on subprocess EOF/crash
+            # instead of letting callers hang until their 10-30 minute timeout.
+            if exit_exc is None:
+                rc = handle.proc.returncode
+                if rc is None:
+                    try:
+                        rc = await asyncio.wait_for(handle.proc.wait(), timeout=1.0)
+                    except Exception:
+                        rc = handle.proc.returncode
+                stderr_tail = ""
+                if handle.proc.stderr is not None:
+                    try:
+                        raw_err = await asyncio.wait_for(handle.proc.stderr.read(2048), timeout=0.5)
+                        stderr_tail = raw_err.decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        stderr_tail = ""
+                detail = f"：{stderr_tail[:240]}" if stderr_tail else ""
+                exit_exc = RuntimeError(
+                    f"ACP 子进程意外中断退出（code={rc}）{detail}。请重试或重新开启。"
+                )
+            for fut in list(handle.pending_futures.values()):
                 if not fut.done():
-                    fut.set_exception(exc)
+                    fut.set_exception(exit_exc)
+            # Evict dead handle so subsequent requests spawn a fresh ACP subprocess automatically.
+            for store in (self.sessions, self.map_sessions, self.npc_hosts):
+                for cid, h in list(store.items()):
+                    if h is handle:
+                        store.pop(cid, None)
 
     async def _handle_server_request(self, handle: AcpSessionHandle, obj: dict[str, Any]) -> None:
         method = obj.get("method")

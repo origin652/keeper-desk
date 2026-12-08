@@ -1516,6 +1516,8 @@ def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, 
     assert len(prompts) == 3
     assert prompts[0][0] == 1  # Session #1a: fast blind-bait default idea
     assert "不要调用任何工具" in prompts[0][1]
+    assert "300 字以内" in prompts[0][1]
+    assert "随机意象词条" in prompts[0][1]
     assert prompts[1][0] == 1  # Session #1b: contrastive prequel evolution discarding decoy
     assert "反套路发散指令" in prompts[1][1]
     assert "5~6 名" in prompts[1][1]

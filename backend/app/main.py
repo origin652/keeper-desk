@@ -2393,6 +2393,7 @@ async def _run_prequel_background(
         )
         directive_line = f"- {directive_clause}\n" if directive_clause else ""
 
+        random_seed_line = ""
         if use_scifi_sparks and not (origin != "original" and m_mode == "faithful"):
             spark_merge_rule = (
                 "本局为长篇沙盒：默认提炼 1 个核心机制，仅当抽中 2 个底层逻辑天然互补、兼容性极高的内核时才可审慎融合（没有合适组合绝不硬缝）"
@@ -2413,6 +2414,7 @@ async def _run_prequel_background(
             seeds = seed_res.get("seeds") or []
             if seeds:
                 seed_str = "、".join(f"「{s}」" for s in seeds)
+                random_seed_line = f"- 随机意象词条：{seed_str}（请从中任选 1~2 枚触发联想）\n"
                 pref_prio = "（以玩家偏好为最高优先，随机词条仅作微调启发）" if preference else ""
                 spark_clause = (
                     f"本局未开启脑洞盲盒，请勿调用 `sample_scifi_sparks`。为打破构思惯性，系统已为你随机抽取 3 枚无关现实词条作为起跳意象：{seed_str}。"
@@ -2525,9 +2527,10 @@ async def _run_prequel_background(
                     rs_label = str(meta.get("rulesetName") or rs_id)
                     era_part = f" · {rs_era_id}" if rs_era_id else ""
                     bait_prompt = (
-                        "请不要调用任何工具，也不要解释，只用 2 句话（合计 60 字以内）快速写出你针对本次跑团脑中第一个浮现的故事雏形"
-                        "（写清舞台、核心反常与调查切入点即可）。\n"
+                        "请不要调用任何工具，也不要解释，用 300 字以内快速写出你针对本次跑团脑中第一个浮现的故事雏形"
+                        "（写清舞台、核心反常、主要人物矛盾与调查切入点即可）。\n"
                         f"- 规则背景：{rs_label}{era_part}\n"
+                        f"{random_seed_line}"
                         f"- {pref_clause}"
                     )
                     bait_raw = await acp_mgr.send_prompt(
@@ -2543,11 +2546,11 @@ async def _run_prequel_background(
                         except Exception:
                             pass
                 if bait_draft:
-                    clean_bait = re.sub(r"\s+", " ", bait_draft)[:240]
+                    clean_bait = re.sub(r"\s+", " ", bait_draft)[:420]
                     prequel_prompt += (
                         "\n\n【反套路发散指令】你刚才脱口而出的初步设想属于最常规的默认路径，请将其整体弃用："
                         f"「{clean_bait}」。\n"
-                        "请以它为反面参照，先在脑中快速另拟 2 个与该设想在底层异常机制、核心人物关系和调查切入方式上截然不同的单句雏形（无需为被淘汰方案调用工具），"
+                        "请以它为反面参照，先在脑中另拟 2 个与该设想在底层异常机制、核心人物关系和调查切入方式上截然不同的简要雏形（无需为被淘汰方案调用工具），"
                         "从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
                     )
 

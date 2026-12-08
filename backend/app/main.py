@@ -2400,7 +2400,7 @@ async def _run_prequel_background(
                 else "本局最多只提炼 1 个最凝练的核心内核（绝不硬凑多个不搭的异常机制）"
             )
             spark_clause = (
-                f"玩家已开启【奇思脑洞盲盒】：请调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按 50/50 均衡分层抽样并预剥外壳，**本局仅可调用 1 次**）。"
+                f"玩家已开启【奇思脑洞盲盒】：请调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按局单池抽取并统一去壳整理，**本局仅可调用 1 次**）。"
                 f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，更严禁照搬原故事外壳、组织名称或人名；{spark_merge_rule}，将其彻底去壳降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
             )
         elif origin == "original" and not skip_session1:

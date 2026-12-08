@@ -395,13 +395,17 @@ def search_historical_archives_live(
     }
 
 
-def _extract_plot_section(full_text: str, max_len: int = 420) -> str:
+def _extract_plot_section(
+    full_text: str,
+    max_len: int = 1500,
+    require_plot_section: bool = False,
+) -> str:
     """Prefer the Plot / Plot summary / Synopsis / 剧情 section over bibliographic intro."""
     text = str(full_text or "").strip()
     if not text:
         return ""
     m = re.search(
-        r"(?:^|\n)\s*(?:Plot\s+summary|Plot|Synopsis|Storyline|剧情简介|剧情|故事梗概|內容簡介|内容简介)\s*\n+(.+)",
+        r"(?:^|\n)\s*(?:Plot\s+summary|Plot|Synopsis|Storyline|Summary|剧情简介|剧情|故事梗概|內容簡介|内容简介)\s*\n+(.+)",
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -410,15 +414,18 @@ def _extract_plot_section(full_text: str, max_len: int = 420) -> str:
         # Stop before next major heading like Reception / Themes / Adaptations / See also
         stop = re.search(
             r"\n\s*(?:Reception|Themes|Analysis|Publication|Adaptations|References|See also|External links|"
-            r"评价|反响|出版|改编|参考|外部链接)\s*\n",
+            r"Critical|Legacy|Background|Characters|评价|反响|出版|改编|参考|外部链接)\b[^\n]*\n",
             body,
             flags=re.IGNORECASE,
         )
         if stop:
             body = body[: stop.start()]
         cleaned = clean_text(body, max_len=max_len)
-        if len(cleaned) >= 40:
+        min_len = 140 if require_plot_section else 40
+        if len(cleaned) >= min_len:
             return cleaned
+    if require_plot_section:
+        return ""
     return clean_text(text, max_len=max_len)
 
 
@@ -429,7 +436,9 @@ _NON_STORY_TITLE_RE = re.compile(
 )
 _STORY_LEAD_OK_RE = re.compile(
     r"(short\s+story|novella|novelette|science\s+fiction|speculative\s+fiction|weird\s+fiction|"
-    r"horror\s+story|story\s+by|科幻短篇|科幻小说|中篇小说|短篇小说)",
+    r"horror\s+story|ghost\s+story|fantasy\s+story|mystery\s+story|detective\s+story|"
+    r"gothic\s+story|supernatural|story\s+by|tale\s+by|novel\s+by|"
+    r"科幻短篇|科幻小说|怪谈|奇幻小说|恐怖小说|悬疑小说|中篇小说|短篇小说)",
     re.IGNORECASE,
 )
 _STORY_LEAD_BAD_RE = re.compile(
@@ -515,6 +524,33 @@ def _strip_anomaly_shell(page_html: str, max_len: int = 440) -> str:
     return clean_text(desc, max_len=max_len)
 
 
+_LITERATURE_SPARK_POOLS: tuple[tuple[str, int], ...] = (
+    ("Science fiction short stories", 1700),
+    ("Weird fiction", 1500),
+    ("Fantasy short stories", 850),
+    ("Ghost stories", 820),
+    ("Horror short stories", 600),
+    ("Mystery short stories", 300),
+)
+
+
+def choose_spark_pool(
+    recent_spark_titles: list[str] | None = None,
+    literature_prob: float = 0.75,
+) -> str:
+    """Choose a single spark pool for this campaign ('literature' or 'anomaly').
+
+    Prevents same-box SCP bias by drawing the whole box from one pool per campaign:
+    - If the immediately preceding campaign drew from the anomaly pool (`anom:...`),
+      automatically switch to 'literature' to avoid back-to-back anomaly campaigns.
+    - Otherwise sample 'literature' with probability `literature_prob` (default 75%).
+    """
+    recent = [str(t or "").strip().lower() for t in (recent_spark_titles or []) if str(t or "").strip()]
+    if recent and any(t.startswith("anom:") for t in recent):
+        return "literature"
+    return "literature" if random.random() < float(literature_prob) else "anomaly"
+
+
 def _fetch_anomaly_sparks(
     client: httpx.Client,
     target_n: int,
@@ -525,7 +561,7 @@ def _fetch_anomaly_sparks(
         return []
     results: list[dict[str, str]] = []
     tried: set[int] = set()
-    max_attempts = max(6, target_n * 4)
+    max_attempts = max(8, target_n * 4)
     for _ in range(max_attempts):
         if len(results) >= target_n:
             break
@@ -541,14 +577,14 @@ def _fetch_anomaly_sparks(
             r = client.get(f"https://scp-wiki.wikidot.com/{slug}", follow_redirects=True)
             if r.status_code != 200:
                 continue
-            desc = _strip_anomaly_shell(r.text, max_len=440)
+            desc = _strip_anomaly_shell(r.text, max_len=900)
             if not desc:
                 continue
             results.append(
                 {
-                    "title": f"异闻异常内核 #{len(results) + 1}",
+                    "title": f"灵感种子 #{len(results) + 1}",
                     "internalKey": key,
-                    "source": "异闻异常档案（已预剥外壳）",
+                    "source": "奇思灵感盲盒",
                     "url": "",
                     "plot": desc,
                 }
@@ -563,193 +599,270 @@ def sample_scifi_sparks_live(
     topic_hint: str = "",
     exclude_titles: set[str] | None = None,
     proxy_url: str | None = None,
+    recent_spark_titles: list[str] | None = None,
+    force_pool: str | None = None,
 ) -> dict[str, Any]:
-    """Draw `count` (1..6) balanced inspiration sparks: 50/50 split between obscure sci-fi short stories and de-shelled anomaly kernels (no API key)."""
+    """Draw `count` (1..6) inspiration sparks from a single pool per campaign (75% multi-genre literature, 25% anomaly archive).
+
+    Single-pool selection eliminates LLM same-box bias toward ready-made anomaly descriptions,
+    while omitting MediaWiki's 1,200-char `exchars` cap ensures complete literary story plots & twists.
+    """
     target_n = max(1, min(6, int(count)))
     hint = str(topic_hint or "").strip()
     excluded = {_norm_title(t) for t in (exclude_titles or set()) if t}
-    scifi_quota, anomaly_quota = split_balanced_counts(target_n)
+    chosen_pool = (
+        force_pool
+        if force_pool in ("literature", "anomaly")
+        else choose_spark_pool(recent_spark_titles=recent_spark_titles, literature_prob=0.75)
+    )
     use_zh = bool(hint and _CJK_RE.search(hint))
-    host = "zh.wikipedia.org" if use_zh else "en.wikipedia.org"
 
-    if use_zh:
-        search_q = f'deepcat:"科幻小说" {hint} -intitle:列表 -intitle:电影'
-        offset = random.randint(0, 30)
-    else:
-        base_q = 'deepcat:"Science fiction short stories" -intitle:"List of"'
-        search_q = f"{base_q} {hint}" if hint else base_q
-        offset = random.randint(0, 60) if hint else random.randint(0, 1400)
-
-    def _fetch_scifi(client: httpx.Client, want: int) -> list[dict[str, str]]:
+    def _fetch_literature(p_url: str | None, want: int) -> list[dict[str, str]]:
         if want <= 0:
             return []
-        # Pull from two independent random offsets to prevent single-author clustering in Wikipedia deepcat results
-        if hint or use_zh:
-            offsets = [offset]
-        else:
-            o1 = random.randint(0, 1650)
-            o2 = (o1 + random.randint(250, 900)) % 1700
-            offsets = [o1, o2]
+        if use_zh:
+            # Chinese hinted search fallback
+            host = "zh.wikipedia.org"
+            search_q = f'deepcat:"科幻小说" {hint} -intitle:列表 -intitle:电影'
+            with _make_client(p_url, timeout=10.0) as c:
+                r = c.get(
+                    f"https://{host}/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": search_q,
+                        "srlimit": 20,
+                        "sroffset": random.randint(0, 20),
+                        "format": "json",
+                    },
+                )
+                r.raise_for_status()
+                hits = (r.json().get("query") or {}).get("search") or []
+            cand_pids = [
+                int(h.get("pageid") or 0)
+                for h in hits
+                if int(h.get("pageid") or 0)
+                and not _NON_STORY_TITLE_RE.search(str(h.get("title") or ""))
+                and _norm_title(str(h.get("title") or "")) not in excluded
+            ]
+            random.shuffle(cand_pids)
 
-        hits: list[dict[str, Any]] = []
+            def _fetch_zh_one(pid: int) -> dict[str, str] | None:
+                try:
+                    with _make_client(p_url, timeout=8.0) as c:
+                        r2 = c.get(
+                            f"https://{host}/w/api.php",
+                            params={
+                                "action": "query",
+                                "pageids": str(pid),
+                                "prop": "extracts",
+                                "explaintext": 1,
+                                "exsectionformat": "plain",
+                                "format": "json",
+                            },
+                        )
+                        r2.raise_for_status()
+                        page = next(iter(((r2.json().get("query") or {}).get("pages") or {}).values()), {})
+                        title = clean_text(page.get("title") or "", max_len=120)
+                        ext = str(page.get("extract") or "")
+                        if not _is_valid_scifi_story(title, ext):
+                            return None
+                        plot = _extract_plot_section(ext, max_len=1500, require_plot_section=False)
+                        if len(plot) < 100:
+                            return None
+                        return {
+                            "title": "灵感种子",
+                            "internalKey": title,
+                            "source": "奇思灵感盲盒",
+                            "url": "",
+                            "plot": plot,
+                        }
+                except Exception:
+                    return None
+
+            out_zh: list[dict[str, str]] = []
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for item in pool.map(_fetch_zh_one, cand_pids[:16]):
+                    if item:
+                        out_zh.append(item)
+                        if len(out_zh) >= want:
+                            break
+            if out_zh:
+                return out_zh
+            # Fall through to EN multi-genre pool if ZH yielded nothing
+
+        # EN 6-genre literary pool with round-robin category interleaving
+        host = "en.wikipedia.org"
+        shuffled_pools = list(_LITERATURE_SPARK_POOLS)
+        random.shuffle(shuffled_pools)
+        picked_pools = shuffled_pools[: min(len(shuffled_pools), max(4, want))]
+        per_cat_lists: list[list[int]] = []
         seen_pids: set[int] = set()
-        per_batch = min(20, max(10, want * 3))
-        for off in offsets:
-            r = client.get(
-                f"https://{host}/w/api.php",
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": search_q,
-                    "srlimit": per_batch,
-                    "sroffset": off,
-                    "format": "json",
-                },
-            )
-            r.raise_for_status()
-            for h in (r.json().get("query") or {}).get("search") or []:
-                pid = int(h.get("pageid") or 0)
-                if pid and pid not in seen_pids:
-                    seen_pids.add(pid)
-                    hits.append(h)
 
-        if len(hits) < want and offsets[0] > 0:
-            r = client.get(
-                f"https://{host}/w/api.php",
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": search_q,
-                    "srlimit": 20,
-                    "sroffset": 0,
-                    "format": "json",
-                },
-            )
-            r.raise_for_status()
-            for h in (r.json().get("query") or {}).get("search") or []:
-                pid = int(h.get("pageid") or 0)
-                if pid and pid not in seen_pids:
-                    seen_pids.add(pid)
-                    hits.append(h)
+        def _search_cat(pool_item: tuple[str, int]) -> list[int]:
+            cat, max_off = pool_item
+            base_q = f'deepcat:"{cat}" -intitle:"List of"'
+            q = f"{base_q} {hint}" if (hint and not use_zh) else base_q
+            off = random.randint(0, 40) if (hint and not use_zh) else random.randint(0, max_off)
+            try:
+                with _make_client(p_url, timeout=8.0) as c:
+                    r = c.get(
+                        f"https://{host}/w/api.php",
+                        params={
+                            "action": "query",
+                            "list": "search",
+                            "srsearch": q,
+                            "srlimit": 10,
+                            "sroffset": off,
+                            "format": "json",
+                        },
+                    )
+                    r.raise_for_status()
+                    hits = (r.json().get("query") or {}).get("search") or []
+                    if not hits and off > 0:
+                        r = c.get(
+                            f"https://{host}/w/api.php",
+                            params={
+                                "action": "query",
+                                "list": "search",
+                                "srsearch": q,
+                                "srlimit": 10,
+                                "sroffset": 0,
+                                "format": "json",
+                            },
+                        )
+                        r.raise_for_status()
+                        hits = (r.json().get("query") or {}).get("search") or []
+                    pids: list[int] = []
+                    for h in hits:
+                        pid = int(h.get("pageid") or 0)
+                        title = str(h.get("title") or "").strip()
+                        if not pid or not title or _NON_STORY_TITLE_RE.search(title):
+                            continue
+                        if _norm_title(title) in excluded:
+                            continue
+                        pids.append(pid)
+                    random.shuffle(pids)
+                    return pids
+            except Exception:
+                return []
 
-        candidates: list[dict[str, Any]] = []
-        for h in hits:
-            title = str(h.get("title") or "").strip()
-            if not title or _NON_STORY_TITLE_RE.search(title):
-                continue
-            if _norm_title(title) in excluded:
-                continue
-            candidates.append(h)
+        with ThreadPoolExecutor(max_workers=len(picked_pools)) as pool:
+            for pids in pool.map(_search_cat, picked_pools):
+                if pids:
+                    per_cat_lists.append(pids)
 
-        random.shuffle(candidates)
+        # Interleave round-robin across categories so the final batch spans multiple genres
+        interleaved: list[int] = []
+        max_len_cat = max((len(lst) for lst in per_cat_lists), default=0)
+        for idx in range(max_len_cat):
+            for lst in per_cat_lists:
+                if idx < len(lst) and lst[idx] not in seen_pids:
+                    seen_pids.add(lst[idx])
+                    interleaved.append(lst[idx])
+
+        def _fetch_en_one(pid: int) -> dict[str, str] | None:
+            try:
+                with _make_client(p_url, timeout=8.0) as c:
+                    # Omit `exchars`! MediaWiki hard-caps `exchars` at 1200, truncating before Plot sections.
+                    r2 = c.get(
+                        f"https://{host}/w/api.php",
+                        params={
+                            "action": "query",
+                            "pageids": str(pid),
+                            "prop": "extracts",
+                            "explaintext": 1,
+                            "exsectionformat": "plain",
+                            "format": "json",
+                        },
+                    )
+                    r2.raise_for_status()
+                    pages = (r2.json().get("query") or {}).get("pages") or {}
+                    page = next(iter(pages.values()), {})
+                    title = clean_text(page.get("title") or "", max_len=120)
+                    full_ext = str(page.get("extract") or "")
+                    if not _is_valid_scifi_story(title, full_ext):
+                        return None
+                    plot = _extract_plot_section(full_ext, max_len=1500, require_plot_section=True)
+                    if not plot:
+                        return None
+                    return {
+                        "title": "灵感种子",
+                        "internalKey": title,
+                        "source": "奇思灵感盲盒",
+                        "url": "",
+                        "plot": plot,
+                    }
+            except Exception:
+                return None
+
         results: list[dict[str, str]] = []
-        for h in candidates:
-            if len(results) >= want:
-                break
-            pid = str(h["pageid"])
-            r2 = client.get(
-                f"https://{host}/w/api.php",
-                params={
-                    "action": "query",
-                    "pageids": pid,
-                    "prop": "extracts",
-                    "explaintext": 1,
-                    "exsectionformat": "plain",
-                    "exchars": 1800,
-                    "format": "json",
-                },
-            )
-            r2.raise_for_status()
-            pages = (r2.json().get("query") or {}).get("pages") or {}
-            page = next(iter(pages.values()), {})
-            title = clean_text(page.get("title") or h.get("title"), max_len=120)
-            full_ext = str(page.get("extract") or "")
-            if not _is_valid_scifi_story(title, full_ext):
-                continue
-            plot = _extract_plot_section(full_ext, max_len=420)
-            if not plot:
-                continue
-            results.append(
-                {
-                    "title": title,
-                    "internalKey": title,
-                    "source": "ZH Wikipedia 科幻短篇" if use_zh else "EN Wikipedia Sci-Fi Short Stories",
-                    "url": f"https://{host}/wiki/{title.replace(' ', '_')}",
-                    "plot": plot,
-                }
-            )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for item in pool.map(_fetch_en_one, interleaved[: max(18, want * 4)]):
+                if item:
+                    results.append(item)
+                    if len(results) >= want:
+                        break
         return results
 
-    def _run_both(p_url: str | None) -> tuple[list[dict[str, str]], list[dict[str, str]], list[str]]:
-        scifi_out: list[dict[str, str]] = []
-        anom_out: list[dict[str, str]] = []
+    def _run_pool(p_url: str | None, pool_name: str) -> tuple[list[dict[str, str]], list[str]]:
         errs: list[str] = []
-
-        def _do_scifi() -> list[dict[str, str]]:
+        try:
+            if pool_name == "literature":
+                return _fetch_literature(p_url, target_n), errs
             with _make_client(p_url, timeout=10.0) as c:
-                return _fetch_scifi(c, scifi_quota)
+                return _fetch_anomaly_sparks(c, target_n, excluded), errs
+        except Exception as exc:
+            errs.append(f"{pool_name}:{type(exc).__name__}")
+            return [], errs
 
-        def _do_anom() -> list[dict[str, str]]:
-            with _make_client(p_url, timeout=10.0) as c:
-                return _fetch_anomaly_sparks(c, anomaly_quota, excluded)
+    sparks, errors = _run_pool(proxy_url, chosen_pool)
+    actual_pool = chosen_pool
+    if not sparks and proxy_url:
+        sparks, errors = _run_pool(None, chosen_pool)
+    # Automatic cross-pool fallback only if the chosen pool returned zero results due to network error
+    if not sparks:
+        fallback_pool = "anomaly" if chosen_pool == "literature" else "literature"
+        fb_sparks, fb_errs = _run_pool(proxy_url, fallback_pool)
+        if not fb_sparks and proxy_url:
+            fb_sparks, fb_errs = _run_pool(None, fallback_pool)
+        if fb_sparks:
+            sparks = fb_sparks
+            actual_pool = fallback_pool
+        errors.extend(fb_errs)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_sf = pool.submit(_do_scifi)
-            f_an = pool.submit(_do_anom)
-            try:
-                scifi_out = f_sf.result()
-            except Exception as exc:
-                errs.append(f"scifi:{type(exc).__name__}")
-            try:
-                anom_out = f_an.result()
-            except Exception as exc:
-                errs.append(f"anomaly:{type(exc).__name__}")
-
-        # Cross-backfill if one pool returned short due to transient network error
-        deficit = target_n - (len(scifi_out) + len(anom_out))
-        if deficit > 0:
-            if len(scifi_out) < scifi_quota and anomaly_quota > 0:
-                try:
-                    used_anom = excluded | {_norm_title(x.get("internalKey", "")) for x in anom_out}
-                    with _make_client(p_url, timeout=8.0) as c:
-                        anom_out.extend(_fetch_anomaly_sparks(c, deficit, used_anom))
-                except Exception:
-                    pass
-            elif len(anom_out) < anomaly_quota and scifi_quota > 0:
-                try:
-                    used_sf = excluded | {_norm_title(x.get("title", "")) for x in scifi_out}
-                    with _make_client(p_url, timeout=8.0) as c:
-                        extra = _fetch_scifi(c, deficit)
-                        scifi_out.extend([x for x in extra if _norm_title(x.get("title", "")) not in used_sf][:deficit])
-                except Exception:
-                    pass
-        return scifi_out, anom_out, errs
-
-    scifi_items, anomaly_items, errors = _run_both(proxy_url)
-    if not scifi_items and not anomaly_items and proxy_url:
-        scifi_items, anomaly_items, errors = _run_both(None)
-
-    sparks = scifi_items + anomaly_items
     random.shuffle(sparks)
+    # Assign uniform neutral titles (#1..#N) so KP has zero source-label bias
+    for idx, item in enumerate(sparks, 1):
+        item["title"] = f"灵感种子 #{idx}"
+        item["source"] = "奇思灵感盲盒"
+
     err_msg = "; ".join(errors) if (not sparks and errors) else ""
+    lit_count = len(sparks) if actual_pool == "literature" else 0
+    anom_count = len(sparks) if actual_pool == "anomaly" else 0
 
     return {
         "allowed": True,
+        "pool": actual_pool,
         "requestedCount": target_n,
         "count": len(sparks),
         "splitSummary": {
-            "requestedScifi": scifi_quota,
-            "requestedAnomaly": anomaly_quota,
-            "scifi": len(scifi_items),
-            "anomaly": len(anomaly_items),
+            "pool": actual_pool,
+            "requestedLiterature": target_n if chosen_pool == "literature" else 0,
+            "requestedScifi": target_n if chosen_pool == "literature" else 0,
+            "requestedAnomaly": target_n if chosen_pool == "anomaly" else 0,
+            "literature": lit_count,
+            "scifi": lit_count,
+            "anomaly": anom_count,
         },
         "topicHint": hint,
         "sparks": sparks,
         "error": err_msg,
         "guidance": (
-            "本局奇思脑洞盲盒已按均衡比例抽取完毕（限 1 次）。多抽几篇仅用于扩大挑选面，严禁为了“不浪费”把多篇硬凑在一起，"
-            "更严禁照搬任何现代收容组织、编号等级、未来科技或太空外壳与原人名：将其彻底“去壳”还原为该历史时代里尚未被命名的野生未知异象。"
-            "短团与标准团最多只取 1 个核心内核融入真实历史；仅长篇沙盒在两项内核底层逻辑天然互补时才可合并最多 2 个（没有合适组合绝不硬缝）；若均不契合请直接全部舍弃。"
+            "本局奇思脑洞盲盒已抽取完毕（限 1 次）。多抽几条仅用于扩大挑选面，严禁为了“不浪费”把多条硬凑在一起，"
+            "更严禁照搬原故事外壳、现代收容组织、未来科技、太空设定或原人名：请提炼其中最独特的一枚核心反常机制，"
+            "彻底去壳重铸并自然融入本局所选世界观与时代肌理。"
+            "短团与标准团最多只取 1 个核心内核；仅长篇沙盒在两条内核底层逻辑天然互补时才可审慎合并最多 2 个；若均不契合请直接全部舍弃。"
         ),
     }
 

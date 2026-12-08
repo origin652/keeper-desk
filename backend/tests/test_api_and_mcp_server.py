@@ -3176,6 +3176,29 @@ def test_read_jsonrpc_line_handles_oversized_frame_without_limit_error():
     asyncio.run(_run())
 
 
+def test_single_pool_spark_rotation_and_full_plot_extraction():
+    from mcp_server.archives import _extract_plot_section, choose_spark_pool
+
+    # Previous campaign drew anomaly -> MUST force literature (zero back-to-back anomaly draws)
+    for _ in range(30):
+        assert choose_spark_pool(recent_spark_titles=["anom:3160", "anom:4358"]) == "literature"
+
+    # Without recent anomaly -> ~75% literature, ~25% anomaly across trials
+    lit_hits = sum(1 for _ in range(400) if choose_spark_pool(recent_spark_titles=["Morella"]) == "literature")
+    assert 240 <= lit_hits <= 360, f"Unexpected 75/25 distribution: {lit_hits}/400"
+
+    # require_plot_section rejects bibliographic stubs and preserves full plot (> 420 chars)
+    stub = "Example Story is a 1954 science fiction short story by John Doe published in Galaxy."
+    assert _extract_plot_section(stub, max_len=1500, require_plot_section=True) == ""
+
+    long_body = "A traveler visits an isolated valley where mirrors remember yesterday's weather. " * 14
+    full_article = f"Example Story is a weird fiction short story by Jane Doe.\n\nPlot\n\n{long_body}\n\nReception\nCritics praised it."
+    extracted = _extract_plot_section(full_article, max_len=1500, require_plot_section=True)
+    assert len(extracted) > 600
+    assert "Critics praised" not in extracted
+
+
+
 
 
 

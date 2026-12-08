@@ -2441,13 +2441,19 @@ def sample_scifi_sparks(
 
     hist = read_structured_history(_hfile())
     exclude_titles = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
+    recent_records = hist.get("structured_records") or []
+    last_sparks = list(recent_records[-1].get("sparkTitles") or []) if recent_records else []
     proxy = resolve_archive_proxy(_hfile())
-    res = sample_scifi_sparks_live(
-        count=count,
-        topic_hint=topic_hint,
-        exclude_titles=exclude_titles,
-        proxy_url=proxy,
-    )
+    import inspect as _inspect
+    live_kwargs: dict[str, Any] = {
+        "count": count,
+        "topic_hint": topic_hint,
+        "exclude_titles": exclude_titles,
+        "proxy_url": proxy,
+    }
+    if "recent_spark_titles" in _inspect.signature(sample_scifi_sparks_live).parameters:
+        live_kwargs["recent_spark_titles"] = last_sparks
+    res = sample_scifi_sparks_live(**live_kwargs)
     _db().set_kv(
         "scifi_sparks_used",
         {

@@ -1522,7 +1522,7 @@ def test_disposable_prequel_session_and_short_scope_soft_pacing(tmp_path: Path, 
     assert "反套路发散指令" in prompts[1][1]
     assert "5~6 名" in prompts[1][1]
     assert "不可归约的克苏鲁超自然核心" in prompts[1][1]
-    assert "search_historical_archives" in prompts[1][1]
+    assert "search_web" in prompts[1][1]
     assert prompts[2][0] == 2  # Session #2: clean fresh session for opening briefing!
     assert "read_kp_memo" in prompts[2][1]
     entries = cm.get_db(cid).list_stream_entries()

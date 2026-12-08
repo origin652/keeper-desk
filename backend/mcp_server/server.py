@@ -2383,7 +2383,7 @@ def append_play_history(
     )
 
 
-@mcp.tool()
+# Retained as an internal helper for backward compatibility; prequel uses native `search_web` directly.
 def search_historical_archives(
     query: str,
     region: Literal["any", "us", "eu", "cn"] = "any",

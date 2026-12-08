@@ -457,6 +457,7 @@ export interface RulesetManifest {
   }
   worldgen?: {
     realEventMode?: 'direct' | 'adapt_to_setting' | 'disabled'
+    defaultUseRealEventSearch?: boolean
     realEventAdaptPrompt?: string
     preferencePlaceholder?: string
     eras?: RulesetEra[]

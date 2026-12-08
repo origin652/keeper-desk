@@ -248,6 +248,10 @@ export function NewCampaignModal({
     setSelectedBundledFile('')
     setSelectedRemoteItem(null)
     setRemoteItems([])
+    const defaultReal =
+      selectedRuleset.worldgen?.defaultUseRealEventSearch ??
+      (realEventMode === 'direct')
+    setUseRealEventSearch(Boolean(defaultReal))
     if (sourceTab === 'tutorial' && !tutorialCfg?.enabled) {
       setSourceTab('original')
     }
@@ -979,13 +983,13 @@ export function NewCampaignModal({
                       <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                         <Globe size={14} style={{ color: 'var(--accent)' }} />
                         {realEventMode === 'adapt_to_setting'
-                          ? '搜现实奇闻作骨架并自动转译到本规则世界观'
-                          : '基于真实历史档案检索起步'}
+                          ? '联网搜现实切片并转译到本规则世界观'
+                          : '联网补齐真实年代风物与生活细节'}
                       </strong>
                       <span>
                         {realEventMode === 'adapt_to_setting'
-                          ? '以真实历史事件的悬疑逻辑为灵感，前传 AI 自动改写为所选时代与世界观本土事件（并结合外部 Wiki 考据）'
-                          : '先查美/欧/中免 Key 公开档案库定锚，并随时允许 AI 自由搜索补齐细节'}
+                          ? '使用联网搜索获取现实生活或历史灵感，并自动转译为本规则世界观（架空规则默认关闭）'
+                          : '前传立意成形后，通过原生联网搜索补齐具体年代的城市风物、制度与交通细节'}
                       </span>
                     </div>
                     <div className={`switch-pill ${useRealEventSearch ? 'on' : ''}`} />
@@ -993,7 +997,7 @@ export function NewCampaignModal({
 
                   {useRealEventSearch && (
                     <div className="field-group">
-                      <label className="field-label">史料档案库地域倾向</label>
+                      <label className="field-label">联网搜索地域倾向</label>
                       <div className="region-chip-row">
                         {REGION_OPTS.map((opt) => (
                           <button

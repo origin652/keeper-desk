@@ -2365,18 +2365,18 @@ async def _run_prequel_background(
             db.update_meta({"archiveRegion": effective_region})
 
         region_labels = {
-            "us": "美国（优先调用 `search_historical_archives(query, region='us')` 查 Internet Archive 旧报/报告与 EN Wikipedia/Wikisource）",
-            "eu": "欧洲（优先调用 `search_historical_archives(query, region='eu')` 查英国国家档案馆 Discovery、EN Wikipedia/Wikisource 与 Internet Archive）",
-            "cn": "中国（优先调用 `search_historical_archives(query, region='cn')` 查中文维基文库、中文维基百科与 OpenAlex 地方/考古/水文/医学调查）",
-            "any": "不限地域（可按你构思的年代地域自由调用 `search_historical_archives(query, region='us'|'eu'|'cn'|'any')`）",
+            "us": "美国（请直接使用原生 `search_web` 检索对应年代的美国地方风貌、行业制度与生活细节）",
+            "eu": "欧洲（请直接使用原生 `search_web` 检索对应年代的欧洲地方风貌、行业制度与生活细节）",
+            "cn": "中国（请直接使用原生 `search_web` 检索对应年代的中国地方风貌、行业制度与生活细节）",
+            "any": "不限地域（请按本局构思的年代地域直接使用原生 `search_web` 补齐风貌与生活细节）",
         }
 
         if use_real_event_search:
             real_clause = (
-                f"玩家已开启【真实历史档案质感锚定】 · 地域倾向：{region_labels[effective_region]}。\n"
-                "  - **先立核心构思，再用史料铺底**：请先确定本局核心反常与人间处境（若开启盲盒，先抽盲盒定核），再自由拟定检索词调用 `search_historical_archives` 与原生 `search_web` 补齐该年代、地域与行业的日常制度、风物、交通与通讯肌理；\n"
+                f"玩家已开启【联网时代质感锚定】 · 地域倾向：{region_labels[effective_region]}。\n"
+                "  - **先立核心构思，再用 `search_web` 铺底**：请先确定本局核心反常与人间处境（若开启盲盒，先抽盲盒定核），再自由拟定检索词直接调用原生 `search_web` 补齐该年代、地域与行业的日常制度、风物、交通与通讯肌理；\n"
                 "  - 检索请保持克制（合计约 2~4 次精准搜索拿到扎实切片即收手）；\n"
-                "  - **只借年代底座，严禁照搬真实事件全貌与官方结论**：真实史料只用于构建 90% 的现实质感，底层必须构筑**不可归约的克苏鲁超自然核心**（剥除全部凡人作为后依然客观运作，通过日常常识无法自洽的微弱裂缝逐步显影，触及核心必伴随真实理智冲击 SC）。"
+                "  - **只借年代底座，严禁照搬真实事件全貌与官方结论**：联网资料只用于构建 90% 的现实质感，底层必须构筑**不可归约的克苏鲁超自然核心**（剥除全部凡人作为后依然客观运作，通过日常常识无法自洽的微弱裂缝逐步显影，触及核心必伴随真实理智冲击 SC）。"
             )
         else:
             real_clause = (

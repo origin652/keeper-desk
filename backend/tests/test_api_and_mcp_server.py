@@ -2938,6 +2938,28 @@ def test_prequel_live_activity_and_pause_discard(tmp_path: Path, monkeypatch):
         assert not (mgr.campaigns_root / cid).exists()
 
 
+def test_update_meta_syncs_clock_minutes_from_in_game_time(tmp_path: Path):
+    cdir = tmp_path / "camp-clock"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+
+    meta1 = db.update_meta({"inGameTime": "四月十六日（星期四）09:30"})
+    assert meta1["clockMinutes"] == 9 * 60 + 30
+    assert meta1["day"] == 1
+    assert db.get_kv("last_offstage_tick_min") == 9 * 60 + 30
+
+    meta_adv, _ = db.advance_clock(5)
+    assert meta_adv["clockMinutes"] == 9 * 60 + 35
+    assert meta_adv["inGameTime"] == "第 1 日 · 09:35"
+
+    meta2 = db.update_meta({"inGameTime": "第 2 日 · 16:15"})
+    assert meta2["day"] == 2
+    assert meta2["clockMinutes"] == 1440 + 16 * 60 + 15
+    meta_adv2, _ = db.advance_clock(10)
+    assert meta_adv2["inGameTime"] == "第 2 日 · 16:25"
+
+
+
 
 
 

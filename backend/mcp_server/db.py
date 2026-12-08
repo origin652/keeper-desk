@@ -207,7 +207,29 @@ class CampaignDB:
 
     def update_meta(self, patch: dict[str, Any]) -> dict[str, Any]:
         meta = self.get_meta()
-        meta.update({k: v for k, v in patch.items() if v is not None})
+        clean_patch = {k: v for k, v in patch.items() if v is not None}
+        meta.update(clean_patch)
+
+        # Keep numeric `clockMinutes` and `day` strictly synchronized whenever KP sets `inGameTime`
+        # (e.g. "四月十六日（星期四）09:30" or "11月11日 16:15"), preventing `advance_clock` from
+        # jumping backwards to the default 09:00 (540 min) baseline on the first turn.
+        if "inGameTime" in clean_patch and "clockMinutes" not in clean_patch:
+            t_str = str(clean_patch["inGameTime"] or "")
+            m_time = re.search(r"(?<!\d)([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)(?!\d)", t_str)
+            if m_time:
+                hh = int(m_time.group(1))
+                mm = int(m_time.group(2))
+                day_val = max(1, int(meta.get("day", 1) or 1))
+                if "day" not in clean_patch:
+                    m_day = re.search(r"(?:第\s*(\d+)\s*[日天]|Day\s*(\d+))", t_str, re.IGNORECASE)
+                    if m_day:
+                        day_val = max(1, int(m_day.group(1) or m_day.group(2)))
+                synced_min = (day_val - 1) * 1440 + hh * 60 + mm
+                meta["day"] = day_val
+                meta["clockMinutes"] = synced_min
+                if self.get_kv("last_offstage_tick_min", None) is None:
+                    self.set_kv("last_offstage_tick_min", synced_min)
+
         self.set_kv("campaign_meta", meta)
         return meta
 

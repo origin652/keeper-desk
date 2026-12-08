@@ -3003,6 +3003,43 @@ def test_sample_random_entropy_seeds_filters_noise_and_falls_back(monkeypatch):
     assert res["source"] == "mixed"
 
 
+def test_compact_play_history_strips_tagged_prose_and_preserves_untagged_legacy(tmp_path: Path, monkeypatch):
+    from mcp_server.archives import append_structured_history, read_structured_history
+
+    hfile = tmp_path / "history.txt"
+    cdir = tmp_path / "camp-now"
+    cdir.mkdir()
+    monkeypatch.setattr(mcp_srv, "_CAMPAIGN_DIR", cdir)
+    monkeypatch.setattr(mcp_srv, "_HISTORY_FILE", hfile)
+    monkeypatch.setattr(mcp_srv, "DB", CampaignDB(cdir))
+
+    # Untagged legacy entry must remain visible in compact history
+    append_structured_history(hfile, summary_line="1921年阿卡姆 / 纯文本旧记录")
+    # Tagged entry should have its verbose prose stripped in compact mode while keeping tags
+    append_structured_history(
+        hfile,
+        summary_line="1933年港口 / 很长一段稽核员与站长查账对峙的剧情摘要",
+        region="北美",
+        decade="1930s",
+        setting_type="货运码头",
+        anomaly_type="时间错位",
+        conflict_structure="外派核查与本地负责人隐瞒",
+        campaign_id="camp-old",
+    )
+
+    compact_hist = mcp_srv.read_play_history()
+    assert compact_hist["count"] == 2
+    assert "纯文本旧记录" in compact_hist["history"]
+    assert "稽核员与站长查账对峙" not in compact_hist["history"]
+    assert compact_hist["avoid_dimensions"]["recent_conflicts"] == ["外派核查与本地负责人隐瞒"]
+    assert all("summary" not in rec for rec in compact_hist["structured_records"])
+
+    # Default non-compact reader preserves full legacy history text
+    full_hist = read_structured_history(hfile)
+    assert "稽核员与站长查账对峙" in full_hist["history"]
+
+
+
 
 
 

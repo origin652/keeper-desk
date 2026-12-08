@@ -1675,10 +1675,23 @@ def _scan_sibling_campaigns_for_avoidance(
     return found
 
 
+def _dedup_keep_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        val = str(raw or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+    return out
+
+
 def read_structured_history(
     history_file: Path,
     max_recent: int = 8,
     exclude_campaign_id: str = "",
+    compact: bool = False,
 ) -> dict[str, Any]:
     shelved = _collect_shelved_campaign_fingerprints(history_file)
     legacy_text = ""
@@ -1720,19 +1733,42 @@ def read_structured_history(
     )
     recent = records[-max_recent:]
     avoid_dimensions = {
-        "recent_regions": [r["region"] for r in recent if r.get("region")]
-        + [s["era"] for s in sibling_saves if s.get("era")],
-        "recent_decades": [r["decade"] for r in recent if r.get("decade")],
-        "recent_settings": [r["settingType"] for r in recent if r.get("settingType")]
-        + [s["title"] for s in sibling_saves if s.get("title")],
-        "recent_anomalies": [r["anomalyType"] for r in recent if r.get("anomalyType")],
-        "recent_conflicts": [r["conflictStructure"] for r in recent if r.get("conflictStructure")],
-        "used_spark_titles": [t for r in records for t in (r.get("sparkTitles") or []) if t],
+        "recent_regions": _dedup_keep_order(
+            [r["region"] for r in recent if r.get("region")]
+            + [s["era"] for s in sibling_saves if s.get("era")]
+        ),
+        "recent_decades": _dedup_keep_order([r["decade"] for r in recent if r.get("decade")]),
+        "recent_settings": _dedup_keep_order(
+            [r["settingType"] for r in recent if r.get("settingType")]
+            + [s["title"] for s in sibling_saves if s.get("title")]
+        ),
+        "recent_anomalies": _dedup_keep_order([r["anomalyType"] for r in recent if r.get("anomalyType")]),
+        "recent_conflicts": _dedup_keep_order([r["conflictStructure"] for r in recent if r.get("conflictStructure")]),
+        "used_spark_titles": _dedup_keep_order([t for r in records for t in (r.get("sparkTitles") or []) if t]),
     }
+
+    if compact:
+        _tag_keys = ("region", "decade", "settingType", "anomalyType", "conflictStructure")
+        tagged_summaries = {
+            str(r.get("summary") or "").strip()
+            for r in records
+            if any(str(r.get(k) or "").strip() for k in _tag_keys)
+        }
+        untagged_legacy_lines = [ln for ln in filtered_legacy_lines if ln not in tagged_summaries]
+        history_out = "\n".join(untagged_legacy_lines)
+        records_out = [
+            {k: str(r.get(k)).strip() for k in _tag_keys if str(r.get(k) or "").strip()}
+            for r in recent
+        ]
+        records_out = [r for r in records_out if r]
+    else:
+        history_out = filtered_legacy_text
+        records_out = recent
+
     return {
-        "history": filtered_legacy_text,
+        "history": history_out,
         "count": max(len(filtered_legacy_lines), len(records), len(sibling_saves)),
-        "structured_records": recent,
+        "structured_records": records_out,
         "existing_local_campaigns": sibling_saves,
         "avoid_dimensions": avoid_dimensions,
     }
@@ -1813,8 +1849,8 @@ _LOCAL_ENTROPY_NOUNS: tuple[str, ...] = (
     "旧货拍卖槌", "木偶提线", "彩绘窗玻璃", "沙漏", "罗盘磁偏角", "染坊靛蓝缸", "造纸竹帘",
     "古琴断纹", "石膏翻模", "炭笔画", "蜂巢脾", "潮间带", "雪线", "雾笛", "风筝响弓", "油布伞",
     "旧钥匙串", "铸铁暖气片", "信封火漆", "活字模", "测绘三角架", "天平砝码", "干花香囊",
-    "木桶箍", "铁路道岔", "运河船闸", "磨坊石磨", "温室玻璃顶", "旧账夹", "丝绒幕布", "铜铃",
-    "雪橇滑板", "羊角灯", "矿灯防爆网", "浮标", "锚链", "风车帆布", "酿酒橡木桶", "茶砖",
+    "木桶箍", "桑皮纸", "运河船闸", "磨坊石磨", "温室玻璃顶", "旧藤箱", "丝绒幕布", "铜铃",
+    "雪橇滑板", "羊角灯", "铜镜背纹", "浮标", "锚链", "风车帆布", "酿酒橡木桶", "茶砖",
     "剪影戏", "走马灯", "日晷", "象牙梳", "雕花门环", "石阶苔藓", "屋檐滴水", "炉灰",
 )
 

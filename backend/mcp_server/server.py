@@ -2345,8 +2345,8 @@ def read_kp_memo() -> dict[str, Any]:
 
 @mcp.tool()
 def read_play_history() -> dict[str, Any]:
-    """读取全局历史跑团避坑清单（含 `history.txt` 文本、结构化四维记录及本机已有存档概要），开新局创世前必读以主动避开重复的时空、行业、异变机制与矛盾骨架。"""
-    return read_structured_history(_hfile(), exclude_campaign_id=_cdir().name)
+    """读取全局历史跑团精简避重标签（四维结构化标签及本机已有存档标题/时代，已省略冗长旧剧情摘要以防语境干扰），开新局创世前必读以主动避开重复的时空、行业、异变机制与矛盾骨架。"""
+    return read_structured_history(_hfile(), exclude_campaign_id=_cdir().name, compact=True)
 
 
 @mcp.tool()

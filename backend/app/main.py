@@ -2348,12 +2348,12 @@ async def _run_prequel_background(
             ),
             "standard": (
                 "【战役体量：标准中团（目标约 80~150 轮）】"
-                "构筑 3~4 处互相关联的地点、登记 **3~4 名** 有根本利益/执念冲突的核心角色，"
+                "构筑 3~4 处互相关联的地点、登记 **3~4 名** 各有隐衷、关系交错且难以单靠说教化解分歧的核心角色，"
                 "铺设 1~2 天的自然演化窗口，兼顾实地调查、多方交涉与暗线摩擦。"
             ),
             "long": (
                 "【战役体量：长篇沙盒（目标 200+ 轮多日调查）】"
-                "构筑 5 处以上互相关联的地点与外围据点、登记 **5~6 名** 分属不同利益/立场的核心角色，"
+                "构筑 5 处以上互相关联的地点与外围据点、登记 **5~6 名** 分属不同阵营与隐衷的核心角色，"
                 "支持多日跨天时钟推进、多波次延迟失真情报与更深层的势力暗线交织。"
             ),
         }
@@ -2483,7 +2483,7 @@ async def _run_prequel_background(
                 f"- {spark_clause}\n"
                 "请按以下流程静默完成前传准备并落盘：\n"
                 "1. 调用 `read_play_history()` 检查过往四维避重记录，不仅避开近期用过的时空与行业，更要主动避开与近期对局同构的异常形态、凡人介入关系、角色职能配比与调查切入方式。\n"
-                "2. 先确立本局的核心反常机制与人间处境（若开启盲盒，优先调用 `sample_scifi_sparks` 抽取灵感定核），再用真实史料（若开启）铺设年代制度与生活肌理，最终定稿严格咬合的双层真相（`truth_archive` 必须显式写清【第一层：人间张力与现实处境】与【第二层：不可归约的超自然核心】）。\n"
+                "2. 先确立本局的核心反常机制与人间处境（若开启盲盒，优先调用 `sample_scifi_sparks` 抽取灵感定核）：构思请尽可能发散开阔，同时务必严格贴合所选世界观肌理并保证每一环因果逻辑严密自洽；再按需用 `search_web`（若开启）核对年代风貌与人物身份，最终定稿严格咬合的双层真相（`truth_archive` 必须显式写清【第一层：人间张力与现实处境】与【第二层：不可归约的超自然核心】）。\n"
                 "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
                 "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
                 "全部落盘完成后，只回复“前传归档完成”即可。"
@@ -2544,13 +2544,38 @@ async def _run_prequel_background(
                             await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
                         except Exception:
                             pass
+                recent_conflicts: list[str] = []
+                try:
+                    hist_snap = read_structured_history(
+                        campaign_mgr.history_file,
+                        max_recent=3,
+                        exclude_campaign_id=campaign_id,
+                        compact=True,
+                    )
+                    recent_conflicts = [
+                        str(c).strip()
+                        for c in (hist_snap.get("avoid_dimensions", {}).get("recent_conflicts") or [])
+                        if str(c).strip()
+                    ][-3:]
+                except Exception:
+                    recent_conflicts = []
+
+                contrast_parts: list[str] = []
                 if bait_draft:
                     clean_bait = re.sub(r"\s+", " ", bait_draft)[:420]
+                    contrast_parts.append(f"刚才脱口而出的常规初稿：「{clean_bait}」")
+                if recent_conflicts:
+                    contrast_parts.append(
+                        "近期已用过的矛盾骨架：" + "；".join(f"「{c}」" for c in recent_conflicts)
+                    )
+                if contrast_parts:
+                    contrast_block = "\n".join(f"- {p}" for p in contrast_parts)
                     prequel_prompt += (
-                        "\n\n【反套路发散指令】你刚才脱口而出的初步设想属于最常规的默认路径，请将其整体弃用："
-                        f"「{clean_bait}」。\n"
-                        "请以它为反面参照，先在脑中另拟 2 个与该设想在底层异常机制、核心人物关系和调查切入方式上截然不同的简要雏形（无需为被淘汰方案调用工具），"
-                        "从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
+                        "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
+                        f"{contrast_block}\n"
+                        "请尽可能发散构思，大胆探索与上述参照截然不同的底层异常机制、人际关系格局与叙事切入视角；"
+                        "同时务必确保每一个设定、角色动机与因果链条都严格贴合所选世界观并具备严密逻辑自洽。"
+                        "先在脑中另拟 2 个全新雏形（无需为被淘汰方案调用工具），从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
                     )
 
             # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.

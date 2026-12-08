@@ -2734,7 +2734,7 @@ export function App() {
                         </span>
                         <button
                           type="button"
-                          className="attached-note-remove"
+                          className="attached-note-chip-rm"
                           onClick={() => setStagedCast(null)}
                           title="取消本次施放"
                         >
@@ -2753,7 +2753,7 @@ export function App() {
                         </span>
                         <button
                           type="button"
-                          className="attached-note-remove"
+                          className="attached-note-chip-rm"
                           onClick={() => setStagedCompose(null)}
                           title="取消本次构筑申请"
                         >

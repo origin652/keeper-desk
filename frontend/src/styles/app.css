@@ -1451,6 +1451,23 @@
   background: color-mix(in srgb, var(--warn) 12%, var(--bg-surface));
 }
 
+.attached-ability-chip .attached-note-chip-rm {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  color: inherit;
+  opacity: 0.72;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.attached-ability-chip .attached-note-chip-rm:hover {
+  opacity: 1;
+  color: inherit;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
 .player-action-ability-pill {
   margin-top: 6px;
   padding: 4px 8px;
@@ -3110,6 +3127,7 @@
   justify-content: center;
   padding: 1px;
   border-radius: 3px;
+  cursor: pointer;
 }
 
 .attached-note-chip-rm:hover {

@@ -376,15 +376,15 @@ def _current_time_label() -> str:
 @mcp.tool()
 def request_player_roll(
     skill_name: str,
-    reason: str,
-    difficulty: Literal["regular", "hard", "extreme"] = "regular",
-    bonus_penalty: int = 0,
-    kind: Literal["skill", "sanity", "combat_defense", "push_confirm"] = "skill",
+    reason: str = "",
+    difficulty: str = "regular",
+    bonus_penalty: int | str | None = 0,
+    kind: str = "skill",
     san_loss_success: str = "0",
     san_loss_fail: str = "1d6",
     attacker_name: str = "",
-    attacker_success_level: Literal["regular", "hard", "extreme", "fail"] = "regular",
-    attacker_roll: int = 0,
+    attacker_success_level: str | None = "regular",
+    attacker_roll: int | str | None = 0,
     push_risk_warning: str = "",
     allow_luck: bool = True,
     allow_push: bool = True,
@@ -399,7 +399,33 @@ def request_player_roll(
     - 若判定本次属于孤注一掷（Pushed Roll），必须传 `kind="push_confirm"`（并写清 `push_risk_warning`，系统会自动禁用烧幸运与二次孤注一掷）。
     - 调用后请结束本轮发言等待玩家掷骰（或玩家选择跳过直接输入新行动）。
     """
-    raw_sk = skill_name.strip()
+    # Normalize flexible LLM arguments (Chinese aliases, empty strings, None) so schema validation never drops a roll card!
+    _diff_raw = str(difficulty or "regular").strip().lower()
+    _diff_alias = {
+        "regular": "regular",
+        "normal": "regular",
+        "常规": "regular",
+        "普通": "regular",
+        "hard": "hard",
+        "困难": "hard",
+        "extreme": "extreme",
+        "极难": "extreme",
+    }
+    difficulty = _diff_alias.get(_diff_raw, "regular")
+    _kind_raw = str(kind or "skill").strip().lower()
+    kind = _kind_raw if _kind_raw in ("skill", "sanity", "combat_defense", "push_confirm") else "skill"
+    _asl_raw = str(attacker_success_level or "regular").strip().lower()
+    attacker_success_level = _diff_alias.get(_asl_raw, _asl_raw if _asl_raw in ("regular", "hard", "extreme", "fail") else "regular")
+    try:
+        bonus_penalty_int = int(bonus_penalty) if bonus_penalty not in (None, "") else 0
+    except (TypeError, ValueError):
+        bonus_penalty_int = 0
+    try:
+        attacker_roll_int = int(attacker_roll) if attacker_roll not in (None, "") else 0
+    except (TypeError, ValueError):
+        attacker_roll_int = 0
+
+    raw_sk = str(skill_name or "").strip()
     sk_low = raw_sk.lower()
     _non_pushable_skills = {
         "幸运", "luck", "理智", "san", "sanity",
@@ -418,32 +444,32 @@ def request_player_roll(
     skill_val = (
         int(sheet["vitals"]["san"])
         if kind == "sanity"
-        else _lookup_skill_value(sheet, skill_name)
+        else _lookup_skill_value(sheet, raw_sk)
     )
     roll_id = f"roll-{uuid.uuid4().hex[:8]}"
     title_map = {
-        "skill": f"{skill_name}检定",
+        "skill": f"{raw_sk}检定",
         "sanity": "理智检定",
         "combat_defense": f"近战应对 · {attacker_name}" if attacker_name else "近战应对",
-        "push_confirm": f"{skill_name} · 孤注一掷",
+        "push_confirm": f"{raw_sk} · 孤注一掷",
     }
     request = {
         "id": roll_id,
         "kind": kind,
         "title": title_map[kind],
-        "skillName": "理智" if kind == "sanity" else skill_name,
+        "skillName": "理智" if kind == "sanity" else raw_sk,
         "skillValue": skill_val,
         "difficulty": difficulty,
-        "bonusPenalty": max(-2, min(2, int(bonus_penalty))),
-        "reason": reason.strip(),
+        "bonusPenalty": max(-2, min(2, bonus_penalty_int)),
+        "reason": str(reason or "").strip(),
         "allowLuck": bool(allow_luck) and kind == "skill",
         "allowPush": bool(allow_push) and kind == "skill",
-        "sanLossSuccess": san_loss_success,
-        "sanLossFail": san_loss_fail,
+        "sanLossSuccess": str(san_loss_success or "0"),
+        "sanLossFail": str(san_loss_fail or "1d6"),
         "attackerName": attacker_name or None,
         "attackerSuccessLevel": attacker_success_level if kind == "combat_defense" else None,
-        "attackerRoll": attacker_roll if kind == "combat_defense" else None,
-        "pushRiskWarning": push_risk_warning or None,
+        "attackerRoll": attacker_roll_int if kind == "combat_defense" else None,
+        "pushRiskWarning": str(push_risk_warning or "") or None,
     }
     _db().create_pending_roll(roll_id, request)
 

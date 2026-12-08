@@ -364,7 +364,7 @@ def _build_style_anchor(
         )
     if meta.get("tutorialMode"):
         extra_clauses.append(
-            "10) 教学引导短团纪律：每个规则概念只详细解释一次（不重复唠叨）；若本团包含常规技能检定，第一次触发时须讲透「为什么触发检定 + 常见触发检定的场合 + 成功等级」；结团前确保覆盖本次教学剧本清单中的全部目标知识点，绝不漏讲就草草结束。"
+            "10) 教学引导短团纪律：每个规则概念只详细解释一次（不重复唠叨）；在场有具名 NPC 开口说话时务必用 `register_core_npc` 登记并调用 `emit_npc_speech` 发送独立头像对话气泡（不要把大段 NPC 台词混写在 KP 旁白里）；凡需要玩家掷骰时必须真实调用 `request_player_roll` 发出卡片（严禁只在正文写“请点击下方掷骰卡片”却不调工具）；结团前确保覆盖本次教学剧本清单中的全部目标知识点。"
         )
     if presence_note:
         extra_clauses.append(presence_note)
@@ -1179,6 +1179,71 @@ async def _run_kp_turn(
             db.set_kv("madness_bout", refreshed_bout)
         if refreshed_bout:
             await hub.broadcast(campaign_id, "madness_bout_updated", {"madnessBout": refreshed_bout})
+
+    # Anti-ghost-roll safety net: if KP narration explicitly asked player to click a dice card
+    # (or approved a pending modular composition check) yet NO pending dice card was created, auto-recover!
+    if (
+        cleaned_full
+        and not has_pending_dice
+        and not is_reaction_beat
+        and not prompt.startswith("[系统内部指令")
+        and re.search(r"点击下方|掷骰卡|检定卡|投掷.*卡片|下方.*检定", cleaned_full)
+    ):
+        draft_now = db.get_kv("pending_ability_draft", None)
+        recovered_direct = False
+        if (
+            isinstance(draft_now, dict)
+            and isinstance(draft_now.get("item"), dict)
+            and draft_now.get("checkSkill")
+            and (
+                str(draft_now["item"].get("name") or "") in cleaned_full
+                or str(draft_now.get("checkSkill") or "") in cleaned_full
+                or "构筑" in cleaned_full
+            )
+        ):
+            # Deterministic server-side emission of the exact composition check card!
+            try:
+                from mcp_server import server as _kmcp
+
+                with _kmcp.use_campaign_context(
+                    db=db,
+                    campaign_dir=campaign_mgr.campaign_dir(campaign_id),
+                    history_file=campaign_mgr.history_file,
+                    bridge_url="",
+                    ruleset_mgr=ruleset_mgr,
+                ):
+                    _kmcp.request_player_roll(
+                        skill_name=str(draft_now["checkSkill"]),
+                        reason=f"现场构筑「{draft_now['item'].get('name', '新法术')}」",
+                        difficulty=str(draft_now.get("difficulty") or "regular"),
+                        allow_luck=True,
+                        allow_push=True,
+                    )
+                latest_entries = db.list_stream_entries()
+                if latest_entries and latest_entries[-1].get("type") == "dice_card":
+                    await hub.broadcast(campaign_id, "stream_entry", {"entry": latest_entries[-1]})
+                    has_pending_dice = True
+                    recovered_direct = True
+            except Exception:
+                pass
+        if not recovered_direct:
+            ghost_recover_prompt = (
+                "[系统内部指令 · 漏发检定卡片自动补发，切勿输出任何剧情文字]\n"
+                "你刚才的正文已经明确请玩家点击掷骰卡片，但并未成功调用 `request_player_roll` 工具（玩家界面上目前没有出现卡片）。\n"
+                "请立刻补调一次 `request_player_roll(skill_name=..., reason=..., difficulty='regular'|'hard'|'extreme')`，调用完毕即停止，不要输出任何额外文字。"
+            )
+            try:
+                await acp_mgr.send_prompt(handle, ghost_recover_prompt, suppress_stream=True, timeout=60)
+                extra_cards = _deferred_turn_entries.pop(campaign_id, [])
+                for c_ent in extra_cards:
+                    db.append_stream_entry(c_ent)
+                    await hub.broadcast(campaign_id, "stream_entry", {"entry": c_ent})
+                has_pending_dice = any(
+                    e.get("type") == "dice_card" and e.get("status") == "pending"
+                    for e in db.list_stream_entries()
+                )
+            except Exception:
+                pass
 
     # Auto-trigger lossless CoC compaction in background if soft threshold reached
     if (
@@ -1996,9 +2061,10 @@ async def _run_prequel_background(
                     "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md`，并调用 `get_investigator_sheet` 查看系统已为玩家落盘好的预设教学角色卡。\n\n"
                     f"{tut_overlay}\n\n"
                     "现在请作为友善耐心的教学守秘人，直接发出**专项演练开场白 + 第 1 关演练引导**：\n"
-                    "1. 简明介绍系统已自动备好的预设角色卡（无需重复车卡，告知玩家随时可在右侧面板查看属性与工具）；\n"
-                    "2. 用生动明快的描写铺开演练舞台，并直接进入本次专项演练的第 1 个实操环节（每个规则概念只精讲一次）；\n"
-                    "3. 严禁剧透暗仓后续关卡。"
+                    "1. 先调用 `register_core_npc` 登记本演练的核心指导 NPC（含清晰 `voice_profile` 与初始第一人称记忆）、调用 `set_scene_presence` 将其设为在场，并同步 `update_character_board` 与 `update_map_board`；\n"
+                    "2. **凡该 NPC 开口说话，务必调用 `emit_npc_speech` 发送独立头像气泡**（不要把 NPC 对白混在 KP 旁白里）；\n"
+                    "3. 简明介绍系统已自动备好的预设角色卡（无需重复车卡，告知玩家随时可在右侧面板查看属性与工具），生动铺开演练舞台并直接进入第 1 个实操环节（每个规则概念只精讲一次）；\n"
+                    "4. 严禁剧透暗仓后续关卡。"
                 )
             else:
                 briefing_prompt = (
@@ -2007,7 +2073,8 @@ async def _run_prequel_background(
                     "现在请作为友善耐心的教学守秘人，向首次体验本规则的新手玩家发出**引导开场白 + 分步车卡第 1 步**：\n"
                     "1. 用简洁温暖的语气介绍本教学短团的舞台与目标（告知本局已锁定为教学新手模式、禁止导入外部表格、每个规则概念出现时只会精讲一次）；\n"
                     "2. 不要一次性把所有属性和技能全甩出来，只推进**车卡第 1 步**（例如请玩家挑选身份/职业，扩展规则包先介绍可选种族与职业特色），并给出清晰易选的推荐选项；\n"
-                    "3. 严禁剧透暗仓真相。"
+                    "3. 进入正式第一幕后，务必为剧本中的具名 NPC 调用 `register_core_npc` + `set_scene_presence`，并用 `emit_npc_speech` 让他们拥有独立头像对话气泡；\n"
+                    "4. 严禁剧透暗仓真相。"
                 )
 
             stream_id = f"kp-tut-brief-{uuid.uuid4().hex[:8]}"

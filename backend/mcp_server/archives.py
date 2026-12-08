@@ -1796,3 +1796,88 @@ def pick_random_region_avoiding_recent(history_file: Path) -> str:
             used_codes.add("cn")
     pool = [c for c in candidates if c not in used_codes] or candidates
     return random.choice(pool)
+
+
+_ENTROPY_NOISE_RE = re.compile(
+    r"[\d()（）·•\-:/]|列表|消歧义|目录|年|月|日|省|市|县|区|乡|镇|村|街道|车站|公路|机场|地铁|"
+    r"大学|学院|中学|小学|公司|集团|企业|银行|协会|联赛|锦标赛|足球|篮球|排球|奥运|冠军|"
+    r"电影|电视剧|动画|漫画|专辑|歌曲|单曲|游戏|软件|网站|政党|选区|议员|总统|国王|皇后|皇帝|主教"
+)
+
+_LOCAL_ENTROPY_NOUNS: tuple[str, ...] = (
+    "蜂蜡印章", "潮汐表", "候鸟环志", "吹制玻璃", "天文钟摆", "暗房显影", "手摇风琴", "水银气压计",
+    "旧地图刻版", "羊皮纸装帧", "灯塔菲涅耳透镜", "盐碱滩", "干草垛", "石拱水道桥", "铅字排印",
+    "钟楼报时锤", "植物腊叶标本", "旧邮戳", "漆器阴干房", "织布梭子", "回声廊", "地下冰窖",
+    "石灰窑", "古井辘轳", "星盘", "测风风向标", "木版年画", "陶器釉料", "渡口缆绳", "候车室长椅",
+    "镜面镀银", "铜版蚀刻", "信鸽脚环", "留声机蜡筒", "折光棱镜", "手抄乐谱", "算盘珠", "旱船",
+    "旧货拍卖槌", "木偶提线", "彩绘窗玻璃", "沙漏", "罗盘磁偏角", "染坊靛蓝缸", "造纸竹帘",
+    "古琴断纹", "石膏翻模", "炭笔画", "蜂巢脾", "潮间带", "雪线", "雾笛", "风筝响弓", "油布伞",
+    "旧钥匙串", "铸铁暖气片", "信封火漆", "活字模", "测绘三角架", "天平砝码", "干花香囊",
+    "木桶箍", "铁路道岔", "运河船闸", "磨坊石磨", "温室玻璃顶", "旧账夹", "丝绒幕布", "铜铃",
+    "雪橇滑板", "羊角灯", "矿灯防爆网", "浮标", "锚链", "风车帆布", "酿酒橡木桶", "茶砖",
+    "剪影戏", "走马灯", "日晷", "象牙梳", "雕花门环", "石阶苔藓", "屋檐滴水", "炉灰",
+)
+
+
+def sample_random_entropy_seeds(
+    count: int = 3,
+    exclude_terms: set[str] | None = None,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch `count` unrelated concrete nouns/concepts as zero-latency external entropy for original worldgen.
+
+    Uses Wikipedia's open-world `list=random` endpoint (4s cap) and falls back seamlessly to a local
+    cryptographic random pool so worldgen latency stays near-zero while breaking LLM mode collapse.
+    """
+    import secrets
+
+    target_n = max(1, min(5, int(count)))
+    excluded = {str(t).strip().lower() for t in (exclude_terms or set()) if str(t).strip()}
+    online_picks: list[str] = []
+
+    try:
+        with _make_client(proxy_url, timeout=4.0) as client:
+            resp = client.get(
+                "https://zh.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "random",
+                    "rnnamespace": 0,
+                    "rnlimit": 24,
+                    "format": "json",
+                },
+            )
+            resp.raise_for_status()
+            rows = ((resp.json() or {}).get("query") or {}).get("random") or []
+            for row in rows:
+                title = clean_text(row.get("title"), max_len=40)
+                if not title:
+                    continue
+                if len(title) < 2 or len(title) > 7:
+                    continue
+                if _ENTROPY_NOISE_RE.search(title):
+                    continue
+                if not all("\u4e00" <= ch <= "\u9fff" for ch in title):
+                    continue
+                if title.lower() in excluded or title in online_picks:
+                    continue
+                online_picks.append(title)
+                if len(online_picks) >= target_n:
+                    break
+    except Exception:
+        pass
+
+    rng = secrets.SystemRandom()
+    seeds = list(online_picks)
+    if len(seeds) < target_n:
+        avail = [w for w in _LOCAL_ENTROPY_NOUNS if w.lower() not in excluded and w not in seeds]
+        rng.shuffle(avail)
+        seeds.extend(avail[: target_n - len(seeds)])
+
+    source = (
+        "wikipedia_random"
+        if len(online_picks) >= target_n
+        else ("mixed" if online_picks else "local_entropy")
+    )
+    return {"seeds": seeds[:target_n], "source": source}
+

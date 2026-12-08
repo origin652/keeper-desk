@@ -2959,6 +2959,46 @@ def test_update_meta_syncs_clock_minutes_from_in_game_time(tmp_path: Path):
     assert meta_adv2["inGameTime"] == "第 2 日 · 16:25"
 
 
+def test_sample_random_entropy_seeds_filters_noise_and_falls_back(monkeypatch):
+    from mcp_server import archives
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "query": {
+                    "random": [
+                        {"title": "2024年足球联赛"},
+                        {"title": "某市车站"},
+                        {"title": "水银气压计"},
+                        {"title": "玻璃吹制"},
+                    ]
+                }
+            }
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(archives, "_make_client", lambda *a, **k: _FakeClient())
+    res = archives.sample_random_entropy_seeds(count=3)
+    assert len(res["seeds"]) == 3
+    assert len(set(res["seeds"])) == 3
+    assert "水银气压计" in res["seeds"]
+    assert "玻璃吹制" in res["seeds"]
+    assert all("足球" not in s and "车站" not in s for s in res["seeds"])
+    assert res["source"] == "mixed"
+
+
+
 
 
 

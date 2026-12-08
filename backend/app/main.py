@@ -63,6 +63,7 @@ from mcp_server.archives import (
     resolve_archive_proxy,
     sample_cnmods_coc_module_live,
     sample_free_coc_module_live,
+    sample_random_entropy_seeds,
     search_cnmods_coc_modules,
 )
 from mcp_server.excel_sheet import sync_state_to_excel
@@ -2373,9 +2374,9 @@ async def _run_prequel_background(
         if use_real_event_search:
             real_clause = (
                 f"玩家已开启【真实历史档案质感锚定】 · 地域倾向：{region_labels[effective_region]}。\n"
-                "  - **先立核心构思，再用史料铺底**：请先确定本局核心反常与人间处境（若开启盲盒，先抽盲盒定核），再自由拟定检索词调用 `search_historical_archives` 与原生 `search_web` 补齐该年代、地域与行业的日常制度、风物、交通与通讯肌理（不要习惯性以搜寻历史灾害或工程事故作为唯一起点）；\n"
+                "  - **先立核心构思，再用史料铺底**：请先确定本局核心反常与人间处境（若开启盲盒，先抽盲盒定核），再自由拟定检索词调用 `search_historical_archives` 与原生 `search_web` 补齐该年代、地域与行业的日常制度、风物、交通与通讯肌理；\n"
                 "  - 检索请保持克制（合计约 2~4 次精准搜索拿到扎实切片即收手）；\n"
-                "  - **只借年代底座，严禁照搬真实事件全貌与官方结论**：真实史料只用于构建 90% 的现实质感，底层必须构筑**不可归约的克苏鲁超自然核心**（剥除全部凡人作为后依然客观运作，通过日常常识无法自洽的细微裂缝逐步显影，触及核心必伴随真实理智冲击 SC）。"
+                "  - **只借年代底座，严禁照搬真实事件全貌与官方结论**：真实史料只用于构建 90% 的现实质感，底层必须构筑**不可归约的克苏鲁超自然核心**（剥除全部凡人作为后依然客观运作，通过日常常识无法自洽的微弱裂缝逐步显影，触及核心必伴随真实理智冲击 SC）。"
             )
         else:
             real_clause = (
@@ -2400,8 +2401,25 @@ async def _run_prequel_background(
             )
             spark_clause = (
                 f"玩家已开启【奇思脑洞盲盒】：请调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按 50/50 均衡分层抽样并预剥外壳，**本局仅可调用 1 次**）。"
-                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，更严禁照搬任何现代收容组织、编号等级、未来太空外壳或原故事人名；{spark_merge_rule}，将其彻底去壳降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
+                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，更严禁照搬原故事外壳、组织名称或人名；{spark_merge_rule}，将其彻底去壳降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
             )
+        elif origin == "original" and not skip_session1:
+            proxy_seed = resolve_archive_proxy(campaign_mgr.history_file)
+            seed_res = await asyncio.to_thread(
+                sample_random_entropy_seeds,
+                count=3,
+                proxy_url=proxy_seed,
+            )
+            seeds = seed_res.get("seeds") or []
+            if seeds:
+                seed_str = "、".join(f"「{s}」" for s in seeds)
+                pref_prio = "（以玩家偏好为最高优先，随机词条仅作微调启发）" if preference else ""
+                spark_clause = (
+                    f"本局未开启脑洞盲盒，请勿调用 `sample_scifi_sparks`。为打破构思惯性，系统已为你随机抽取 3 枚无关现实词条作为起跳意象：{seed_str}。"
+                    f"请从中任选 1~2 枚触发意料之外的联想切入点，自然编织进本局的舞台、物什或核心反常之中{pref_prio}。"
+                )
+            else:
+                spark_clause = "本局未开启奇思脑洞盲盒，请勿调用 `sample_scifi_sparks`。"
         else:
             spark_clause = "本局未开启奇思脑洞盲盒，请勿调用 `sample_scifi_sparks`。"
 

@@ -2500,7 +2500,10 @@ async def _run_prequel_background(
         if prequel_rs_overlay:
             prequel_prompt = f"{prequel_prompt}\n\n---\n{prequel_rs_overlay}"
 
-        if resume and (existing_npcs > 0 or existing_npc_turns > 0 or existing_has_memo or existing_has_truth):
+        has_saved_prequel_progress = (
+            existing_npcs > 0 or existing_npc_turns > 0 or existing_has_memo or existing_has_truth
+        )
+        if resume and has_saved_prequel_progress:
             prequel_prompt += (
                 "\n\n【重要 · 断点续接演化】本次前传此前在中途意外中断，但数据库中已完整保留部分已完成进度"
                 f"（已登记核心角色 {existing_npcs} 位，已推演前传互动 {existing_npc_turns} 轮，"
@@ -2512,10 +2515,11 @@ async def _run_prequel_background(
             )
 
         if not skip_session1:
-            # Fast two-step contrastive anti-cliche pivot for fresh original campaigns:
-            # 1) Blindly capture the model's highest-probability default idea in 2 sentences (low thought, zero tools, ~2-4s).
-            # 2) Discard that decoy and ask KP to diverge into 2 genuinely different concepts and pick the stronger one.
-            if origin == "original" and not resume and handle is not None:
+            # Fast two-step contrastive anti-cliche pivot for fresh original campaigns
+            # (also runs on resume when zero DB progress was saved yet):
+            # 1) Blindly capture the model's highest-probability default idea (medium thought, zero tools).
+            # 2) Discard that decoy + recent conflict patterns and ask KP to diverge into 2 genuinely different concepts.
+            if origin == "original" and not has_saved_prequel_progress and handle is not None:
                 await _record_prequel_activity(campaign_id, "正在做快速反套路发散，跳过默认常规构思…")
                 bait_draft = ""
                 try:

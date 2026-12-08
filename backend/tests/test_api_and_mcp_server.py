@@ -2882,9 +2882,9 @@ def test_acp_read_loop_eof_fails_pending_futures_immediately():
         )
         handle = AcpSessionHandle(
             campaign_id="camp-eof-test",
-            session_id="sid-1",
+            campaign_dir=Path("."),
             proc=fake_proc,  # type: ignore[arg-type]
-            cwd=Path("."),
+            session_id="sid-1",
         )
         mgr.sessions["camp-eof-test"] = handle
         fut: asyncio.Future = asyncio.get_running_loop().create_future()

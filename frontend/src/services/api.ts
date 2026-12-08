@@ -63,6 +63,19 @@ export interface AcpQuotaResponse {
   fetchedAt?: number
 }
 
+export interface PrequelStatusSnapshot {
+  status: 'idle' | 'running' | 'paused'
+  currentAction?: string
+  recentSteps?: Array<{ time: string; text: string }>
+  startedAt?: number
+  failedAt?: string
+  npcCount?: number
+  npcTurnCount?: number
+  hasMemo?: boolean
+  hasTruth?: boolean
+  error?: string
+}
+
 export interface CampaignSnapshot {
   meta: CampaignSummary
   investigator: InvestigatorSheet
@@ -85,6 +98,7 @@ export interface CampaignSnapshot {
   pendingDownload?: PrequelDownloadPrompt | null
   rulesetManifest?: RulesetManifest | null
   busyState?: { busy: boolean; reason: string }
+  prequelStatus?: PrequelStatusSnapshot | null
 }
 
 export interface CnmodsModuleItem {
@@ -478,6 +492,18 @@ export const api = {
       }
     ),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),
+
+  resumePrequel: (id: string) =>
+    apiJson<{ ok: boolean; alreadyRunning?: boolean; prequelStatus: PrequelStatusSnapshot }>(
+      `/api/campaigns/${id}/prequel/resume`,
+      { method: 'POST' }
+    ),
+
+  discardPrequel: (id: string) =>
+    apiJson<{ ok: boolean; deleted: boolean; campaignId: string }>(
+      `/api/campaigns/${id}/prequel/discard`,
+      { method: 'POST' }
+    ),
 
   sendMessage: (
     id: string,

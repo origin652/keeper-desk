@@ -2903,6 +2903,42 @@ def test_acp_read_loop_eof_fails_pending_futures_immediately():
     asyncio.run(_run())
 
 
+def test_prequel_live_activity_and_pause_discard(tmp_path: Path, monkeypatch):
+    from app import main as app_main
+    from app.stealth_filter import prequel_activity_label_for_tool
+
+    assert "核心人物" in prequel_activity_label_for_tool("register_core_npc", npc_count=2)
+    assert "2 位" in prequel_activity_label_for_tool("register_core_npc", npc_count=2)
+    assert "前传暗流" in prequel_activity_label_for_tool("consult_core_npc", npc_turn_count=5)
+    assert "5 轮" in prequel_activity_label_for_tool("consult_core_npc", npc_turn_count=5)
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    mgr = CampaignManager(project_root)
+    meta = mgr.create_campaign(preference="测试暂停与恢复", use_real_event_search=False)
+    cid = meta["id"]
+    db = mgr.get_db(cid)
+    db.update_meta({"status": "prequel"})
+    db.set_kv("prequel_error", {"message": "ACP 子进程意外中断退出（code=1）", "failedAt": "15:05:15"})
+
+    monkeypatch.setattr(app_main, "campaign_mgr", mgr)
+    app_main._prequel_inflight.discard(cid)
+
+    with TestClient(app_main.app) as client:
+        r_get = client.get(f"/api/campaigns/{cid}")
+        assert r_get.status_code == 200
+        ps = r_get.json()["prequelStatus"]
+        assert ps["status"] == "paused"
+        assert "意外中断退出" in ps["error"]
+        assert ps["failedAt"] == "15:05:15"
+
+        r_disc = client.post(f"/api/campaigns/{cid}/prequel/discard")
+        assert r_disc.status_code == 200
+        assert r_disc.json()["deleted"] is True
+        assert not (mgr.campaigns_root / cid).exists()
+
+
+
 
 
 

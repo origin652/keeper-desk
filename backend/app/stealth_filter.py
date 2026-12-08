@@ -73,6 +73,48 @@ def focus_label_for_tool(tool_name: str) -> str:
     return "KP 正在推演局势…"
 
 
+def prequel_activity_label_for_tool(
+    tool_name: str,
+    npc_count: int = 0,
+    npc_turn_count: int = 0,
+) -> str:
+    """Map a tool invocation during silent prequel worldgen to a 100% spoiler-free live status line.
+
+    Never reveals NPC names, plot terms, search queries, or anomaly details — only what
+    high-level stage the Keeper is currently working on.
+    """
+    low = (tool_name or "").lower()
+    if "read_play_history" in low:
+        return "正在翻阅历史跑团记录，避开过往时空与冲突骨架…"
+    if "search_historical_archives" in low or "search_web" in low:
+        return "正在检索时代切面与现实背景资料…"
+    if "sample_scifi_sparks" in low:
+        return "正在抽取奇思灵感与异常种子…"
+    if "query_ruleset_kb" in low or "search_ruleset_wiki" in low:
+        return "正在查阅规则书设定与世界观词条…"
+    if "read_source_module" in low:
+        return "正在研读参考模组正文结构…"
+    if "register_core_npc" in low:
+        suffix = f"（已落盘 {npc_count} 位）" if npc_count > 0 else ""
+        return f"正在塑造核心人物档案与独立人格{suffix}…"
+    if "consult_core_npc" in low:
+        suffix = f"（已完成 {npc_turn_count} 轮互动）" if npc_turn_count > 0 else ""
+        return f"正在后台推演人物间的前传暗流与碰撞{suffix}…"
+    if "list_core_npcs" in low or "get_npc_history" in low or "get_npc_memory" in low:
+        return "正在汇总已登记人物的现有前传进度…"
+    if "update_kp_memo" in low:
+        return "正在加密归档暗仓真相与开局现场状态…"
+    if "read_kp_memo" in low:
+        return "正在读取已归档的前传档案，准备开局简报…"
+    if "update_campaign_meta" in low:
+        return "正在定稿时空锚点、舞台与天气信息…"
+    if "append_play_history" in low:
+        return "正在归档本次创世的四维避重标签…"
+    if "read_file" in low or "view_file" in low:
+        return "正在加载守秘人执业守则与规则指引…"
+    return "守秘人正在构思世界骨架与人物动线…"
+
+
 _THOUGHT_LEAK_RE = re.compile(
     r"(?:^|\n\n|\n)"
     r"(?:Wait[\s—\-:,]+(?:let's|I\s+should|actually|check|hold\s+on)|"

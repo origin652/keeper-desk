@@ -62,6 +62,7 @@ import {
   type NovelProgress,
   type NovelRecord,
   type PrequelDownloadPrompt,
+  type PrequelStatusSnapshot,
   type SyncRemoteUpdate,
   type SyncStatusResponse,
 } from './services/api'
@@ -203,6 +204,9 @@ export function App() {
     preference: string
     useRealEventSearch: boolean
   }>({ running: false, preference: '', useRealEventSearch: true })
+  const [prequelStatus, setPrequelStatus] = useState<PrequelStatusSnapshot | null>(null)
+  const [prequelResuming, setPrequelResuming] = useState(false)
+  const [prequelDiscarding, setPrequelDiscarding] = useState(false)
   const [downloadPrompt, setDownloadPrompt] = useState<PrequelDownloadPrompt | null>(null)
   const [downloadError, setDownloadError] = useState('')
   const lastAutoOpenedDownloadRef = useRef('')
@@ -412,6 +416,7 @@ export function App() {
         ...prev,
         running: snap.meta.status === 'prequel',
       }))
+      setPrequelStatus(snap.meta.status === 'prequel' ? (snap.prequelStatus ?? null) : null)
       setDownloadPrompt(snap.pendingDownload ?? null)
       setDownloadError('')
     } catch (err) {
@@ -422,6 +427,9 @@ export function App() {
   const removeCancelledCampaignFromUi = useCallback(
     (cancelledId: string) => {
       setPrequelState((prev) => ({ ...prev, running: false }))
+      setPrequelStatus(null)
+      setPrequelResuming(false)
+      setPrequelDiscarding(false)
       setDownloadPrompt(null)
       setDownloadError('')
       lastAutoOpenedDownloadRef.current = ''
@@ -654,6 +662,9 @@ export function App() {
             | { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string }
             | undefined
           setPrequelState((prev) => ({ ...prev, running: false }))
+          setPrequelStatus(null)
+          setPrequelResuming(false)
+          setPrequelDiscarding(false)
           setFocusStatus(null)
           setDownloadPrompt(null)
           setDownloadError('')
@@ -788,17 +799,33 @@ export function App() {
                 : prev
             )
           }
+        } else if (type === 'prequel_activity') {
+          setPrequelStatus(payload as unknown as PrequelStatusSnapshot)
         } else if (type === 'prequel_cancelled') {
           const cid = String(payload.campaignId ?? activeCampaignId)
           removeCancelledCampaignFromUi(cid)
           showToast('已取消本次开团并清理未完成存档')
-        } else if (type === 'prequel_error' || type === 'error') {
-          setPrequelState((prev) => ({ ...prev, running: false }))
+        } else if (type === 'prequel_error') {
+          const ps = payload.prequelStatus as PrequelStatusSnapshot | undefined
+          const msg = String(payload.message ?? '未知错误')
+          setPrequelState((prev) => ({ ...prev, running: true }))
+          setPrequelResuming(false)
+          setPrequelStatus(
+            ps && ps.status
+              ? ps
+              : {
+                  status: 'paused',
+                  currentAction: '演化已暂停',
+                  error: msg,
+                }
+          )
           setFocusStatus(null)
           setDownloadPrompt(null)
           setDownloadError('')
           lastAutoOpenedDownloadRef.current = ''
           void closeDownloadPopup()
+          showToast(`前传演化中断已暂停：${msg}`)
+        } else if (type === 'error') {
           setFocusStatus(null)
           showToast(`KP 执行出错：${String(payload.message ?? '未知错误')}`)
         }
@@ -819,6 +846,7 @@ export function App() {
                   ...prev,
                   running: snap.meta.status === 'prequel',
                 }))
+                setPrequelStatus(snap.meta.status === 'prequel' ? (snap.prequelStatus ?? null) : null)
               }
               if (snap.busyState) {
                 setBackendBusy(snap.busyState)
@@ -881,6 +909,9 @@ export function App() {
             setEntries(snap.entries ?? [])
             setHandouts(snap.handouts ?? [])
             setPrequelState((prev) => ({ ...prev, running: false }))
+            setPrequelStatus(null)
+          } else if (snap.prequelStatus) {
+            setPrequelStatus(snap.prequelStatus)
           }
         })
         .catch(() => {})
@@ -1601,6 +1632,12 @@ export function App() {
           running: true,
           preference: opts.preference,
           useRealEventSearch: opts.useRealEventSearch,
+        })
+        setPrequelStatus({
+          status: 'running',
+          currentAction: '正在启动前传推演环境…',
+          recentSteps: [],
+          startedAt: Date.now() / 1000,
         })
         return
       } catch (err) {
@@ -2894,7 +2931,38 @@ export function App() {
             useRealEventSearch={prequelState.useRealEventSearch}
             preference={prequelState.preference}
             liveMode={isLiveCampaign}
+            prequelStatus={prequelStatus}
             onDemoFinished={handleDemoPrequelDone}
+            resuming={prequelResuming}
+            discarding={prequelDiscarding}
+            onResumePrequel={async () => {
+              if (!activeCampaignId || prequelResuming) return
+              setPrequelResuming(true)
+              try {
+                const res = await api.resumePrequel(activeCampaignId)
+                if (res.prequelStatus) {
+                  setPrequelStatus(res.prequelStatus)
+                }
+                showToast('正在从已保留进度继续前传演化…')
+              } catch (err) {
+                showToast(`继续演化失败：${String(err)}`)
+              } finally {
+                setPrequelResuming(false)
+              }
+            }}
+            onDiscardPrequel={async () => {
+              if (!activeCampaignId || prequelDiscarding) return
+              const targetId = activeCampaignId
+              setPrequelDiscarding(true)
+              await closeDownloadPopup()
+              try {
+                await api.discardPrequel(targetId)
+              } catch {
+                // fallback clean up if already deleted
+              }
+              removeCancelledCampaignFromUi(targetId)
+              showToast('已删除未完成的前传存档')
+            }}
             downloadPrompt={downloadPrompt}
             downloadError={downloadError}
             onReopenDownload={() => {

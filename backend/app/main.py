@@ -44,7 +44,7 @@ from app.novel_generator import (
     read_generated_novel,
     save_generated_novel,
 )
-from app.stealth_filter import sanitize_leaked_thought_text
+from app.stealth_filter import prequel_activity_label_for_tool, sanitize_leaked_thought_text
 from app.ruleset_manager import (
     BUILTIN_COC7E_ID,
     RulesetManager,
@@ -168,6 +168,8 @@ class ConnectionHub:
 
 hub = ConnectionHub()
 _prequel_inflight: set[str] = set()
+_prequel_live_status: dict[str, dict[str, Any]] = {}
+_prequel_tasks: dict[str, asyncio.Task[Any]] = {}
 _briefing_inflight: set[str] = set()
 _compact_inflight: set[str] = set()
 _npc_compact_inflight: set[tuple[str, str]] = set()
@@ -302,8 +304,123 @@ async def _broadcast_busy_state(campaign_id: str) -> None:
     await hub.broadcast(campaign_id, "busy_state_changed", _get_campaign_busy_state(campaign_id))
 
 
+def _build_prequel_status(campaign_id: str, db: CampaignDB) -> dict[str, Any]:
+    """Return spoiler-free live/paused prequel progress snapshot for the frontend loader."""
+    meta = db.get_meta()
+    if meta.get("status") != "prequel":
+        return {"status": "idle"}
+
+    try:
+        npc_count = len(db.list_core_npcs())
+    except Exception:
+        npc_count = 0
+    try:
+        npc_turn_count = int(db.count_npc_turns())
+    except Exception:
+        npc_turn_count = 0
+    has_memo = bool(str(db.get_kv("kp_memo", "") or "").strip())
+    has_truth = bool(str(db.get_kv("truth_archive", "") or "").strip())
+
+    live = _prequel_live_status.get(campaign_id) or {}
+    recent_steps = list(live.get("recentSteps") or [])
+    started_at = float(live.get("startedAt") or 0.0)
+
+    if campaign_id in _prequel_inflight:
+        return {
+            "status": "running",
+            "currentAction": str(live.get("currentAction") or "守秘人正在启动前传推演环境…"),
+            "recentSteps": recent_steps,
+            "startedAt": started_at,
+            "npcCount": npc_count,
+            "npcTurnCount": npc_turn_count,
+            "hasMemo": has_memo,
+            "hasTruth": has_truth,
+            "error": "",
+        }
+
+    saved_err = db.get_kv("prequel_error", None)
+    err_msg = ""
+    failed_at = ""
+    if isinstance(saved_err, dict):
+        err_msg = str(saved_err.get("message") or "").strip()
+        failed_at = str(saved_err.get("failedAt") or "").strip()
+    elif isinstance(saved_err, str):
+        err_msg = saved_err.strip()
+    if not err_msg:
+        err_msg = "前传演化此前意外中断，已自动暂停并保留已完成进度。"
+
+    return {
+        "status": "paused",
+        "currentAction": "演化已暂停",
+        "recentSteps": recent_steps,
+        "startedAt": started_at,
+        "failedAt": failed_at,
+        "npcCount": npc_count,
+        "npcTurnCount": npc_turn_count,
+        "hasMemo": has_memo,
+        "hasTruth": has_truth,
+        "error": err_msg,
+    }
+
+
+async def _record_prequel_activity(campaign_id: str, label: str) -> None:
+    """Update and broadcast spoiler-free real-time prequel activity."""
+    clean = str(label or "").strip()
+    if not clean:
+        return
+    st = _prequel_live_status.setdefault(
+        campaign_id,
+        {"startedAt": time.time(), "currentAction": clean, "recentSteps": []},
+    )
+    st["currentAction"] = clean
+    now_hhmmss = time.strftime("%H:%M:%S")
+    steps: list[dict[str, str]] = st.setdefault("recentSteps", [])
+    # Deduplicate consecutive identical prefix updates (e.g., updating counter in-place)
+    base_prefix = clean.split("（")[0]
+    if steps and steps[-1].get("text", "").split("（")[0] == base_prefix:
+        steps[-1] = {"time": now_hhmmss, "text": clean}
+    else:
+        steps.append({"time": now_hhmmss, "text": clean})
+        if len(steps) > 8:
+            del steps[:-8]
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+        payload = _build_prequel_status(campaign_id, db)
+    except Exception:
+        payload = {
+            "status": "running",
+            "currentAction": clean,
+            "recentSteps": list(steps),
+            "startedAt": st.get("startedAt", time.time()),
+            "npcCount": 0,
+            "npcTurnCount": 0,
+            "hasMemo": False,
+            "hasTruth": False,
+            "error": "",
+        }
+    await hub.broadcast(campaign_id, "prequel_activity", payload)
+
+
 async def _make_event_cb(campaign_id: str):
     async def _cb(event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "prequel_tool":
+            if campaign_id in _prequel_inflight:
+                tool_name = str(payload.get("toolName") or "")
+                npc_count = 0
+                turn_count = 0
+                try:
+                    db = campaign_mgr.get_db(campaign_id)
+                    npc_count = len(db.list_core_npcs())
+                    turn_count = int(db.count_npc_turns())
+                except Exception:
+                    pass
+                label = prequel_activity_label_for_tool(
+                    tool_name,
+                    npc_count=npc_count,
+                    npc_turn_count=turn_count,
+                )
+                await _record_prequel_activity(campaign_id, label)
+            return
         await hub.broadcast(campaign_id, event_type, payload)
 
     return _cb
@@ -1748,6 +1865,7 @@ async def get_campaign(campaign_id: str):
     if snap["meta"].get("status") == "chargen" and not snap["entries"]:
         asyncio.create_task(_ensure_opening_briefing(campaign_id))
     snap["busyState"] = _get_campaign_busy_state(campaign_id)
+    snap["prequelStatus"] = _build_prequel_status(campaign_id, campaign_mgr.get_db(campaign_id))
     return snap
 
 
@@ -1988,9 +2106,26 @@ async def _run_prequel_background(
     module_origin: str = "original",
     module_mode: str = "reskin",
     cnmods_key_id: int | None = None,
+    resume: bool = False,
 ) -> None:
     _prequel_inflight.add(campaign_id)
+    cur_task = asyncio.current_task()
+    if cur_task is not None:
+        _prequel_tasks[campaign_id] = cur_task
+    _prequel_live_status[campaign_id] = {
+        "startedAt": time.time(),
+        "currentAction": "正在恢复前传演化，检查已保存进度…" if resume else "正在启动前传推演环境…",
+        "recentSteps": [],
+    }
+    try:
+        campaign_mgr.get_db(campaign_id).set_kv("prequel_error", None)
+    except Exception:
+        pass
     await _broadcast_busy_state(campaign_id)
+    await _record_prequel_activity(
+        campaign_id,
+        "正在恢复前传演化，检查已保存进度…" if resume else "正在启动前传推演环境…",
+    )
     try:
         db = campaign_mgr.get_db(campaign_id)
         cdir = campaign_mgr.campaign_dir(campaign_id)
@@ -2122,7 +2257,9 @@ async def _run_prequel_background(
             return
 
         # If drawing from CNMods (魔都 TRPG, CoC-only) or zero-key overseas free CoC pool
-        if origin == "cnmods":
+        src_mod_path = cdir / ".internal" / "source_module.md"
+        if origin == "cnmods" and not (resume and src_mod_path.exists()):
+            await _record_prequel_activity(campaign_id, "正在获取参考模组文件…")
             hist = read_structured_history(campaign_mgr.history_file, exclude_campaign_id=campaign_id)
             excl = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
             proxy = resolve_archive_proxy(campaign_mgr.history_file)
@@ -2135,7 +2272,7 @@ async def _run_prequel_background(
                 preference_hint=preference,
             )
             header = f"# {mod['title']}\n\n- 来源：{mod.get('source', '')}\n\n---\n\n"
-            (cdir / ".internal" / "source_module.md").write_text(
+            src_mod_path.write_text(
                 header + str(mod.get("text") or "").strip() + "\n",
                 encoding="utf-8",
             )
@@ -2145,7 +2282,8 @@ async def _run_prequel_background(
                     "sourceModuleKey": str(mod.get("internalKey") or mod.get("title") or ""),
                 }
             )
-        elif origin == "online_free":
+        elif origin == "online_free" and not (resume and src_mod_path.exists()):
+            await _record_prequel_activity(campaign_id, "正在从在线免费模组池抽取参考模组…")
             hist = read_structured_history(campaign_mgr.history_file, exclude_campaign_id=campaign_id)
             excl = set(hist.get("avoid_dimensions", {}).get("used_spark_titles") or [])
             proxy = resolve_archive_proxy(campaign_mgr.history_file)
@@ -2159,7 +2297,7 @@ async def _run_prequel_background(
                 raise RuntimeError(str(fetched.get("error") or "无法从在线免费模组库抽取模组，请检查网络或改用本地导入。"))
             mod = fetched["module"]
             header = f"# {mod['title']}\n\n- 来源：{mod.get('source', '')}\n\n---\n\n"
-            (cdir / ".internal" / "source_module.md").write_text(
+            src_mod_path.write_text(
                 header + str(mod.get("text") or "").strip() + "\n",
                 encoding="utf-8",
             )
@@ -2170,19 +2308,33 @@ async def _run_prequel_background(
                 }
             )
 
-        handle = await _ensure_campaign_session(campaign_id)
+        existing_has_memo = bool(str(db.get_kv("kp_memo", "") or "").strip())
+        existing_has_truth = bool(str(db.get_kv("truth_archive", "") or "").strip())
+        existing_npcs = len(db.list_core_npcs())
+        existing_npc_turns = int(db.count_npc_turns())
+        skip_session1 = bool(resume and existing_has_memo and existing_has_truth)
 
-        # Apply user's selected KP model and thinking level BEFORE prequel evolution starts!
-        if kp_model:
-            try:
-                await acp_mgr.set_config_option(campaign_id, "model", kp_model)
-            except Exception:
-                pass
-        if kp_thought_level:
-            try:
-                await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
-            except Exception:
-                pass
+        clean_directive = (kp_directive or "").strip()
+        handle = None
+        if not skip_session1:
+            await _record_prequel_activity(
+                campaign_id,
+                "正在连接守秘人引擎并准备静默推演…"
+                if not resume
+                else "正在重新连接守秘人引擎，续接未完成的前传推演…",
+            )
+            handle = await _ensure_campaign_session(campaign_id)
+            # Apply user's selected KP model and thinking level BEFORE prequel evolution starts!
+            if kp_model:
+                try:
+                    await acp_mgr.set_config_option(campaign_id, "model", kp_model)
+                except Exception:
+                    pass
+            if kp_thought_level:
+                try:
+                    await acp_mgr.set_config_option(campaign_id, "thought_level", kp_thought_level)
+                except Exception:
+                    pass
 
         scope = campaign_scope if campaign_scope in {"short", "standard", "long"} else "standard"
         scope_map = {
@@ -2328,11 +2480,29 @@ async def _run_prequel_background(
         if prequel_rs_overlay:
             prequel_prompt = f"{prequel_prompt}\n\n---\n{prequel_rs_overlay}"
 
-        # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
-        # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
-        await acp_mgr.send_prompt(
-            handle, prequel_prompt, suppress_stream=True, timeout=1800
-        )
+        if resume and (existing_npcs > 0 or existing_npc_turns > 0 or existing_has_memo or existing_has_truth):
+            prequel_prompt += (
+                "\n\n【重要 · 断点续接演化】本次前传此前在中途意外中断，但数据库中已完整保留部分已完成进度"
+                f"（已登记核心角色 {existing_npcs} 位，已推演前传互动 {existing_npc_turns} 轮，"
+                f"KP备忘录={'已落盘' if existing_has_memo else '未落盘'}，"
+                f"真相档案={'已落盘' if existing_has_truth else '未落盘'}）。"
+                "请先调用 `list_core_npcs()`、`get_npc_history()` 与 `read_kp_memo()` 查看已有进展，"
+                "**严禁推倒重来或重复登记已存在角色**，请直接顺着已有舞台、人物与互动补齐剩余缺失的推演与落盘步骤"
+                "（`update_kp_memo`、`update_campaign_meta`、`append_play_history`），全部完成后回复“前传归档完成”即可。"
+            )
+
+        if not skip_session1:
+            # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
+            # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.
+            await _record_prequel_activity(campaign_id, "守秘人正在构思世界骨架与多方动机…")
+            await acp_mgr.send_prompt(
+                handle, prequel_prompt, suppress_stream=True, timeout=1800
+            )
+        else:
+            await _record_prequel_activity(
+                campaign_id,
+                "检测到前传暗仓档案已完整落盘，跳过重演，直接进入开局简报阶段…",
+            )
 
         # Ensure campaign meta exited prequel state cleanly
         meta = db.get_meta()
@@ -2341,6 +2511,7 @@ async def _run_prequel_background(
 
         # DISPOSABLE PREQUEL SESSION: discard prequel session (all search snippets, discarded drafts,
         # and prequel setup instructions) so the live gameplay KP session starts completely clean!
+        await _record_prequel_activity(campaign_id, "前传推演与暗仓归档已完成，正在撰写无剧透开局简报与车卡引导…")
         db.set_acp_session_id(None)
         await acp_mgr.reset_campaign_session(campaign_id)
 
@@ -2406,6 +2577,8 @@ async def _run_prequel_background(
         }
         db.append_stream_entry(brief_entry)
 
+        db.set_kv("prequel_error", None)
+        _prequel_live_status.pop(campaign_id, None)
         await hub.broadcast(
             campaign_id,
             "prequel_complete",
@@ -2420,18 +2593,108 @@ async def _run_prequel_background(
         )
         sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=0.0)
     except PrequelCancelledError:
+        _prequel_live_status.pop(campaign_id, None)
         try:
             await acp_mgr.close_session(campaign_id)
         except Exception:
             pass
         campaign_mgr.delete_campaign(campaign_id)
         await hub.broadcast(campaign_id, "prequel_cancelled", {"campaignId": campaign_id})
+    except asyncio.CancelledError:
+        _prequel_live_status.pop(campaign_id, None)
+        return
     except Exception as exc:
         err_msg = str(exc) or f"{type(exc).__name__}"
-        await hub.broadcast(campaign_id, "prequel_error", {"message": err_msg})
+        _prequel_inflight.discard(campaign_id)
+        prequel_status_snap: dict[str, Any] = {"status": "paused", "error": err_msg}
+        try:
+            db_err = campaign_mgr.get_db(campaign_id)
+            db_err.set_kv("prequel_error", {"message": err_msg, "failedAt": time.strftime("%H:%M:%S")})
+            prequel_status_snap = _build_prequel_status(campaign_id, db_err)
+        except Exception:
+            pass
+        await hub.broadcast(
+            campaign_id,
+            "prequel_error",
+            {"message": err_msg, "prequelStatus": prequel_status_snap},
+        )
     finally:
         _prequel_inflight.discard(campaign_id)
+        _prequel_tasks.pop(campaign_id, None)
         await _broadcast_busy_state(campaign_id)
+
+
+@app.post("/api/campaigns/{campaign_id}/prequel/resume")
+async def resume_campaign_prequel(campaign_id: str):
+    """Resume or retry a paused/interrupted prequel evolution preserving any saved DB progress."""
+    try:
+        db = campaign_mgr.get_db(campaign_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到该跑团存档")
+    meta = db.get_meta()
+    if meta.get("status") != "prequel":
+        raise HTTPException(status_code=400, detail="当前跑团不在前传演化阶段")
+    if campaign_id in _prequel_inflight:
+        return {"ok": True, "alreadyRunning": True, "prequelStatus": _build_prequel_status(campaign_id, db)}
+
+    db.set_kv("prequel_error", None)
+    db.set_acp_session_id(None)
+    try:
+        await acp_mgr.reset_campaign_session(campaign_id)
+    except Exception:
+        pass
+
+    asyncio.create_task(
+        _run_prequel_background(
+            campaign_id=campaign_id,
+            preference=str(meta.get("preference") or ""),
+            use_real_event_search=bool(meta.get("useRealEventSearch", True)),
+            kp_model=str(meta.get("kpModel") or ""),
+            kp_thought_level=str(meta.get("kpThoughtLevel") or ""),
+            npc_model_tier=str(meta.get("npcModelTier") or "inherit"),
+            campaign_scope=str(meta.get("campaignScope") or "standard"),
+            archive_region=str(meta.get("archiveRegion") or "any"),
+            use_scifi_sparks=bool(meta.get("useScifiSparks", False)),
+            kp_directive=str(meta.get("kpDirective") or ""),
+            module_origin=str(meta.get("moduleOrigin") or "original"),
+            module_mode=str(meta.get("moduleMode") or "reskin"),
+            resume=True,
+        )
+    )
+    return {
+        "ok": True,
+        "prequelStatus": {
+            **_build_prequel_status(campaign_id, db),
+            "status": "running",
+            "currentAction": "正在恢复前传演化，检查已保存进度…",
+            "error": "",
+        },
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/prequel/discard")
+async def discard_campaign_prequel(campaign_id: str):
+    """Cancel (if running) and permanently delete an incomplete prequel campaign."""
+    task = _prequel_tasks.pop(campaign_id, None)
+    _prequel_inflight.discard(campaign_id)
+    _prequel_live_status.pop(campaign_id, None)
+    _pending_module_downloads.pop(campaign_id, None)
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1.5)
+        except Exception:
+            pass
+    try:
+        await acp_mgr.close_session(campaign_id)
+    except Exception:
+        pass
+    try:
+        campaign_mgr.delete_campaign(campaign_id)
+    except FileNotFoundError:
+        pass
+    await hub.broadcast(campaign_id, "prequel_cancelled", {"campaignId": campaign_id})
+    return {"ok": True, "deleted": True, "campaignId": campaign_id}
 
 
 @app.post("/api/campaigns")

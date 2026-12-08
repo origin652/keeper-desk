@@ -1481,13 +1481,16 @@ class AcpSessionManager:
             mcp_tool = str(args.get("ToolName") or "")
             effective_name = mcp_tool or raw_name
 
-            if handle.event_cb and handle.turn_active:
-                focus_text = (
-                    "KP 正在推演局势…"
-                    if is_stealth_tool(effective_name)
-                    else focus_label_for_tool(effective_name)
-                )
-                await handle.event_cb("focus", {"text": focus_text})
+            if handle.event_cb:
+                if handle.turn_active:
+                    focus_text = (
+                        "KP 正在推演局势…"
+                        if is_stealth_tool(effective_name)
+                        else focus_label_for_tool(effective_name)
+                    )
+                    await handle.event_cb("focus", {"text": focus_text})
+                elif handle.role_kind == "kp" and effective_name:
+                    await handle.event_cb("prequel_tool", {"toolName": effective_name})
             return
 
         if kind == "agent_message_chunk":

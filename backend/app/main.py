@@ -5,6 +5,7 @@ official `agy acp` sessions, and `coc7-keeper-mcp`.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import platform
@@ -4688,6 +4689,49 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
     occ_part = f"（{inv_occ}）" if inv_occ else ""
 
     db = campaign_mgr.get_db(campaign_id)
+    target_meta = db.get_meta()
+    src_rs_id = str(src_meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    target_rs_id = str(target_meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    src_rs_name = str(src_meta.get("rulesetName") or src_rs_id)
+
+    src_rs_data_raw = src_sheet.get("rulesetData") if isinstance(src_sheet.get("rulesetData"), dict) else {}
+    clean_rs_data: dict[str, Any] = {}
+    if src_rs_data_raw:
+        clean_rs_data = {
+            "identity": dict(src_rs_data_raw.get("identity") or {}),
+            "extraResources": dict(src_rs_data_raw.get("extraResources") or {}),
+            "sections": copy.deepcopy(src_rs_data_raw.get("sections") or {}),
+            "cooldowns": {},
+        }
+    src_skills_all = [
+        {"name": str(s.get("name") or ""), "category": str(s.get("category") or "学术"), "base": int(s.get("base") or 1), "value": int(s.get("value") or 0)}
+        for s in (src_sheet.get("skills") or [])
+        if isinstance(s, dict) and str(s.get("name") or "").strip()
+    ]
+    non_base_skills = [s for s in src_skills_all if s["value"] != s["base"] or not s["name"].isascii()]
+    has_rs_extensions = bool(
+        clean_rs_data.get("identity")
+        or any(
+            (isinstance(v, list) and len(v) > 0) or (isinstance(v, str) and v.strip() and v != "ground")
+            for v in (clean_rs_data.get("sections") or {}).values()
+        )
+    )
+
+    if src_rs_id == target_rs_id and (has_rs_extensions or non_base_skills):
+        db.set_kv(
+            "linked_investigator_ruleset_draft",
+            {
+                "sourceCampaignId": source_id,
+                "sourceRulesetId": src_rs_id,
+                "name": inv_name,
+                "rulesetData": clean_rs_data,
+                "extraSkills": src_skills_all,
+                "vitals": dict(src_sheet.get("vitals") or {}),
+            },
+        )
+    else:
+        db.set_kv("linked_investigator_ruleset_draft", None)
+
     player_entry = {
         "id": f"player-{uuid.uuid4().hex[:8]}",
         "type": "player_action",
@@ -4697,8 +4741,28 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
     db.append_stream_entry(player_entry)
     await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
 
-    source_note = f"来自本机已有存档《{src_title}》{(' · ' + src_era) if src_era else ''}，角色：{inv_name}{occ_part}"
+    source_note = f"来自本机已有存档《{src_title}》{(' · ' + src_era) if src_era else ''}，角色：{inv_name}{occ_part}，原规则包：{src_rs_name} ({src_rs_id})"
     kp_msg = _build_excel_review_prompt(safe_name, source_note)
+    if has_rs_extensions or src_rs_id != BUILTIN_COC7E_ID:
+        rs_dump = json.dumps(clean_rs_data, ensure_ascii=False)
+        skills_dump = ", ".join(
+            f"{s['name']}={s['value']}"
+            for s in src_skills_all
+            if s["value"] > s["base"]
+        )
+        vitals_dump = json.dumps(src_sheet.get("vitals") or {}, ensure_ascii=False)
+        same_rs_hint = (
+            "（同规则包：玩家确认采用此卡后，调用 `update_investigator_sheet` 落盘时，系统会自动一并合并原存档的 `rulesetData` 身份/特质/法术槽与专属技能并重算衍生值；如需微调可再调 `update_investigator_ruleset_data`。）"
+            if src_rs_id == target_rs_id
+            else f"（注意：原卡来自规则包 `{src_rs_id}`，与本局 `{target_rs_id}` 不同，请如实评估跨规则适配性并和玩家商议如何转换。）"
+        )
+        kp_msg += (
+            "\n\n【系统已从原存档数据库完整提取规则包扩展项与技能（标准 .xlsx 不包含这些扩展字段，请以本段为准一并审阅，切勿误判为缺失！）】\n"
+            f"- 规则包扩展数据 (`rulesetData`)：{rs_dump}\n"
+            f"- 全部非初始技能值：{skills_dump or '无'}\n"
+            f"- 原状态值 (`vitals`)：{vitals_dump}\n"
+            f"{same_rs_hint}"
+        )
     asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
     return {"linked": True, "fileName": safe_name, "playerEntry": player_entry}
 

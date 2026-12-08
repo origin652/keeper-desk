@@ -1146,11 +1146,64 @@ def update_investigator_sheet(
                 stashed.append(obj)
     sheet["stashedGear"] = stashed
 
+    # Auto-inherit ruleset extensions & custom skills if KP is committing a linked same-ruleset investigator
+    linked_draft = _db().get_kv("linked_investigator_ruleset_draft", None)
+    if isinstance(linked_draft, dict):
+        cur_rs_id = str(_db().get_meta().get("rulesetId") or "coc7e")
+        if str(linked_draft.get("sourceRulesetId") or "") == cur_rs_id:
+            rs_now = dict(sheet.get("rulesetData") or {})
+            draft_rs = linked_draft.get("rulesetData") if isinstance(linked_draft.get("rulesetData"), dict) else {}
+            if draft_rs and not rs_now.get("identity"):
+                merged_rs = {
+                    "identity": dict(draft_rs.get("identity") or {}),
+                    "extraResources": {
+                        **dict(rs_now.get("extraResources") or {}),
+                        **dict(draft_rs.get("extraResources") or {}),
+                    },
+                    "sections": {
+                        **dict(rs_now.get("sections") or {}),
+                        **dict(draft_rs.get("sections") or {}),
+                    },
+                    "cooldowns": dict(rs_now.get("cooldowns") or {}),
+                }
+                sheet["rulesetData"] = merged_rs
+            draft_skills = linked_draft.get("extraSkills")
+            if isinstance(draft_skills, list):
+                explicit_names = set(skill_updates.keys()) if isinstance(skill_updates, dict) else set()
+                existing_map2 = {sk["name"]: sk for sk in sheet["skills"]}
+                for dsk in draft_skills:
+                    if not isinstance(dsk, dict):
+                        continue
+                    sname = str(dsk.get("name") or "").strip()
+                    if not sname or sname in explicit_names:
+                        continue
+                    sval = max(0, min(99, int(dsk.get("value") or 0)))
+                    sbase = int(dsk.get("base") or 1)
+                    if sname in existing_map2:
+                        if int(existing_map2[sname].get("value") or 0) <= int(existing_map2[sname].get("base") or 0) and sval > sbase:
+                            existing_map2[sname]["value"] = sval
+                    elif sval > 0:
+                        sheet["skills"].append(
+                            {
+                                "name": sname,
+                                "category": str(dsk.get("category") or "学术"),
+                                "base": sbase,
+                                "value": sval,
+                                "ticked": False,
+                            }
+                        )
+            _db().set_kv("linked_investigator_ruleset_draft", None)
+
     manifest = _active_ruleset_manifest()
     if manifest:
         from app.ruleset_manager import apply_ruleset_sheet_overrides
 
         sheet = apply_ruleset_sheet_overrides(sheet, manifest)
+        if mp is None:
+            v_now = sheet.get("vitals") or {}
+            if int(v_now.get("mp", 0) or 0) == 10 and int(v_now.get("mpMax", 10) or 10) != 10:
+                v_now["mp"] = int(v_now["mpMax"])
+                sheet["vitals"] = v_now
 
     saved = _save_sheet(sheet, sync_excel=True)
     return {"saved": True, "excel_file": saved["excelFileName"], "investigator": saved}

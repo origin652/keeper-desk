@@ -126,7 +126,7 @@ export function isRollModifierAvailable(
     const matched = raw.some((item) => {
       if (!item || typeof item !== 'object') return false
       const obj = item as Record<string, unknown>
-      if (category && !String(obj.category ?? '').includes(category)) return false
+      if (category && !`${String(obj.category ?? '')} ${String(obj.typeLabel ?? '')}`.includes(category)) return false
       if (matchSkill) {
         if (!rolledSkillName) return false
         return itemMatchesRolledSkill(obj, rolledSkillName, sheet, skillField || 'boundSkill')

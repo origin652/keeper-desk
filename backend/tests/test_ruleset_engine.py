@@ -563,4 +563,99 @@ def test_roll_modifier_bound_skill_matching():
     assert is_roll_modifier_available(mod, sheet_explicit, skill_name="艺术与手艺：炼金") is False
 
 
+def test_link_existing_investigator_preserves_ruleset_extensions(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as keeper_mcp
+
+    proj_root = Path(__file__).resolve().parents[2]
+    rm = RulesetManager(builtin_root=proj_root / "backend" / "templates" / "rulesets", data_dir=tmp_path)
+    cm = CampaignManager(proj_root, data_dir=tmp_path)
+
+    manifest = {
+        "schemaVersion": 1,
+        "id": "link_rs_test",
+        "name": "联动继承测试包",
+        "shortName": "联动测试",
+        "version": "1.0.0",
+        "engine": "coc7e_d100",
+        "extends": "coc7e",
+        "sheet": {
+            "identityFields": [{"key": "lineage", "label": "血脉", "options": ["秘术师"]}],
+            "derivedOverrides": [
+                {"target": "maxMp", "formula": "floor(skill['艺术与手艺：秘术'] / 5)", "when": "identity.lineage == '秘术师'"}
+            ],
+            "extraResources": [
+                {"key": "runeSlots", "label": "秘术槽", "formula": "floor(skill['艺术与手艺：秘术'] / 20)", "when": "identity.lineage == '秘术师'"}
+            ],
+            "customSections": [
+                {"id": "marks", "title": "印记", "kind": "traits"},
+                {"id": "spells", "title": "已记忆秘术", "kind": "abilities", "slotResourceKey": "runeSlots"},
+            ],
+        },
+    }
+    zbytes = _make_zip({"link_rs_test/manifest.json": json.dumps(manifest, ensure_ascii=False)})
+    rm.import_ruleset_zip(zbytes)
+    snap = rm.build_campaign_ruleset_snapshot("link_rs_test")
+
+    src_meta = cm.create_campaign(ruleset_id="link_rs_test", ruleset_snapshot=snap)
+    src_cid = src_meta["id"]
+    src_db = cm.get_db(src_cid)
+    src_sheet = src_db.get_kv("investigator_sheet")
+    src_sheet["name"] = "星辰旅者"
+    src_sheet["occupation"] = "秘术学者"
+    src_sheet["skills"].append({"name": "艺术与手艺：秘术", "category": "学术", "base": 5, "value": 71})
+    src_sheet["skills"].append({"name": "射击：秘术", "category": "战斗", "base": 1, "value": 62})
+    src_sheet["rulesetData"] = {
+        "identity": {"lineage": "秘术师"},
+        "extraResources": {"runeSlots": 3},
+        "sections": {
+            "marks": [{"name": "星环印记", "typeLabel": "特长类", "boundSkill": "艺术与手艺：秘术"}],
+            "spells": [{"name": "星辉飞弹", "cost": 5, "effect": "造成 3d4 伤害"}],
+        },
+        "cooldowns": {"some_cd": "已使用"},
+    }
+    src_db.set_kv("investigator_sheet", src_sheet)
+
+    dst_meta = cm.create_campaign(ruleset_id="link_rs_test", ruleset_snapshot=snap)
+    dst_cid = dst_meta["id"]
+    dst_db = cm.get_db(dst_cid)
+    dst_cdir = cm.campaign_dir(dst_cid)
+
+    captured_prompts: list[str] = []
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "ruleset_mgr", rm)
+
+    async def _cap_kp(campaign_id: str, prompt: str, *args, **kwargs):
+        captured_prompts.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _cap_kp)
+
+    client = TestClient(app_main.app)
+    res = client.post(f"/api/campaigns/{dst_cid}/link-investigator", json={"sourceCampaignId": src_cid})
+    assert res.status_code == 200
+    assert captured_prompts
+    assert "星环印记" in captured_prompts[0]
+    assert "星辉飞弹" in captured_prompts[0]
+    assert "艺术与手艺：秘术=71" in captured_prompts[0]
+
+    # When KP confirms and calls update_investigator_sheet, rulesetData + custom skills auto-inherit cleanly
+    with keeper_mcp.use_campaign_context(dst_db, dst_cdir, cm.history_file, bridge_url="", ruleset_mgr=rm):
+        upd = keeper_mcp.update_investigator_sheet(name="星辰旅者", occupation="秘术学者")
+    saved = upd["investigator"]
+    assert saved["rulesetData"]["identity"]["lineage"] == "秘术师"
+    assert saved["rulesetData"]["cooldowns"] == {}
+    assert len(saved["rulesetData"]["sections"]["spells"]) == 1
+    assert saved["rulesetData"]["sections"]["spells"][0]["name"] == "星辉飞弹"
+    assert saved["vitals"]["mpMax"] == 14
+    assert saved["vitals"]["mp"] == 14
+    assert saved["rulesetData"]["extraResources"]["runeSlots"] == 3
+    sk_map = {s["name"]: s["value"] for s in saved["skills"]}
+    assert sk_map["艺术与手艺：秘术"] == 71
+    assert sk_map["射击：秘术"] == 62
+    assert dst_db.get_kv("linked_investigator_ruleset_draft") is None
+
+
+
 

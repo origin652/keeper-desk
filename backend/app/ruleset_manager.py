@@ -299,7 +299,7 @@ def is_roll_modifier_available(
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            if cat and cat not in str(item.get("category") or ""):
+            if cat and cat not in f"{item.get('category') or ''} {item.get('typeLabel') or ''}":
                 continue
             if match_skill:
                 if not skill_name:

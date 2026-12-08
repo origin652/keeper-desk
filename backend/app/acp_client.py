@@ -31,6 +31,32 @@ from .stealth_filter import focus_label_for_tool, is_stealth_tool
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
+# Default asyncio StreamReader limit is only 64 KiB, which causes
+# `ValueError: Separator is not found, and chunk exceed the limit` whenever
+# `agy acp` emits a large JSON-RPC tool result or replay frame.
+_ACP_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB
+
+
+async def _read_jsonrpc_line(stream: asyncio.StreamReader) -> bytes:
+    """Read one newline-delimited JSON-RPC frame of arbitrary length without raising LimitOverrunError."""
+    if not hasattr(stream, "readuntil"):
+        return await stream.readline()
+    buf = bytearray()
+    while True:
+        try:
+            chunk = await stream.readuntil(b"\n")
+            if buf:
+                buf.extend(chunk)
+                return bytes(buf)
+            return chunk
+        except asyncio.LimitOverrunError as exc:
+            part = await stream.readexactly(exc.consumed)
+            buf.extend(part)
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                buf.extend(exc.partial)
+            return bytes(buf)
+
 
 def to_wsl_path(win_path: str | Path) -> str:
     """Convert a Windows path like C:\\Users\\foo to /mnt/c/Users/foo."""
@@ -683,6 +709,7 @@ class AcpSessionManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_ACP_STREAM_LIMIT,
         )
         try:
             init_req = {
@@ -701,7 +728,7 @@ class AcpSessionManager:
 
             result_obj: dict[str, Any] | None = None
             for _ in range(20):
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                line = await asyncio.wait_for(_read_jsonrpc_line(proc.stdout), timeout=15)
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()
@@ -732,7 +759,7 @@ class AcpSessionManager:
                     proc.stdin.write((json.dumps(sess_req) + "\n").encode("utf-8"))
                     await proc.stdin.drain()
                     for _ in range(30):
-                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                        line = await asyncio.wait_for(_read_jsonrpc_line(proc.stdout), timeout=15)
                         if not line:
                             break
                         text = line.decode("utf-8", errors="replace").strip()
@@ -814,6 +841,7 @@ class AcpSessionManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_ACP_STREAM_LIMIT,
         )
 
         handle = AcpSessionHandle(
@@ -911,6 +939,7 @@ class AcpSessionManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_ACP_STREAM_LIMIT,
         )
 
         handle = AcpSessionHandle(
@@ -1003,6 +1032,7 @@ class AcpSessionManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_ACP_STREAM_LIMIT,
         )
 
         async def _noop_cb(_t: str, _p: dict[str, Any]) -> None:
@@ -1127,6 +1157,7 @@ class AcpSessionManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                limit=_ACP_STREAM_LIMIT,
             )
             host = AcpSessionHandle(
                 campaign_id=campaign_id,
@@ -1364,7 +1395,7 @@ class AcpSessionManager:
         exit_exc: Exception | None = None
         try:
             while True:
-                line = await handle.proc.stdout.readline()
+                line = await _read_jsonrpc_line(handle.proc.stdout)
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()

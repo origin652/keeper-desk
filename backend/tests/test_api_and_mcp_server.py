@@ -3153,6 +3153,30 @@ def test_undo_refunds_attached_cast_mp_and_shutdown_closes_stdin(tmp_path: Path,
     asyncio.run(_run_shutdown())
 
 
+def test_read_jsonrpc_line_handles_oversized_frame_without_limit_error():
+    import asyncio
+    import json
+    from app.acp_client import _read_jsonrpc_line
+
+    async def _run():
+        # Deliberately tiny 1 KiB StreamReader buffer fed a 200 KiB JSON-RPC line
+        reader = asyncio.StreamReader(limit=1024)
+        huge_payload = json.dumps({"jsonrpc": "2.0", "method": "session/update", "blob": "甲" * 70000}).encode("utf-8") + b"\n"
+        reader.feed_data(huge_payload)
+        reader.feed_data(b'{"id":1}\n')
+        reader.feed_eof()
+
+        line1 = await _read_jsonrpc_line(reader)
+        assert line1 == huge_payload
+        assert json.loads(line1.decode("utf-8"))["blob"] == "甲" * 70000
+        line2 = await _read_jsonrpc_line(reader)
+        assert line2 == b'{"id":1}\n'
+        assert await _read_jsonrpc_line(reader) == b""
+
+    asyncio.run(_run())
+
+
+
 
 
 

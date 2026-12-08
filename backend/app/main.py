@@ -2521,7 +2521,7 @@ async def _run_prequel_background(
                 bait_draft = ""
                 try:
                     try:
-                        await acp_mgr.set_config_option(campaign_id, "thought_level", "low")
+                        await acp_mgr.set_config_option(campaign_id, "thought_level", "medium")
                     except Exception:
                         pass
                     rs_label = str(meta.get("rulesetName") or rs_id)
@@ -2534,7 +2534,7 @@ async def _run_prequel_background(
                         f"- {pref_clause}"
                     )
                     bait_raw = await acp_mgr.send_prompt(
-                        handle, bait_prompt, suppress_stream=True, timeout=45
+                        handle, bait_prompt, suppress_stream=True, timeout=60
                     )
                     bait_draft = sanitize_leaked_thought_text(bait_raw or "").strip()
                 except Exception:

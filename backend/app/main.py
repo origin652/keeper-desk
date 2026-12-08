@@ -3048,6 +3048,7 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
 
     # Atomic ability/spell casting deduction attached to this player turn (prevents double-deduction by KP!)
     cast_entry_meta: dict[str, Any] | None = None
+    cast_rollback_meta: dict[str, Any] | None = None
     cast_kp_block = ""
     if attached_cast:
         sheet_cast = db.get_kv("investigator_sheet")
@@ -3062,6 +3063,7 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
         vitals_c = sheet_cast.get("vitals") or {}
         cur_mp = int(vitals_c.get("mp", 0) or 0)
         cur_hp = int(vitals_c.get("hp", 0) or 0)
+        prev_slot_swap = copy.deepcopy((sheet_cast.get("rulesetData") or {}).get("slotSwapUnlocked"))
         if not use_hp:
             if cast_cost > cur_mp:
                 raise HTTPException(status_code=400, detail=f"当前魔法值不足（需要 {cast_cost}，剩余 {cur_mp}）")
@@ -3091,6 +3093,12 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
             template_path=campaign_mgr.template_xlsx,
         )
         await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet_cast})
+        cast_rollback_meta = {
+            "mp": cur_mp,
+            "hp": cur_hp,
+            "slotSwapUnlocked": prev_slot_swap,
+            "attachedCast": dict(attached_cast),
+        }
         cast_entry_meta = {
             "name": cast_name,
             "cost": cast_cost,
@@ -3109,8 +3117,10 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
 
     # Staged modular composition request (kept as pending draft; auto-enrolled ONLY after check succeeds!)
     compose_entry_meta: dict[str, Any] | None = None
+    compose_rollback_meta: dict[str, Any] | None = None
     compose_kp_block = ""
     if attached_compose:
+        prev_pending_draft = db.get_kv("pending_ability_draft", None)
         comp_name = str(attached_compose.get("name") or "未命名构筑").strip()
         comp_cost = max(1, int(attached_compose.get("cost") or 1))
         comp_sec_id = str(attached_compose.get("sectionId") or "spells").strip()
@@ -3136,6 +3146,7 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
                 },
             },
         )
+        compose_rollback_meta = {"hadDraft": True, "prevDraft": prev_pending_draft}
         compose_entry_meta = {
             "name": comp_name,
             "cost": comp_cost,
@@ -3194,6 +3205,8 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
             "madnessState": str(sheet_now.get("madnessState", "清醒")),
             "npcTurnCount": db.count_npc_turns(),
             "secretRollSeq": db.get_secret_roll_seq(),
+            "castRollback": cast_rollback_meta,
+            "composeRollback": compose_rollback_meta,
         },
     )
     await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
@@ -5768,6 +5781,44 @@ async def undo_last_turn(campaign_id: str):
                 }
             )
         await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta_updated})
+
+    # Refund atomic cast resource deductions (MP/HP & slot swap unlock) and restore pending compose draft on undo
+    restored_cast: dict[str, Any] | None = None
+    if isinstance(guard, dict) and guard.get("playerEntryId") == ev["targetEntryId"]:
+        cast_rb = guard.get("castRollback")
+        if isinstance(cast_rb, dict):
+            sheet_rb = db.get_kv("investigator_sheet")
+            if isinstance(sheet_rb, dict):
+                vitals_rb = dict(sheet_rb.get("vitals") or {})
+                if cast_rb.get("mp") is not None:
+                    vitals_rb["mp"] = int(cast_rb["mp"])
+                if cast_rb.get("hp") is not None:
+                    vitals_rb["hp"] = int(cast_rb["hp"])
+                sheet_rb["vitals"] = vitals_rb
+                rs_rb = dict(sheet_rb.get("rulesetData") or {})
+                if cast_rb.get("slotSwapUnlocked") is not None:
+                    rs_rb["slotSwapUnlocked"] = copy.deepcopy(cast_rb["slotSwapUnlocked"])
+                    sheet_rb["rulesetData"] = rs_rb
+                elif "slotSwapUnlocked" in rs_rb:
+                    rs_rb.pop("slotSwapUnlocked", None)
+                    sheet_rb["rulesetData"] = rs_rb
+                db.set_kv("investigator_sheet", sheet_rb)
+                try:
+                    sync_state_to_excel(
+                        sheet_rb,
+                        campaign_mgr.campaign_dir(campaign_id)
+                        / sheet_rb.get("excelFileName", "investigator.xlsx"),
+                        template_path=campaign_mgr.template_xlsx,
+                    )
+                except Exception:
+                    pass
+                await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet_rb})
+            if isinstance(cast_rb.get("attachedCast"), dict):
+                restored_cast = dict(cast_rb["attachedCast"])
+        comp_rb = guard.get("composeRollback")
+        if isinstance(comp_rb, dict) and comp_rb.get("hadDraft"):
+            db.set_kv("pending_ability_draft", comp_rb.get("prevDraft"))
+
     db.set_kv("last_turn_guard", None)
 
     # Reset KP ACP session so the LLM conversation history also forgets the undone turn cleanly
@@ -5795,6 +5846,7 @@ async def undo_last_turn(campaign_id: str):
         "restoredText": restored_text,
         "restoredHandoutIds": restored_handout_ids,
         "restoredNoteIds": restored_note_ids,
+        "restoredCast": restored_cast,
         "entries": remaining,
         "undoStatus": undo_status,
     }

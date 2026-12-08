@@ -388,19 +388,63 @@ class AcpSessionManager:
             return f"{parsed.scheme}://{parsed.netloc}"
         return ""
 
+    async def _shutdown_handle(self, handle: AcpSessionHandle) -> None:
+        """Gracefully close an ACP subprocess (native or WSL) without leaving orphaned children."""
+        # 1. Best-effort cancel active cascade & close stdin so `agy acp --stdio` (including inside WSL)
+        #    receives EOF immediately and tears down its own language server cleanly.
+        if handle.proc.returncode is None and handle.proc.stdin is not None:
+            try:
+                if handle.session_id:
+                    cancel_msg = {
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": handle.session_id},
+                    }
+                    handle.proc.stdin.write(
+                        (json.dumps(cancel_msg, ensure_ascii=False) + "\n").encode("utf-8")
+                    )
+                    await asyncio.wait_for(handle.proc.stdin.drain(), timeout=0.5)
+            except Exception:
+                pass
+            try:
+                if handle.proc.stdin.can_write_eof():
+                    handle.proc.stdin.write_eof()
+            except Exception:
+                pass
+            try:
+                handle.proc.stdin.close()
+            except Exception:
+                pass
+
+        # 2. Cancel reader task & wake any awaiting RPC futures immediately.
+        if handle.reader_task:
+            handle.reader_task.cancel()
+        for fut in list(handle.pending_futures.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("ACP 会话已关闭"))
+
+        # 3. Give the child a short grace window after stdin EOF before terminate/kill.
+        if handle.proc.returncode is None:
+            try:
+                await asyncio.wait_for(handle.proc.wait(), timeout=1.2)
+            except Exception:
+                pass
+        if handle.proc.returncode is None:
+            try:
+                handle.proc.terminate()
+                await asyncio.wait_for(handle.proc.wait(), timeout=1.5)
+            except Exception:
+                try:
+                    handle.proc.kill()
+                except Exception:
+                    pass
+
     async def reset_campaign_session(self, campaign_id: str) -> None:
         """Drop and terminate the active KP ACP subprocess for a campaign (e.g. after undo)."""
         handle = self.sessions.pop(campaign_id, None)
         if not handle:
             return
-        if handle.reader_task:
-            handle.reader_task.cancel()
-        if handle.proc.returncode is None:
-            handle.proc.terminate()
-            try:
-                await asyncio.wait_for(handle.proc.wait(), timeout=2)
-            except Exception:
-                handle.proc.kill()
+        await self._shutdown_handle(handle)
 
     async def set_runtime(self, acp_target: str, wsl_distro: str, proxy_url: str) -> None:
         changed = (
@@ -1270,17 +1314,7 @@ class AcpSessionManager:
             handle = store.pop(campaign_id, None)
             if not handle:
                 continue
-            if handle.reader_task:
-                handle.reader_task.cancel()
-            for fut in list(handle.pending_futures.values()):
-                if not fut.done():
-                    fut.set_exception(RuntimeError("ACP 会话已关闭"))
-            if handle.proc.returncode is None:
-                handle.proc.terminate()
-                try:
-                    await asyncio.wait_for(handle.proc.wait(), timeout=2)
-                except Exception:
-                    handle.proc.kill()
+            await self._shutdown_handle(handle)
 
     async def close_all(self) -> None:
         all_ids = (

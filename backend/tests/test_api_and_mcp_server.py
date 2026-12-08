@@ -3039,6 +3039,121 @@ def test_compact_play_history_strips_tagged_prose_and_preserves_untagged_legacy(
     assert "稽核员与站长查账对峙" in full_hist["history"]
 
 
+def test_undo_refunds_attached_cast_mp_and_shutdown_closes_stdin(tmp_path: Path, monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from app.acp_client import AcpSessionHandle, AcpSessionManager
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    meta = cm.create_campaign(preference="施法撤回退蓝测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "inGameTime": "第 1 日 · 09:00", "day": 1, "clockMinutes": 540})
+    db.set_kv(
+        "investigator_sheet",
+        {
+            "name": "测试员",
+            "occupation": "学者",
+            "vitals": {"hp": 11, "hpMax": 11, "mp": 14, "mpMax": 14, "san": 70, "sanMax": 99, "luck": 50},
+            "madnessState": "清醒",
+            "rulesetData": {"slotSwapUnlocked": {"spells": True}},
+        },
+    )
+
+    async def _noop_kp_turn(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_kp_turn)
+    monkeypatch.setattr(app_main, "sync_state_to_excel", lambda *a, **k: None)
+
+    with TestClient(app_main.app) as client:
+        r_send = client.post(
+            f"/api/campaigns/{cid}/message",
+            json={
+                "text": "尝试施放法术",
+                "attachedCast": {
+                    "name": "生物感知",
+                    "cost": 3,
+                    "sectionId": "spells",
+                    "components": "感知",
+                },
+            },
+        )
+        assert r_send.status_code == 200
+        assert db.get_kv("investigator_sheet")["vitals"]["mp"] == 11
+        assert db.get_kv("investigator_sheet")["rulesetData"]["slotSwapUnlocked"]["spells"] is False
+
+        r_undo = client.post(f"/api/campaigns/{cid}/undo-last-turn")
+        assert r_undo.status_code == 200
+        data = r_undo.json()
+        assert data["undone"] is True
+        assert data["restoredCast"]["name"] == "生物感知"
+        sheet_after = db.get_kv("investigator_sheet")
+        assert sheet_after["vitals"]["mp"] == 14
+        assert sheet_after["rulesetData"]["slotSwapUnlocked"]["spells"] is True
+
+    # Verify reset_campaign_session writes session/cancel, closes stdin, and wakes pending futures
+    mgr = AcpSessionManager(
+        python_exe=sys.executable,
+        mcp_server_script=tmp_path / "server.py",
+        history_file=tmp_path / "history.txt",
+        bridge_url="http://127.0.0.1:8765",
+    )
+    written: list[bytes] = []
+    closed_flag = {"eof": False, "closed": False, "terminated": False}
+
+    class _FakeStdin:
+        def write(self, b: bytes):
+            written.append(b)
+        async def drain(self):
+            return None
+        def can_write_eof(self):
+            return True
+        def write_eof(self):
+            closed_flag["eof"] = True
+        def close(self):
+            closed_flag["closed"] = True
+
+    class _FakeProc:
+        returncode = None
+        stdin = _FakeStdin()
+        async def wait(self):
+            self.returncode = 0
+            return 0
+        def terminate(self):
+            closed_flag["terminated"] = True
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+
+    async def _run_shutdown():
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        handle = AcpSessionHandle(
+            campaign_id=cid,
+            campaign_dir=tmp_path,
+            proc=_FakeProc(),  # type: ignore[arg-type]
+            session_id="sid-test-cancel",
+            pending_futures={1: fut},
+        )
+        mgr.sessions[cid] = handle
+        await mgr.reset_campaign_session(cid)
+        assert closed_flag["closed"] is True
+        assert closed_flag["eof"] is True
+        assert any(b"session/cancel" in chunk for chunk in written)
+        assert fut.done() and isinstance(fut.exception(), RuntimeError)
+
+    asyncio.run(_run_shutdown())
+
+
+
 
 
 

@@ -328,7 +328,12 @@ export interface RulesetRollModifier {
   maxOutcome?: RollOutcome
   value?: number
   cooldownGameHours?: number
-  whenSectionHas?: { sectionId: string; category?: string }
+  whenSectionHas?: {
+    sectionId: string
+    category?: string
+    matchSkill?: boolean
+    skillField?: string
+  }
   when?: string
 }
 

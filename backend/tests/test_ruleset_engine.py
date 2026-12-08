@@ -491,3 +491,76 @@ def test_attached_cast_atomic_deduct_and_composer_auto_enroll(tmp_path: Path, mo
     assert len(enrolled) == 1 and enrolled[0]["name"] == "微光壁垒" and enrolled[0]["prepared"] is True
 
 
+def test_roll_modifier_bound_skill_matching():
+    from app.ruleset_manager import is_roll_modifier_available
+
+    mod = {
+        "id": "specialty_upgrade",
+        "label": "专精升阶（24h/次）",
+        "trigger": "after_roll",
+        "effect": "upgrade_success_level",
+        "maxOutcome": "extreme",
+        "cooldownGameHours": 24,
+        "whenSectionHas": {
+            "sectionId": "marks",
+            "category": "特长类",
+            "matchSkill": True,
+            "skillField": "boundSkill",
+        },
+    }
+
+    sheet_explicit = {
+        "skills": [
+            {"name": "艺术与手艺：炼金", "value": 65},
+            {"name": "侦查", "value": 55},
+        ],
+        "rulesetData": {
+            "sections": {
+                "marks": [
+                    {
+                        "name": "星辰坩埚",
+                        "category": "特长类",
+                        "boundSkill": "艺术与手艺：炼金",
+                        "effect": "绑定「艺术与手艺：炼金」",
+                    }
+                ]
+            },
+            "cooldowns": {},
+        },
+    }
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="艺术与手艺：炼金") is True
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="艺术与手艺:炼金") is True
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="意志") is False
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="POW") is False
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="意志检定") is False
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="侦查") is False
+
+    # Legacy sheet without explicit boundSkill falls back to effect text match for real skills only
+    sheet_legacy = {
+        "skills": [
+            {"name": "艺术与手艺：炼金", "value": 65},
+            {"name": "侦查", "value": 55},
+        ],
+        "rulesetData": {
+            "sections": {
+                "marks": [
+                    {
+                        "name": "星辰坩埚",
+                        "category": "特长类",
+                        "effect": "绑定「艺术与手艺：炼金」：每24小时升阶一次",
+                    }
+                ]
+            },
+            "cooldowns": {},
+        },
+    }
+    assert is_roll_modifier_available(mod, sheet_legacy, skill_name="艺术与手艺：炼金") is True
+    assert is_roll_modifier_available(mod, sheet_legacy, skill_name="意志") is False
+    assert is_roll_modifier_available(mod, sheet_legacy, skill_name="侦查") is False
+
+    # Cooldown blocks activation
+    sheet_explicit["rulesetData"]["cooldowns"]["specialty_upgrade"] = "已使用"
+    assert is_roll_modifier_available(mod, sheet_explicit, skill_name="艺术与手艺：炼金") is False
+
+
+

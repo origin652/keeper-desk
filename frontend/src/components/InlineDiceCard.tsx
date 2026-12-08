@@ -375,7 +375,7 @@ export function InlineDiceCard({
       outcome !== 'extreme' &&
       outcome !== 'fumble' &&
       request.kind === 'skill' &&
-      isRollModifierAvailable(m, investigator)
+      isRollModifierAvailable(m, investigator, effectiveSkillName)
   )
 
   const handleConfirm = async (spendLuck: boolean, modifierId = '') => {

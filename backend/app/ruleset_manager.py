@@ -226,6 +226,99 @@ def safe_eval_condition(when: str | None, sheet: dict[str, Any] | None = None) -
     return bool(safe_eval_expr(str(when), sheet, default=False))
 
 
+_CHARACTERISTIC_SKILL_NAMES = {
+    "str", "con", "siz", "dex", "app", "int", "pow", "edu", "luck", "san",
+    "力量", "体质", "体型", "敏捷", "外貌", "智力", "灵感", "意志", "教育", "幸运", "理智",
+}
+
+
+def _normalize_skill_key(name: str) -> str:
+    s = str(name or "").strip()
+    if s.endswith("检定"):
+        s = s[:-2].strip()
+    return re.sub(r"\s+", "", s.replace("：", ":")).lower()
+
+
+def _item_matches_rolled_skill(
+    obj: dict[str, Any],
+    rolled_skill_name: str,
+    sheet: dict[str, Any],
+    skill_field: str = "boundSkill",
+) -> bool:
+    norm_rolled = _normalize_skill_key(rolled_skill_name)
+    if not norm_rolled or norm_rolled in _CHARACTERISTIC_SKILL_NAMES:
+        return False
+
+    explicit = obj.get(skill_field)
+    if isinstance(explicit, str) and explicit.strip():
+        return _normalize_skill_key(explicit) == norm_rolled
+    if isinstance(explicit, list) and explicit:
+        return any(isinstance(v, str) and _normalize_skill_key(v) == norm_rolled for v in explicit)
+
+    # Backward-compatible fallback when explicit boundSkill field is absent:
+    # only match real sheet skills explicitly mentioned in the item text.
+    raw_skills = sheet.get("skills") or []
+    sheet_skill_keys: set[str] = set()
+    if isinstance(raw_skills, list):
+        for s in raw_skills:
+            if isinstance(s, dict) and s.get("name"):
+                sheet_skill_keys.add(_normalize_skill_key(str(s["name"])))
+    elif isinstance(raw_skills, dict):
+        for k in raw_skills.keys():
+            sheet_skill_keys.add(_normalize_skill_key(str(k)))
+    if norm_rolled not in sheet_skill_keys:
+        return False
+
+    blob = _normalize_skill_key(f"{obj.get('name', '')} {obj.get('effect', '')} {obj.get('summary', '')}")
+    return len(norm_rolled) >= 2 and norm_rolled in blob
+
+
+def is_roll_modifier_available(
+    mod: dict[str, Any] | None,
+    sheet: dict[str, Any] | None,
+    skill_name: str = "",
+) -> bool:
+    if not isinstance(mod, dict) or not isinstance(sheet, dict):
+        return False
+    when_expr = mod.get("when")
+    if when_expr and not safe_eval_condition(str(when_expr), sheet):
+        return False
+    rs_data = sheet.get("rulesetData") or {}
+    if not isinstance(rs_data, dict):
+        rs_data = {}
+    wsh = mod.get("whenSectionHas")
+    if isinstance(wsh, dict):
+        sec_id = str(wsh.get("sectionId") or "").strip()
+        cat = str(wsh.get("category") or "").strip()
+        match_skill = bool(wsh.get("matchSkill"))
+        skill_field = str(wsh.get("skillField") or "boundSkill").strip() or "boundSkill"
+        raw = (rs_data.get("sections") or {}).get(sec_id) if isinstance(rs_data.get("sections"), dict) else None
+        if not isinstance(raw, list) or not raw:
+            return False
+        matched = False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if cat and cat not in str(item.get("category") or ""):
+                continue
+            if match_skill:
+                if not skill_name:
+                    continue
+                if _item_matches_rolled_skill(item, skill_name, sheet, skill_field=skill_field):
+                    matched = True
+                    break
+            else:
+                matched = True
+                break
+        if not matched:
+            return False
+    cools = rs_data.get("cooldowns") or {}
+    mod_id = str(mod.get("id") or "").strip()
+    if isinstance(cools, dict) and mod_id and str(cools.get(mod_id) or "").strip():
+        return False
+    return True
+
+
 def normalize_tutorial_tracks(manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Normalize manifest.tutorial into a list of tutorial tracks (backward-compatible with single-tutorial manifests)."""
     if not isinstance(manifest, dict):

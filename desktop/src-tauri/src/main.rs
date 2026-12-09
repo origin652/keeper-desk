@@ -6,8 +6,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauri::image::Image;
 use tauri::webview::{DownloadEvent, NewWindowResponse};
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -132,6 +133,118 @@ fn spawn_sidecar(port: u16, data_dir: &PathBuf) -> Option<Child> {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     cmd.spawn().ok()
+}
+
+fn point_in_k_emblem(px: f32, py: f32) -> bool {
+    const POLY: [(f32, f32); 11] = [
+        (72.0, 58.0),
+        (96.0, 58.0),
+        (96.0, 121.0),
+        (156.0, 58.0),
+        (186.0, 58.0),
+        (122.0, 125.0),
+        (190.0, 198.0),
+        (158.0, 198.0),
+        (96.0, 131.0),
+        (96.0, 198.0),
+        (72.0, 198.0),
+    ];
+    let mut inside = false;
+    let mut j = POLY.len() - 1;
+    for i in 0..POLY.len() {
+        let (xi, yi) = POLY[i];
+        let (xj, yj) = POLY[j];
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn render_theme_icon_rgba(size: u32, is_light: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; (size * size * 4) as usize];
+    let scale = 256.0 / (size as f32);
+    // Exact rounded rect in 256x256 space: rect(6..250, 6..250, rx=52), stroke=6 (outer 3..253)
+    let half_inner = 122.0_f32;
+    let rx = 52.0_f32;
+    let stroke_half = 3.0_f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut r_acc = 0.0_f32;
+            let mut g_acc = 0.0_f32;
+            let mut b_acc = 0.0_f32;
+            let mut a_acc = 0.0_f32;
+
+            // 2x2 supersampling for crisp anti-aliased curves and diagonals
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let px = (x as f32 + (sx as f32 + 0.5) * 0.5) * scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) * 0.5) * scale;
+                    let qx = (px - 128.0).abs() - (half_inner - rx);
+                    let qy = (py - 128.0).abs() - (half_inner - rx);
+                    let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rx;
+                    if sdf > stroke_half {
+                        continue;
+                    }
+                    let (sr, sg, sb) = if sdf > -stroke_half {
+                        if is_light {
+                            (214.0, 200.0, 176.0) // #d6c8b0
+                        } else {
+                            (56.0, 60.0, 68.0) // #383c44
+                        }
+                    } else if point_in_k_emblem(px, py) {
+                        if is_light {
+                            (120.0, 87.0, 38.0) // #785726
+                        } else {
+                            (216.0, 195.0, 158.0) // #d8c39e
+                        }
+                    } else if is_light {
+                        let t = ((py - 6.0) / 244.0).clamp(0.0, 1.0);
+                        (
+                            251.0 + (242.0 - 251.0) * t,
+                            248.0 + (234.0 - 248.0) * t,
+                            242.0 + (220.0 - 242.0) * t,
+                        )
+                    } else {
+                        (27.0, 29.0, 33.0) // #1b1d21
+                    };
+                    r_acc += sr;
+                    g_acc += sg;
+                    b_acc += sb;
+                    a_acc += 1.0;
+                }
+            }
+
+            let idx = ((y * size + x) * 4) as usize;
+            if a_acc > 0.0 {
+                buf[idx] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 3] = ((a_acc / 4.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    buf
+}
+
+#[tauri::command]
+async fn set_app_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    let is_light = theme.trim().eq_ignore_ascii_case("light");
+    let rgba = render_theme_icon_rgba(128, is_light);
+    let win_theme = if is_light { Theme::Light } else { Theme::Dark };
+
+    for label in ["main", "module-download"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_theme(Some(win_theme));
+            let icon = Image::new_owned(rgba.clone(), 128, 128);
+            let _ = win.set_icon(icon);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -301,7 +414,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             open_module_download_window,
             close_module_download_window,
-            open_external_url
+            open_external_url,
+            set_app_theme
         ])
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {

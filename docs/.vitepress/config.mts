@@ -8,10 +8,14 @@ export default defineConfig({
   lastUpdated: true,
   cleanUrls: true,
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/keeper-desk/logo.svg' }],
+    ['link', { id: 'docs-favicon', rel: 'icon', type: 'image/svg+xml', href: '/keeper-desk/logo.svg' }],
   ],
   themeConfig: {
-    logo: '/logo.svg',
+    logo: {
+      light: '/logo-light.svg',
+      dark: '/logo-dark.svg',
+      alt: 'Keeper Desk',
+    },
     siteTitle: 'Keeper Desk',
     nav: [
       { text: '快速入门', link: '/guide/install', activeMatch: '/guide/(intro|install|acp-setup|start-campaign|chargen)' },

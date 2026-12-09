@@ -95,6 +95,35 @@ export function Sidebar({
     <aside className={`sidebar ${collapsed ? 'collapsed' : ''}`}>
       <div className="sidebar-top">
         <div className="brand-mark">
+          <svg
+            className="brand-icon"
+            viewBox="0 0 256 256"
+            width={22}
+            height={22}
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id="sidebar-brand-bg" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" style={{ stopColor: 'var(--brand-icon-bg-top)' }} />
+                <stop offset="100%" style={{ stopColor: 'var(--brand-icon-bg-bottom)' }} />
+              </linearGradient>
+            </defs>
+            <rect
+              x="6"
+              y="6"
+              width="244"
+              height="244"
+              rx="52"
+              ry="52"
+              fill="url(#sidebar-brand-bg)"
+              style={{ stroke: 'var(--brand-icon-border)' }}
+              strokeWidth="8"
+            />
+            <path
+              d="M72 58 H96 V121 L156 58 H186 L122 125 L190 198 H158 L96 131 V198 H72 Z"
+              style={{ fill: 'var(--brand-icon-mark)' }}
+            />
+          </svg>
           <span className="brand-name">Keeper Desk</span>
           <span className="brand-sub">{brandSub}</span>
         </div>

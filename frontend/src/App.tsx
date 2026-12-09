@@ -255,6 +255,20 @@ export function App() {
     } catch {
       // ignore storage errors
     }
+    const favicon = document.getElementById('app-favicon') as HTMLLinkElement | null
+    if (favicon) {
+      favicon.setAttribute('href', theme === 'light' ? '/logo-light.svg' : '/logo-dark.svg')
+    }
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+        }
+      }
+    ).__TAURI__?.core?.invoke
+    if (typeof tauriInvoke === 'function') {
+      void tauriInvoke('set_app_theme', { theme }).catch(() => {})
+    }
   }, [theme])
 
   useEffect(() => {

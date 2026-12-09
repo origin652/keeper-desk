@@ -61,6 +61,11 @@
 
   --shadow-float: 0 18px 48px -12px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-default);
   --shadow-subtle: 0 2px 10px -4px rgba(0, 0, 0, 0.35);
+
+  --brand-icon-bg-top: #1b1d21;
+  --brand-icon-bg-bottom: #1b1d21;
+  --brand-icon-border: #383c44;
+  --brand-icon-mark: #d8c39e;
 }
 
 /* Google Antigravity Clean Light — crisp matte white & cool slate rail */
@@ -106,6 +111,11 @@
 
   --shadow-float: 0 18px 46px -14px rgba(16, 22, 34, 0.18), 0 0 0 1px var(--border-default);
   --shadow-subtle: 0 2px 8px -3px rgba(16, 22, 34, 0.07);
+
+  --brand-icon-bg-top: #fbf8f2;
+  --brand-icon-bg-bottom: #f2eadc;
+  --brand-icon-border: #d6c8b0;
+  --brand-icon-mark: #785726;
 }
 
 /* Archival Paper Surface — reserved strictly for physical CoC handouts (newspaper / letter / sketch) */

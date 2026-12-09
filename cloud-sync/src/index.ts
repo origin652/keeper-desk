@@ -14,6 +14,229 @@
 export interface Env {
   SYNC_BUCKET: R2Bucket;
   VAULT_AUTH_HASH?: string;
+  RELAY_HUB?: DurableObjectNamespace;
+  ASSETS?: Fetcher;
+}
+
+interface RelayAttachment {
+  role: "host" | "client";
+  clientId?: string;
+  deviceName?: string;
+  connectedAt: number;
+}
+
+/**
+ * Zero-Knowledge E2EE WebSocket Relay Durable Object (WebSocket Hibernation API).
+ *
+ * - PC `keeper-backend` connects outbound to `/relay/host` (tag: "host").
+ * - Mobile browser / Android WebView connects to `/relay/client` (tags: "client", "cid:<id>").
+ * - All application payloads (`c2h`, `h2c`, chunked frames) are opaque AES-256-GCM ciphertexts
+ *   encrypted with the user's Sync Key; Cloudflare edge only routes ciphertext envelopes.
+ * - Uses `setWebSocketAutoResponse("ping", "pong")` so idle keepalives cost 0 compute duration.
+ */
+export class RelayHub implements DurableObject {
+  constructor(private readonly state: DurableObjectState) {
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  private getActiveHost(): { ws: WebSocket; meta: RelayAttachment } | null {
+    const hosts = this.state.getWebSockets("host");
+    if (hosts.length === 0) return null;
+    const ws = hosts[hosts.length - 1];
+    const meta = (ws.deserializeAttachment() as RelayAttachment | null) ?? {
+      role: "host",
+      deviceName: "Desktop Host",
+      connectedAt: 0,
+    };
+    return { ws, meta };
+  }
+
+  private broadcastToClients(payload: Record<string, unknown>): void {
+    const text = JSON.stringify(payload);
+    for (const c of this.state.getWebSockets("client")) {
+      try {
+        c.send(text);
+      } catch {
+        // ignore broken peer; close handler will clean up
+      }
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const subpath = url.pathname.replace(/\/+$/, "") || "/";
+
+    if (request.method === "GET" && subpath === "/status") {
+      const host = this.getActiveHost();
+      const clients = this.state.getWebSockets("client");
+      return jsonResponse({
+        ok: true,
+        hostOnline: host !== null,
+        deviceName: host?.meta.deviceName ?? "",
+        connectedAt: host?.meta.connectedAt ?? 0,
+        clientCount: clients.length,
+      });
+    }
+
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return jsonResponse({ error: "upgrade_required", message: "WebSocket upgrade required" }, 426);
+    }
+
+    const pair = new WebSocketPair();
+    const [clientSide, serverSide] = Object.values(pair);
+
+    if (subpath === "/host") {
+      // Replace any stale host sockets cleanly
+      for (const old of this.state.getWebSockets("host")) {
+        try {
+          old.close(4001, "Replaced by newer host session");
+        } catch {
+          // ignore
+        }
+      }
+      const deviceName = (url.searchParams.get("device") ?? "").trim().slice(0, 64) || "Keeper Desk Host";
+      const meta: RelayAttachment = { role: "host", deviceName, connectedAt: Date.now() };
+      this.state.acceptWebSocket(serverSide, ["host"]);
+      serverSide.serializeAttachment(meta);
+
+      this.broadcastToClients({
+        type: "relay_host_status",
+        online: true,
+        deviceName,
+        connectedAt: meta.connectedAt,
+      });
+
+      return new Response(null, { status: 101, webSocket: clientSide });
+    }
+
+    if (subpath === "/client") {
+      const clientId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+      const meta: RelayAttachment = { role: "client", clientId, connectedAt: Date.now() };
+      this.state.acceptWebSocket(serverSide, ["client", `cid:${clientId}`]);
+      serverSide.serializeAttachment(meta);
+
+      const host = this.getActiveHost();
+      try {
+        serverSide.send(
+          JSON.stringify({
+            type: "relay_welcome",
+            clientId,
+            hostOnline: host !== null,
+            deviceName: host?.meta.deviceName ?? "",
+            connectedAt: host?.meta.connectedAt ?? 0,
+          }),
+        );
+      } catch {
+        // ignore
+      }
+      if (host) {
+        try {
+          host.ws.send(JSON.stringify({ type: "client_connected", clientId }));
+        } catch {
+          // ignore
+        }
+      }
+
+      return new Response(null, { status: 101, webSocket: clientSide });
+    }
+
+    return jsonResponse({ error: "not_found", subpath }, 404);
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") return;
+    const att = ws.deserializeAttachment() as RelayAttachment | null;
+    if (!att) return;
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(message) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const msgType = typeof msg.type === "string" ? msg.type : "";
+    if (!msgType) return;
+
+    if (att.role === "client") {
+      const host = this.getActiveHost();
+      if (!host) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "relay_error",
+              code: "host_offline",
+              reqId: typeof msg.reqId === "string" ? msg.reqId : undefined,
+              message: "电脑端 Keeper Desk 当前未在线，请确认电脑已打开并开启手机远程连接。",
+            }),
+          );
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (msgType === "c2h" || msgType === "c2h_chunk") {
+        const forwarded = { ...msg, clientId: att.clientId };
+        try {
+          host.ws.send(JSON.stringify(forwarded));
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (att.role === "host") {
+      if (msgType === "h2c" || msgType === "h2c_chunk") {
+        const targetId = typeof msg.clientId === "string" ? msg.clientId : "";
+        if (!targetId) return;
+        const targets = this.state.getWebSockets(`cid:${targetId}`);
+        if (targets.length === 0) return;
+        const { clientId: _drop, ...clean } = msg;
+        const text = JSON.stringify(clean);
+        for (const t of targets) {
+          try {
+            t.send(text);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (msgType === "h2all") {
+        const { clientId: _drop, ...clean } = msg;
+        this.broadcastToClients(clean);
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.handleDisconnect(ws);
+  }
+
+  private handleDisconnect(ws: WebSocket): void {
+    const att = ws.deserializeAttachment() as RelayAttachment | null;
+    if (!att) return;
+
+    if (att.role === "host") {
+      // Only mark offline if no newer replacement host socket is open
+      const remainingHosts = this.state.getWebSockets("host").filter((h) => h !== ws);
+      if (remainingHosts.length === 0) {
+        this.broadcastToClients({ type: "relay_host_status", online: false, deviceName: "" });
+      }
+    } else if (att.role === "client" && att.clientId) {
+      const host = this.getActiveHost();
+      if (host) {
+        try {
+          host.ws.send(JSON.stringify({ type: "client_disconnected", clientId: att.clientId }));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
 }
 
 interface VaultLock {
@@ -101,11 +324,17 @@ async function timingSafeEqualHex(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-function extractBearerToken(request: Request): string | null {
+function extractBearerToken(request: Request, allowQueryToken = false): string | null {
   const auth = request.headers.get("Authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const token = auth.slice(7).trim();
-  return token.length >= 16 ? token : null;
+  if (auth.startsWith("Bearer ")) {
+    const token = auth.slice(7).trim();
+    if (token.length >= 16) return token;
+  }
+  if (allowQueryToken) {
+    const q = new URL(request.url).searchParams.get("token")?.trim() ?? "";
+    if (q.length >= 16) return q;
+  }
+  return null;
 }
 
 // Isolate-level cache of `_vault/lock.json` hash so unauthorized traffic causes 0 R2 reads.
@@ -136,8 +365,9 @@ async function getExpectedAuthHash(env: Env): Promise<string | null> {
 async function verifyAuth(
   request: Request,
   env: Env,
+  allowQueryToken = false,
 ): Promise<{ ok: true; tokenHash: string } | { ok: false; response: Response }> {
-  const token = extractBearerToken(request);
+  const token = extractBearerToken(request, allowQueryToken);
   if (!token) {
     return {
       ok: false,
@@ -186,14 +416,51 @@ export default {
 
     try {
       // --- Public health endpoint ---
-      if (request.method === "GET" && (path === "/" || path === "/v1/health")) {
+      if (request.method === "GET" && path === "/v1/health") {
         const expected = await getExpectedAuthHash(env);
         return jsonResponse({
           ok: true,
           service: "keeper-desk-sync",
           protocol: "tier-b-delta-v1",
+          relay: Boolean(env.RELAY_HUB),
           initialized: expected !== null,
         });
+      }
+
+      // --- Optional static PWA frontend hosting (non-API routes) ---
+      const isApiRoute = path.startsWith("/v1/") || path === "/v1" || path.startsWith("/relay/") || path === "/relay";
+      if (!isApiRoute) {
+        if (env.ASSETS) {
+          return env.ASSETS.fetch(request);
+        }
+        if (request.method === "GET" && path === "/") {
+          const expected = await getExpectedAuthHash(env);
+          return jsonResponse({
+            ok: true,
+            service: "keeper-desk-sync",
+            protocol: "tier-b-delta-v1",
+            relay: Boolean(env.RELAY_HUB),
+            initialized: expected !== null,
+          });
+        }
+      }
+
+      // --- E2EE WebSocket Relay routes (/relay/status, /relay/host, /relay/client) ---
+      if (path === "/relay/status" || path === "/relay/host" || path === "/relay/client") {
+        if (!env.RELAY_HUB) {
+          return jsonResponse(
+            { error: "relay_not_configured", message: "Worker RELAY_HUB Durable Object is not bound." },
+            501,
+          );
+        }
+        const allowQuery = path === "/relay/host" || path === "/relay/client";
+        const relayAuth = await verifyAuth(request, env, allowQuery);
+        if (!relayAuth.ok) return relayAuth.response;
+
+        const stub = env.RELAY_HUB.get(env.RELAY_HUB.idFromName("vault-primary"));
+        const doUrl = new URL(request.url);
+        doUrl.pathname = path.slice("/relay".length) || "/";
+        return stub.fetch(new Request(doUrl.toString(), request));
       }
 
       // --- First-claim vault binding ---

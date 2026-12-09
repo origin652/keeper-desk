@@ -3377,6 +3377,118 @@ def test_spark_first_predraw_and_core_preservation(tmp_path: Path, monkeypatch):
         assert blocked["already_drawn"] is True
 
 
+def test_relay_host_e2ee_asgi_dispatch_and_virtual_ws_broadcast():
+    import asyncio
+    import base64
+    import json
+    from app import main as app_main
+    from app.relay_client import RelayHostClient, decrypt_relay_json, encrypt_relay_json
+    from app.sync_crypto import derive_sync_keys, generate_sync_key
+
+    sync_key = generate_sync_key()
+    keys = derive_sync_keys(sync_key)
+
+    # Verify uncompressed wire envelope compatible with browser WebCrypto AES-GCM
+    sample_cipher = encrypt_relay_json({"hello": "mobile"}, keys.enc_key)
+    raw_env = base64.b64decode(sample_cipher)
+    assert raw_env[0] == 0x01
+    assert raw_env[1] == 0x00  # uncompressed flag for zero-dep browser WebCrypto
+    assert decrypt_relay_json(sample_cipher, keys.enc_key) == {"hello": "mobile"}
+
+    sent_frames: list[dict] = []
+
+    class _FakeWs:
+        async def send(self, text: str) -> None:
+            sent_frames.append(json.loads(text))
+
+        async def close(self) -> None:
+            return None
+
+    relay = RelayHostClient(
+        app_getter=lambda: app_main.app,
+        hub=app_main.hub,
+        sync_config_getter=lambda: ("https://example.workers.dev", sync_key, "TestPC"),
+    )
+    relay._ws = _FakeWs()
+    relay._enc_key = keys.enc_key
+    relay.connected = True
+
+    async def _exercise():
+        # 1. Encrypted GET /api/health via chunked c2h frames
+        req_cipher = encrypt_relay_json(
+            {"kind": "http_req", "id": "req-1", "method": "GET", "path": "/api/health"},
+            keys.enc_key,
+        )
+        mid = len(req_cipher) // 2
+        await relay._handle_wire_frame(
+            json.dumps(
+                {
+                    "type": "c2h_chunk",
+                    "clientId": "phone-1",
+                    "msgId": "m1",
+                    "idx": 0,
+                    "total": 2,
+                    "data": req_cipher[:mid],
+                }
+            )
+        )
+        await relay._handle_wire_frame(
+            json.dumps(
+                {
+                    "type": "c2h_chunk",
+                    "clientId": "phone-1",
+                    "msgId": "m1",
+                    "idx": 1,
+                    "total": 2,
+                    "data": req_cipher[mid:],
+                }
+            )
+        )
+
+        # 2. Forbidden internal path must return 403
+        bad_cipher = encrypt_relay_json(
+            {"kind": "http_req", "id": "req-bad", "method": "POST", "path": "/internal/mcp-event"},
+            keys.enc_key,
+        )
+        await relay._handle_wire_frame(
+            json.dumps({"type": "c2h", "clientId": "phone-1", "cipher": bad_cipher})
+        )
+
+        if relay._inflight_tasks:
+            await asyncio.gather(*list(relay._inflight_tasks))
+
+        # 3. Subscribe virtual campaign WS listener & verify live broadcast delivery
+        sub_cipher = encrypt_relay_json({"kind": "ws_sub", "campaignId": "camp-relay-test"}, keys.enc_key)
+        await relay._handle_wire_frame(
+            json.dumps({"type": "c2h", "clientId": "phone-1", "cipher": sub_cipher})
+        )
+        await app_main.hub.broadcast("camp-relay-test", "kp_chunk", {"text": "海雾漫过石阶"})
+
+        # 4. Disconnect cleans up virtual listener
+        await relay._handle_wire_frame(json.dumps({"type": "client_disconnected", "clientId": "phone-1"}))
+        assert ("phone-1", "camp-relay-test") not in relay._virtual_subs
+
+    asyncio.run(_exercise())
+
+    decrypted_responses = [
+        decrypt_relay_json(f["cipher"], keys.enc_key)
+        for f in sent_frames
+        if f.get("type") == "h2c" and f.get("clientId") == "phone-1"
+    ]
+    by_id = {d["id"]: d for d in decrypted_responses if d.get("kind") == "http_res"}
+    assert by_id["req-1"]["status"] == 200
+    health_body = json.loads(base64.b64decode(by_id["req-1"]["bodyBase64"]).decode("utf-8"))
+    assert health_body["ok"] is True
+    assert by_id["req-bad"]["status"] == 403
+
+    ws_events = [d for d in decrypted_responses if d.get("kind") == "ws_event"]
+    assert len(ws_events) == 1
+    assert ws_events[0]["campaignId"] == "camp-relay-test"
+    assert ws_events[0]["eventType"] == "kp_chunk"
+    assert ws_events[0]["payload"]["text"] == "海雾漫过石阶"
+
+
+
 
 
 

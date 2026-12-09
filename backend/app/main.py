@@ -53,6 +53,7 @@ from app.ruleset_manager import (
     apply_ruleset_sheet_overrides,
     safe_eval_condition,
 )
+from app.relay_client import RelayHostClient
 from app.sync_crypto import decode_pairing_code, encode_pairing_code, generate_sync_key
 from app.sync_engine import SyncManager
 from mcp_server.archives import (
@@ -109,6 +110,7 @@ def _load_runtime_config() -> dict[str, str]:
         "acpTarget": default_target,
         "wslDistro": "Ubuntu-24.04",
         "proxyUrl": detect_default_proxy(),
+        "remoteRelayEnabled": "false",
     }
     if RUNTIME_CONFIG_PATH.exists():
         try:
@@ -140,16 +142,19 @@ acp_mgr = AcpSessionManager(
 
 
 class ConnectionHub:
-    """Broadcasts live WebSocket events per campaign_id."""
+    """Broadcasts live WebSocket events per campaign_id (local WS + remote relayed virtual clients)."""
 
     def __init__(self) -> None:
-        self._clients: dict[str, set[WebSocket]] = {}
+        self._clients: dict[str, set[Any]] = {}
 
     async def connect(self, campaign_id: str, ws: WebSocket) -> None:
         await ws.accept()
         self._clients.setdefault(campaign_id, set()).add(ws)
 
-    def disconnect(self, campaign_id: str, ws: WebSocket) -> None:
+    def attach_virtual(self, campaign_id: str, client: Any) -> None:
+        self._clients.setdefault(campaign_id, set()).add(client)
+
+    def disconnect(self, campaign_id: str, ws: Any) -> None:
         conns = self._clients.get(campaign_id)
         if conns:
             conns.discard(ws)
@@ -159,7 +164,7 @@ class ConnectionHub:
         if not conns:
             return
         msg = {"type": event_type, "payload": payload}
-        dead: list[WebSocket] = []
+        dead: list[Any] = []
         for ws in conns:
             try:
                 await ws.send_json(msg)
@@ -230,6 +235,17 @@ sync_mgr = SyncManager(
     on_campaign_updated=_on_sync_campaign_updated,
 )
 
+relay_client = RelayHostClient(
+    app_getter=lambda: app,
+    hub=hub,
+    sync_config_getter=lambda: (
+        sync_mgr.config.worker_url,
+        sync_mgr.config.sync_key,
+        sync_mgr.config.device_name,
+    ),
+    proxy_getter=lambda: _load_runtime_config().get("proxyUrl", ""),
+)
+
 
 async def _background_sync_poller() -> None:
     """Periodically poll remote campaign heads (every 60s) to notify UI of updates from other devices."""
@@ -250,8 +266,11 @@ async def _background_sync_poller() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     poller = asyncio.create_task(_background_sync_poller())
+    if _load_runtime_config().get("remoteRelayEnabled") == "true":
+        await relay_client.start()
     yield
     poller.cancel()
+    await relay_client.stop()
     await sync_mgr.flush_pending(timeout_seconds=4.0)
     await acp_mgr.close_all()
 
@@ -5326,15 +5345,41 @@ async def generate_new_sync_key():
 @app.put("/api/sync/config")
 async def update_sync_config(req: SyncConfigReq):
     try:
-        return sync_mgr.update_config(
+        res = sync_mgr.update_config(
             worker_url=req.workerUrl,
             sync_key=req.syncKey,
             enabled=req.enabled,
             auto_sync=req.autoSync,
             device_name=req.deviceName,
         )
+        if relay_client.enabled:
+            await relay_client.restart()
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+class RelayConfigReq(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/relay/status")
+async def get_relay_status():
+    return relay_client.get_status()
+
+
+@app.put("/api/relay/config")
+async def update_relay_config(req: RelayConfigReq):
+    cfg = _load_runtime_config()
+    cfg["remoteRelayEnabled"] = "true" if req.enabled else "false"
+    _save_runtime_config(cfg)
+    if req.enabled:
+        if not sync_mgr.config.worker_url or not sync_mgr.config.sync_key:
+            raise HTTPException(status_code=400, detail="请先配置云同步 Worker 地址与密钥，再开启手机远程连接")
+        await relay_client.start()
+    else:
+        await relay_client.stop()
+    return relay_client.get_status()
 
 
 @app.get("/api/sync/pairing-code")

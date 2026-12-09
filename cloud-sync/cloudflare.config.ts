@@ -16,4 +16,24 @@ export default defineConfig({
       bucket_name: "keeper-desk-sync",
     },
   ],
+  durable_objects: {
+    bindings: [
+      {
+        name: "RELAY_HUB",
+        class_name: "RelayHub",
+      },
+    ],
+  },
+  migrations: [
+    {
+      tag: "v1",
+      new_sqlite_classes: ["RelayHub"],
+    },
+  ],
+  assets: {
+    directory: "../frontend/dist",
+    binding: "ASSETS",
+    not_found_handling: "single-page-application",
+    run_worker_first: ["/v1/*", "/relay/*"],
+  },
 });

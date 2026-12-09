@@ -43,3 +43,19 @@ npm run deploy
 1. 打开 **「云同步」** 弹窗，切换到 **「配对导入」**；
 2. 粘贴第一台设备生成的配对码并保存，系统会自动连通云端并拉取已有战役；
 3. 之后每轮结束都会自动增量推送；若两台设备离线各自改动了互不冲突的部分（例如一边写手记、一边改人物备注），支持自动三方合并；若同时推进了不同分支，会提供清晰的冲突解决与历史快照回滚选项。
+
+## 手机远程游玩（免内网穿透 · Android APK / PWA）
+
+同一个 `cloud-sync` Cloudflare Worker 现已内置 **SQLite Durable Object 端到端加密中继（`RelayHub`）** 与静态前端托管（Cloudflare 免费套餐即可使用，无需 Tailscale / `cloudflared` / 路由器端口映射）：
+
+1. **升级部署 Worker**（顺带将手机端页面一并托管到 Worker）：
+   ```bash
+   cd cloud-sync
+   npm install
+   npm run deploy:with-web
+   ```
+2. **电脑端开启远程隧道**：打开电脑上的 Keeper Desk → 点击顶栏 **「云同步」** → 在下方 **「手机远程游玩（Cloudflare 加密中继）」** 卡片点击 **「开启手机远程连接」**，待状态显示「已在线 · 等待手机连入」。
+3. **手机端接入（二选一）**：
+   - **Android 原生 WebView App（推荐）**：从 GitHub Release 或 Actions 下载 `KeeperDesk-Android.apk` 安装，首次打开粘贴电脑端的「一键配对凭证（`KDSYNC1:...`）」即可；
+   - **手机浏览器 / PWA**：直接用手机浏览器打开你的 Worker 地址（可点「添加到主屏幕」），粘贴同一个配对凭证即可。
+4. **零知识加密**：手机与电脑之间的全部剧情、骰子与存档请求仍使用本地同步密钥进行 **AES-256-GCM 端到端加密**，Cloudflare 边缘节点仅中继密文。

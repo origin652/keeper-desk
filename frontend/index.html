@@ -2,8 +2,16 @@
 <html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta id="meta-theme-color" name="theme-color" content="#18191b" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>Keeper Desk · CoC 7e × ACP</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link id="app-favicon" rel="icon" type="image/svg+xml" href="/logo-dark.svg" />
     <script>
       try {
@@ -12,6 +20,8 @@
           document.documentElement.setAttribute('data-theme', saved)
           var fav = document.getElementById('app-favicon')
           if (fav) fav.setAttribute('href', saved === 'light' ? '/logo-light.svg' : '/logo-dark.svg')
+          var tc = document.getElementById('meta-theme-color')
+          if (tc) tc.setAttribute('content', saved === 'light' ? '#fcfcfd' : '#18191b')
         }
       } catch (e) {}
     </script>

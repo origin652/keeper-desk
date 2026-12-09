@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "dev": "cf dev",
-    "deploy": "cf deploy"
+    "deploy": "cf deploy",
+    "deploy:with-web": "npm --prefix ../frontend run build && cf deploy"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260401.0",

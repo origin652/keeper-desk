@@ -204,6 +204,10 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         "--hidden-import",
         "mcp_server.archives",
         "--hidden-import",
+        "app.relay_client",
+        "--hidden-import",
+        "websockets",
+        "--hidden-import",
         "pypdf",
         str(BACKEND / "sidecar_entry.py"),
     ]

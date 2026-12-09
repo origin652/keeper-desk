@@ -204,6 +204,20 @@ export interface CloudCampaignInfo {
   historyRevs: number[]
 }
 
+import { relayTransport, type CampaignWsHandle } from './relayTransport'
+
+export interface RelayHostStatus {
+  enabled: boolean
+  connected: boolean
+  connecting: boolean
+  workerUrl: string
+  deviceName: string
+  connectedClients: number
+  lastError: string
+  connectedAt: number
+  syncConfigured: boolean
+}
+
 function getApiBase(): string {
   const win = window as unknown as { __KEEPER_API_BASE__?: string }
   if (win.__KEEPER_API_BASE__) {
@@ -223,8 +237,15 @@ function apiUrl(path: string): string {
   return `${getApiBase()}${path}`
 }
 
+async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  if (relayTransport.isRemoteMode()) {
+    return relayTransport.request(path, init)
+  }
+  return fetch(apiUrl(path), init)
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(url), {
+  const res = await apiFetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
   })
@@ -422,7 +443,7 @@ export const api = {
   uploadModuleDownload: async (campaignId: string, file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch(apiUrl(`/api/campaigns/${campaignId}/module-download/upload`), {
+    const res = await apiFetch(`/api/campaigns/${campaignId}/module-download/upload`, {
       method: 'POST',
       body: fd,
     })
@@ -442,7 +463,7 @@ export const api = {
   extractModuleFile: async (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch(apiUrl('/api/modules/extract'), {
+    const res = await apiFetch('/api/modules/extract', {
       method: 'POST',
       body: fd,
     })
@@ -778,7 +799,7 @@ export const api = {
   importExcel: async (id: string, file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch(apiUrl(`/api/campaigns/${id}/import-excel`), {
+    const res = await apiFetch(`/api/campaigns/${id}/import-excel`, {
       method: 'POST',
       body: fd,
     })
@@ -860,6 +881,14 @@ export const api = {
       body: JSON.stringify({ sourceDir }),
     }),
 
+  // --- Mobile Remote Relay API (PC Host <-> Cloudflare RelayHub) ---
+  getRelayStatus: () => apiJson<RelayHostStatus>('/api/relay/status'),
+  setRelayEnabled: (enabled: boolean) =>
+    apiJson<RelayHostStatus>('/api/relay/config', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
+
   // --- Declarative Ruleset Pack API ---
   listRulesets: () => apiJson<{ rulesets: RulesetManifest[] }>('/api/rulesets'),
   getRuleset: (rulesetId: string) =>
@@ -867,7 +896,7 @@ export const api = {
   importRulesetZip: async (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch(apiUrl('/api/rulesets/import'), {
+    const res = await apiFetch('/api/rulesets/import', {
       method: 'POST',
       body: fd,
     })
@@ -965,7 +994,10 @@ export const api = {
   connectCampaignWs: (
     campaignId: string,
     onEvent: (type: string, payload: Record<string, unknown>) => void
-  ): WebSocket => {
+  ): CampaignWsHandle => {
+    if (relayTransport.isRemoteMode()) {
+      return relayTransport.subscribeCampaign(campaignId, onEvent)
+    }
     const base = getApiBase()
     let wsUrl: string
     if (base) {

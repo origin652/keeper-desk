@@ -11,13 +11,17 @@ import {
   History,
   Download,
   FolderInput,
+  Smartphone,
+  Wifi,
 } from 'lucide-react'
 import {
   api,
   type CloudCampaignInfo,
+  type RelayHostStatus,
   type SyncConflictInfo,
   type SyncStatusResponse,
 } from '../services/api'
+import { relayTransport } from '../services/relayTransport'
 
 interface SyncModalProps {
   open: boolean
@@ -52,6 +56,9 @@ export function SyncModal({
   const [cloudCampaigns, setCloudCampaigns] = useState<CloudCampaignInfo[]>([])
   const [snapshots, setSnapshots] = useState<number[]>([])
   const [importPath, setImportPath] = useState('')
+  const [relayStatus, setRelayStatus] = useState<RelayHostStatus | null>(null)
+  const [relayBusy, setRelayBusy] = useState(false)
+  const isRemoteClient = relayTransport.isRemoteMode()
 
   useEffect(() => {
     if (!open) return
@@ -63,7 +70,13 @@ export function SyncModal({
     if (syncStatus?.conflicts && syncStatus.conflicts.length > 0) {
       setTab('conflicts')
     }
-  }, [open])
+    if (!isRemoteClient) {
+      void api
+        .getRelayStatus()
+        .then(setRelayStatus)
+        .catch(() => setRelayStatus(null))
+    }
+  }, [open, isRemoteClient])
 
   useEffect(() => {
     if (tab === 'conflicts' && (syncStatus?.conflicts?.length ?? 0) === 0) {
@@ -401,6 +414,93 @@ export function SyncModal({
 
               <div className="sync-divider" />
 
+              {!isRemoteClient && (
+                <>
+                  <div className="sync-relay-box">
+                    <div className="sync-relay-head">
+                      <div className="sync-relay-title">
+                        <Smartphone size={15} />
+                        <strong>手机远程游玩（Cloudflare 加密中继）</strong>
+                      </div>
+                      <span
+                        className={`sync-relay-badge ${
+                          relayStatus?.connected
+                            ? 'online'
+                            : relayStatus?.enabled
+                              ? 'connecting'
+                              : 'offline'
+                        }`}
+                      >
+                        <Wifi size={12} />
+                        {relayStatus?.connected
+                          ? relayStatus.connectedClients > 0
+                            ? `已在线 · ${relayStatus.connectedClients} 台手机已连入`
+                            : '已在线 · 等待手机连入'
+                          : relayStatus?.connecting
+                            ? '正在连接中继…'
+                            : relayStatus?.enabled
+                              ? '重连中'
+                              : '未开启'}
+                      </span>
+                    </div>
+                    <p className="sync-relay-desc">
+                      开启后，本机将通过你已部署的 Cloudflare Worker 建立端到端加密反向隧道（免内网穿透）。手机安装 Android App 或直接浏览器打开上方 Worker 地址，粘贴「一键配对凭证」即可直接操控本机跑团。
+                    </p>
+                    {relayStatus?.lastError && (
+                      <div className="sync-relay-err">{relayStatus.lastError}</div>
+                    )}
+                    <div className="sync-actions-row">
+                      <button
+                        type="button"
+                        className={relayStatus?.enabled ? 'sync-secondary-btn' : 'sync-primary-btn'}
+                        disabled={relayBusy || !syncStatus?.config.configured}
+                        onClick={async () => {
+                          setRelayBusy(true)
+                          try {
+                            const next = await api.setRelayEnabled(!relayStatus?.enabled)
+                            setRelayStatus(next)
+                            onToast(
+                              next.enabled
+                                ? '已开启手机远程连接，正在建立 Cloudflare 加密中继隧道'
+                                : '已关闭手机远程连接'
+                            )
+                          } catch (err) {
+                            onToast(`切换远程连接失败：${String(err)}`)
+                          } finally {
+                            setRelayBusy(false)
+                          }
+                        }}
+                      >
+                        {relayBusy
+                          ? '处理中…'
+                          : relayStatus?.enabled
+                            ? '关闭手机远程连接'
+                            : '开启手机远程连接'}
+                      </button>
+                      {syncStatus?.config.configured && workerUrl.trim() && (
+                        <button
+                          type="button"
+                          className="sync-secondary-btn"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(workerUrl.trim())
+                              onToast('已复制手机端访问地址')
+                            } catch {
+                              onToast(workerUrl.trim())
+                            }
+                          }}
+                        >
+                          <Copy size={13} />
+                          复制手机访问地址
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="sync-divider" />
+                </>
+              )}
+
               <div className="sync-field">
                 <label>新电脑快捷接入：粘贴另一台电脑的「一键配对凭证」</label>
                 <div className="sync-key-row">
@@ -496,6 +596,93 @@ export function SyncModal({
               )}
 
               <div className="sync-divider" />
+
+              {!isRemoteClient && (
+                <>
+                  <div className="sync-relay-box">
+                    <div className="sync-relay-head">
+                      <div className="sync-relay-title">
+                        <Smartphone size={15} />
+                        <strong>手机远程游玩（Cloudflare 加密中继）</strong>
+                      </div>
+                      <span
+                        className={`sync-relay-badge ${
+                          relayStatus?.connected
+                            ? 'online'
+                            : relayStatus?.enabled
+                              ? 'connecting'
+                              : 'offline'
+                        }`}
+                      >
+                        <Wifi size={12} />
+                        {relayStatus?.connected
+                          ? relayStatus.connectedClients > 0
+                            ? `已在线 · ${relayStatus.connectedClients} 台手机已连入`
+                            : '已在线 · 等待手机连入'
+                          : relayStatus?.connecting
+                            ? '正在连接中继…'
+                            : relayStatus?.enabled
+                              ? '重连中'
+                              : '未开启'}
+                      </span>
+                    </div>
+                    <p className="sync-relay-desc">
+                      开启后，本机将通过你已部署的 Cloudflare Worker 建立端到端加密反向隧道（免内网穿透）。手机安装 Android App 或直接浏览器打开上方 Worker 地址，粘贴「一键配对凭证」即可直接操控本机跑团。
+                    </p>
+                    {relayStatus?.lastError && (
+                      <div className="sync-relay-err">{relayStatus.lastError}</div>
+                    )}
+                    <div className="sync-actions-row">
+                      <button
+                        type="button"
+                        className={relayStatus?.enabled ? 'sync-secondary-btn' : 'sync-primary-btn'}
+                        disabled={relayBusy || !syncStatus?.config.configured}
+                        onClick={async () => {
+                          setRelayBusy(true)
+                          try {
+                            const next = await api.setRelayEnabled(!relayStatus?.enabled)
+                            setRelayStatus(next)
+                            onToast(
+                              next.enabled
+                                ? '已开启手机远程连接，正在建立 Cloudflare 加密中继隧道'
+                                : '已关闭手机远程连接'
+                            )
+                          } catch (err) {
+                            onToast(`切换远程连接失败：${String(err)}`)
+                          } finally {
+                            setRelayBusy(false)
+                          }
+                        }}
+                      >
+                        {relayBusy
+                          ? '处理中…'
+                          : relayStatus?.enabled
+                            ? '关闭手机远程连接'
+                            : '开启手机远程连接'}
+                      </button>
+                      {syncStatus?.config.configured && workerUrl.trim() && (
+                        <button
+                          type="button"
+                          className="sync-secondary-btn"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(workerUrl.trim())
+                              onToast('已复制手机端访问地址')
+                            } catch {
+                              onToast(workerUrl.trim())
+                            }
+                          }}
+                        >
+                          <Copy size={13} />
+                          复制手机访问地址
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="sync-divider" />
+                </>
+              )}
 
               <div className="sync-field">
                 <label>从本机旧目录导入存档（桌面版迁移用）</label>

@@ -1,0 +1,23 @@
+{
+  "name": "Keeper Desk",
+  "short_name": "Keeper Desk",
+  "description": "CoC 7e 单人桌面跑团工作室 · 端到端加密远程跑团",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#18191b",
+  "theme_color": "#18191b",
+  "icons": [
+    {
+      "src": "/logo-dark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo-light.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -7298,3 +7298,388 @@
   color: var(--text-muted);
   margin-left: 6px;
 }
+
+/* =========================================================
+   Mobile Remote Relay Pairing Screen & Desktop Relay Card
+   ========================================================= */
+.remote-connect-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100vw;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-y: auto;
+}
+
+.remote-connect-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  padding: 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: var(--shadow-float);
+}
+
+.remote-connect-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.remote-connect-logo {
+  flex-shrink: 0;
+  border-radius: 12px;
+}
+
+.remote-connect-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.remote-connect-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.remote-connect-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+}
+
+.remote-connect-tabs button {
+  min-height: 38px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.remote-connect-tabs button.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-subtle);
+}
+
+.remote-connect-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.remote-connect-field label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.remote-connect-field input,
+.remote-connect-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  padding: 10px 12px;
+  font-size: 15px;
+  font-family: var(--font-mono);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.remote-connect-field input:focus,
+.remote-connect-field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.remote-connect-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.remote-connect-submit {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+  font-size: 14px;
+}
+
+.remote-connect-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.remote-connect-footnote svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--ok);
+}
+
+.sync-relay-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sync-relay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sync-relay-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.sync-relay-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sync-relay-badge.online {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.sync-relay-badge.connecting {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.sync-relay-badge.offline {
+  background: var(--bg-surface-hover);
+  color: var(--text-muted);
+}
+
+.sync-relay-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.sync-relay-err {
+  font-size: 11.5px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+}
+
+.remote-host-pill.online {
+  color: var(--ok);
+  border-color: rgba(120, 200, 156, 0.35);
+}
+
+.remote-host-pill.offline {
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+.remote-offline-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.mobile-sheet-backdrop {
+  display: none;
+}
+
+/* =========================================================
+   Responsive Mobile & Tablet Adaptation (Android WebView / PWA)
+   ========================================================= */
+@media (max-width: 900px) {
+  .app-shell {
+    height: 100vh;
+    height: 100dvh;
+    position: relative;
+  }
+
+  .mobile-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    background: var(--bg-overlay);
+    backdrop-filter: blur(2px);
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 50;
+    width: min(84vw, 310px);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: var(--shadow-float);
+    transform: translateX(0);
+    transition: transform 0.22s var(--ease-expo);
+  }
+
+  .sidebar.collapsed {
+    width: min(84vw, 310px);
+    transform: translateX(-105%);
+    pointer-events: none;
+    box-shadow: none;
+  }
+
+  .aux-pane {
+    position: fixed !important;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    width: min(94vw, 440px) !important;
+    max-width: 94vw !important;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: var(--shadow-float);
+    transform: translateX(0);
+    transition: transform 0.22s var(--ease-expo);
+  }
+
+  .aux-pane.closed {
+    width: min(94vw, 440px) !important;
+    transform: translateX(105%);
+    pointer-events: none;
+    box-shadow: none;
+  }
+
+  .drawer-resizer {
+    display: none;
+  }
+
+  .topbar {
+    padding: env(safe-area-inset-top) 8px 0;
+    min-height: calc(48px + env(safe-area-inset-top));
+    height: auto;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .topbar-left {
+    min-width: 0;
+    flex: 1;
+    gap: 6px;
+  }
+
+  .topbar-right {
+    gap: 4px;
+    overflow-x: auto;
+    max-width: 58vw;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .topbar-right::-webkit-scrollbar {
+    display: none;
+  }
+
+  .scene-breadcrumb h1 {
+    font-size: 13.5px;
+    max-width: 34vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .scene-weather,
+  .act-nav-wrap {
+    display: none;
+  }
+
+  .icon-btn {
+    min-width: 38px;
+    min-height: 38px;
+  }
+
+  .ghost-top-btn {
+    min-height: 34px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .chat-scroll {
+    padding: 12px 12px 20px;
+  }
+
+  .composer-wrap {
+    padding: 8px 10px max(10px, env(safe-area-inset-bottom));
+  }
+
+  .composer-textarea,
+  .composer-box textarea {
+    font-size: 16px !important;
+  }
+
+  .modal-card {
+    width: calc(100vw - 20px) !important;
+    max-width: calc(100vw - 20px) !important;
+    max-height: calc(100dvh - 24px) !important;
+    margin: 0 auto;
+  }
+}

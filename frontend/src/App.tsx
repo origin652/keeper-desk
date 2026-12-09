@@ -33,8 +33,12 @@ import {
   Loader2,
   Lock,
   Unlock,
+  Wifi,
+  WifiOff,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
+import { RemoteConnectScreen } from './components/RemoteConnectScreen'
+import { relayTransport, type CampaignWsHandle, type RemoteRelayStatus } from './services/relayTransport'
 import { ChatStream } from './components/ChatStream'
 import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
 import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
@@ -122,9 +126,15 @@ export function App() {
     return 'dark'
   })
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth < 1200
+    () => typeof window !== 'undefined' && window.innerWidth < 1100
   )
-  const [auxOpen, setAuxOpen] = useState(true)
+  const [auxOpen, setAuxOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth >= 900
+  )
+  const [remoteStatus, setRemoteStatus] = useState<RemoteRelayStatus>(() =>
+    relayTransport.getStatus()
+  )
+  const [remoteBootstrapTick, setRemoteBootstrapTick] = useState(0)
   const [auxTab, setAuxTab] = useState<AuxTabKey>('handouts')
   const [selectedHandoutId, setSelectedHandoutId] = useState<string | null>(
     DEMO_HANDOUTS[0].id
@@ -228,7 +238,7 @@ export function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const actMenuRef = useRef<HTMLDivElement>(null)
-  const wsRef = useRef<WebSocket | null>(null)
+  const wsRef = useRef<CampaignWsHandle | null>(null)
 
   const visibleCampaigns = showDemoCampaigns
     ? [...campaigns, ...DEMO_CAMPAIGNS]
@@ -259,6 +269,10 @@ export function App() {
     if (favicon) {
       favicon.setAttribute('href', theme === 'light' ? '/logo-light.svg' : '/logo-dark.svg')
     }
+    const metaTheme = document.getElementById('meta-theme-color')
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'light' ? '#fcfcfd' : '#18191b')
+    }
     const tauriInvoke = (
       window as unknown as {
         __TAURI__?: {
@@ -270,6 +284,21 @@ export function App() {
       void tauriInvoke('set_app_theme', { theme }).catch(() => {})
     }
   }, [theme])
+
+  useEffect(() => {
+    const unsub = relayTransport.subscribeStatus((st) => {
+      setRemoteStatus((prev) => {
+        if (!prev.hostOnline && st.hostOnline) {
+          setRemoteBootstrapTick((n) => n + 1)
+        }
+        return st
+      })
+    })
+    if (relayTransport.isRemoteMode() && relayTransport.isConfigured()) {
+      relayTransport.ensureConnected()
+    }
+    return unsub
+  }, [])
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -473,6 +502,10 @@ export function App() {
 
   // Initial backend probe & saved campaign list
   useEffect(() => {
+    if (remoteStatus.remoteMode && (!remoteStatus.configured || !remoteStatus.hostOnline)) {
+      if (remoteStatus.remoteMode) setBackendOnline(false)
+      return
+    }
     let cancelled = false
     ;(async () => {
       try {
@@ -522,7 +555,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [loadLiveCampaign])
+  }, [loadLiveCampaign, remoteStatus.remoteMode, remoteStatus.configured, remoteStatus.hostOnline, remoteBootstrapTick])
 
   // WebSocket subscription for active live campaign (with automatic reconnect + resync)
   useEffect(() => {
@@ -2213,8 +2246,26 @@ export function App() {
     }
   }
 
+  if (remoteStatus.remoteMode && !remoteStatus.configured) {
+    return (
+      <RemoteConnectScreen
+        status={remoteStatus}
+        onConnected={() => setRemoteBootstrapTick((n) => n + 1)}
+      />
+    )
+  }
+
   return (
     <div className="app-shell">
+      {(!sidebarCollapsed || auxOpen) && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => {
+            setSidebarCollapsed(true)
+            setAuxOpen(false)
+          }}
+        />
+      )}
       <Sidebar
         collapsed={sidebarCollapsed}
         campaigns={visibleCampaigns}
@@ -2226,10 +2277,25 @@ export function App() {
         currentModelId={acpStatus?.currentModelId || acpStatus?.currentModel}
         quota={quota}
         quotaRefreshing={quotaRefreshing}
-        onSelectCampaign={handleSelectCampaign}
+        onSelectCampaign={(cid) => {
+          void handleSelectCampaign(cid)
+          if (typeof window !== 'undefined' && window.innerWidth < 900) {
+            setSidebarCollapsed(true)
+          }
+        }}
         onToggleShelve={backendOnline ? (cid, sh) => void handleToggleShelve(cid, sh) : undefined}
-        onOpenNewCampaign={() => setNewCampaignOpen(true)}
-        onOpenSheet={openSheet}
+        onOpenNewCampaign={() => {
+          setNewCampaignOpen(true)
+          if (typeof window !== 'undefined' && window.innerWidth < 900) {
+            setSidebarCollapsed(true)
+          }
+        }}
+        onOpenSheet={() => {
+          openSheet()
+          if (typeof window !== 'undefined' && window.innerWidth < 900) {
+            setSidebarCollapsed(true)
+          }
+        }}
         onOpenAcpAuth={() => setAcpModalOpen(true)}
         onRefreshQuota={() => void refreshQuota(true)}
       />
@@ -2239,7 +2305,15 @@ export function App() {
           <div className="topbar-left">
             <button
               className={`icon-btn ${!sidebarCollapsed ? 'active' : ''}`}
-              onClick={() => setSidebarCollapsed((v) => !v)}
+              onClick={() =>
+                setSidebarCollapsed((v) => {
+                  const nextCollapsed = !v
+                  if (!nextCollapsed && typeof window !== 'undefined' && window.innerWidth < 900) {
+                    setAuxOpen(false)
+                  }
+                  return nextCollapsed
+                })
+              }
               title="切换左侧档案栏"
             >
               <PanelLeft size={16} />
@@ -2518,9 +2592,39 @@ export function App() {
               )
             })()}
 
+            {remoteStatus.remoteMode && (
+              <button
+                type="button"
+                className={`ghost-top-btn remote-host-pill ${
+                  remoteStatus.hostOnline ? 'online' : 'offline'
+                }`}
+                onClick={() => {
+                  if (window.confirm('要断开当前远程主机并重新输入配对码吗？')) {
+                    relayTransport.disconnectAndClear()
+                  }
+                }}
+                title={
+                  remoteStatus.hostOnline
+                    ? `已端到端加密连接：${remoteStatus.hostDeviceName || '电脑端'}（点击可切换/断开）`
+                    : '电脑端当前未在线（点击可重新配对）'
+                }
+              >
+                {remoteStatus.hostOnline ? <Wifi size={14} /> : <WifiOff size={14} />}
+                <span>{remoteStatus.hostOnline ? '主机在线' : '主机离线'}</span>
+              </button>
+            )}
+
             <button
               className={`ghost-top-btn ${auxOpen ? 'active' : ''}`}
-              onClick={() => setAuxOpen((v) => !v)}
+              onClick={() => {
+                setAuxOpen((v) => {
+                  const next = !v
+                  if (next && typeof window !== 'undefined' && window.innerWidth < 900) {
+                    setSidebarCollapsed(true)
+                  }
+                  return next
+                })
+              }}
             >
               <FolderOpen size={14} />
               <span>档案 ({handouts.length})</span>
@@ -2536,6 +2640,24 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {remoteStatus.remoteMode && !remoteStatus.hostOnline && (
+          <div className="remote-offline-banner animate-entry">
+            <WifiOff size={14} />
+            <span>
+              {remoteStatus.reconnecting
+                ? '正在重新连接 Cloudflare 加密中继…'
+                : '电脑端 Keeper Desk 当前未在线，请在电脑上打开软件并开启「云同步 → 手机远程连接」。'}
+            </span>
+            <button
+              type="button"
+              className="sync-banner-btn"
+              onClick={() => relayTransport.ensureConnected()}
+            >
+              立即重试
+            </button>
+          </div>
+        )}
 
         {isLiveCampaign && activeCampaign.shelved && (
           <div className="shelved-banner animate-entry">

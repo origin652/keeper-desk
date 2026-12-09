@@ -3488,6 +3488,107 @@ def test_relay_host_e2ee_asgi_dispatch_and_virtual_ws_broadcast():
     assert ws_events[0]["payload"]["text"] == "海雾漫过石阶"
 
 
+def test_roll_modifier_upgrade_from_raw_tier_on_pushed_hard_check(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    meta = cm.create_campaign(preference="推骰升阶测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "rulesetId": "custom_talent_test"})
+    db.set_kv(
+        "ruleset_snapshot",
+        {
+            "manifest": {
+                "id": "custom_talent_test",
+                "name": "测试规则包",
+                "mechanics": {
+                    "rollModifiers": [
+                        {
+                            "id": "talent_upgrade",
+                            "label": "特长升阶（24h/次）",
+                            "trigger": "after_roll",
+                            "effect": "upgrade_success_level",
+                            "maxOutcome": "extreme",
+                            "cooldownGameHours": 24,
+                            "whenSectionHas": {
+                                "sectionId": "talents",
+                                "category": "特长类",
+                                "matchSkill": True,
+                                "skillField": "boundSkill",
+                            },
+                        }
+                    ]
+                },
+            }
+        },
+    )
+    sheet = db.get_kv("investigator_sheet")
+    sheet["skills"] = [{"name": "神秘学", "value": 89, "base": 5, "ticked": False}]
+    sheet["rulesetData"] = {
+        "sections": {
+            "talents": [{"name": "秘印", "typeLabel": "特长类", "boundSkill": "神秘学"}]
+        },
+        "cooldowns": {},
+    }
+    db.set_kv("investigator_sheet", sheet)
+
+    roll_id = "roll-push-hard-81"
+    db.create_pending_roll(
+        roll_id,
+        {
+            "id": roll_id,
+            "kind": "push_confirm",
+            "title": "神秘学 · 孤注一掷",
+            "skillName": "神秘学",
+            "skillValue": 89,
+            "difficulty": "hard",
+            "bonusPenalty": 1,
+            "allowLuck": False,
+            "allowPush": False,
+        },
+    )
+    db.set_kv(
+        f"roll_preview:{roll_id}",
+        {
+            "rollId": roll_id,
+            "rolled": 81,
+            "tensCandidates": [80, 90],
+            "outcome": "fail",  # failed hard (<=44), though raw 81 <= 89 is natural 'regular'
+            "skillName": "神秘学",
+            "skillValue": 89,
+            "difficulty": "hard",
+            "threshold": 44,
+            "luckCost": None,
+        },
+    )
+
+    async def _noop_kp(*args, **kwargs):
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _noop_kp)
+
+    with TestClient(app_main.app) as client:
+        res = client.post(
+            f"/api/campaigns/{cid}/dice/{roll_id}/commit",
+            json={"spendLuck": False, "modifierId": "talent_upgrade"},
+        )
+        assert res.status_code == 200
+        rec = res.json()["record"]
+        assert rec["outcome"] == "hard"
+        assert "特长升阶" in rec["summary"]
+
+    updated_sheet = db.get_kv("investigator_sheet")
+    assert updated_sheet["skills"][0]["ticked"] is True
+    assert "talent_upgrade" in updated_sheet["rulesetData"]["cooldowns"]
+
+
+
 
 
 

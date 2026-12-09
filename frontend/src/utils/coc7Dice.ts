@@ -46,25 +46,40 @@ export function isSuccessOutcome(o: RollOutcome, required: CheckDifficulty): boo
   return rank[o] >= reqRank[required]
 }
 
+export function rawSuccessLevel(rolled: number, skillValue: number): RollOutcome {
+  // Unfiltered natural success tier achieved against skillValue (before difficulty gating)
+  if (rolled === 1) return 'critical'
+  if ((skillValue < 50 && rolled >= 96) || (skillValue >= 50 && rolled === 100)) {
+    return 'fumble'
+  }
+  const extreme = Math.floor(skillValue / 5)
+  const hard = Math.floor(skillValue / 2)
+  if (rolled <= extreme) return 'extreme'
+  if (rolled <= hard) return 'hard'
+  if (rolled <= skillValue) return 'regular'
+  return 'fail'
+}
+
+const OUTCOME_LADDER: RollOutcome[] = ['fumble', 'fail', 'regular', 'hard', 'extreme', 'critical']
+
+export function upgradeSuccessOutcome(
+  rawOutcome: RollOutcome | null,
+  maxOutcome: RollOutcome = 'extreme'
+): RollOutcome | null {
+  if (!rawOutcome || rawOutcome === 'fumble' || rawOutcome === 'critical') return null
+  const curIdx = OUTCOME_LADDER.indexOf(rawOutcome)
+  const maxIdx = OUTCOME_LADDER.indexOf(maxOutcome)
+  if (curIdx < 0 || maxIdx < 0 || curIdx >= maxIdx) return null
+  return OUTCOME_LADDER[curIdx + 1]
+}
+
 export function evaluateCoC7Roll(
   rolled: number,
   skillValue: number,
   requiredDifficulty: CheckDifficulty
 ): RollOutcome {
-  // Official CoC 7e standard: 01 = Critical; <50 skill -> 96-100 Fumble, >=50 -> 100 Fumble
-  if (rolled === 1) return 'critical'
-  if ((skillValue < 50 && rolled >= 96) || (skillValue >= 50 && rolled === 100)) {
-    return 'fumble'
-  }
-
-  const extreme = Math.floor(skillValue / 5)
-  const hard = Math.floor(skillValue / 2)
-
-  let achieved: RollOutcome = 'fail'
-  if (rolled <= extreme) achieved = 'extreme'
-  else if (rolled <= hard) achieved = 'hard'
-  else if (rolled <= skillValue) achieved = 'regular'
-
+  const achieved = rawSuccessLevel(rolled, skillValue)
+  if (achieved === 'fumble') return 'fumble'
   if (!isSuccessOutcome(achieved, requiredDifficulty)) {
     return 'fail'
   }

@@ -36,8 +36,10 @@ function normalizeComponentToken(raw: string): string {
     .replace(/（[^）]*）/g, '')
     .replace(/\([^)]*\)/g, '')
     .replace(/^制约[:：\s]*/g, '')
+    .replace(/触发条件/g, '触发')
     .replace(/目标限定/g, '限制对象')
     .replace(/无光无声|无声无光/g, '无声')
+    .replace(/无视野/g, '无需视野')
     .replace(/公里|千米/g, 'km')
     .replace(/米/g, 'm')
     .replace(/分钟/g, 'min')
@@ -64,6 +66,15 @@ function isOptionUnlocked(
   if (knownSet.has(rawId) || knownSet.has(rawLabel)) return true
   if (idNorm && knownSet.has(idNorm)) return true
   if (labelNorm && knownSet.has(labelNorm)) return true
+  // Safe prefix match for non-numeric shorthand tokens (e.g. "触发" <-> "触发条件", "无声" <-> "无声无光")
+  // while keeping numeric distance/scale tokens ("100m" vs "100m范围") strictly distinct.
+  if (labelNorm && labelNorm.length >= 2 && !/^\d/.test(labelNorm)) {
+    for (const k of knownSet) {
+      if (k.length >= 2 && !/^\d/.test(k)) {
+        if (labelNorm.startsWith(k) || k.startsWith(labelNorm)) return true
+      }
+    }
+  }
   return false
 }
 

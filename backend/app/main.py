@@ -74,6 +74,7 @@ from mcp_server.rules.coc7_dice import (
     evaluate_roll,
     get_threshold,
     is_fumble,
+    raw_success_level,
     roll_d100,
     roll_formula,
 )
@@ -3673,6 +3674,8 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
             outcome = request.get("difficulty", "regular")
 
     # Declarative ruleset rollModifier (e.g. upgrade_success_level with 24h cooldown)
+    # Supports both regular skill checks and pushed rolls, stepping up from the roll's
+    # RAW natural success level (e.g. 81 on skill 89 is raw 'regular' -> upgrades to 'hard'!).
     if req.modifierId.strip() and not luck_spent:
         from app.ruleset_manager import is_roll_modifier_available
 
@@ -3682,20 +3685,29 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
         mods = ((manifest or {}).get("mechanics") or {}).get("rollModifiers") or []
         chosen_mod = next((m for m in mods if isinstance(m, dict) and m.get("id") == req.modifierId.strip()), None)
         rolled_skill_name = str(request.get("skillName") or "")
+        raw_out = raw_success_level(int(preview["rolled"]), int(preview["skillValue"]))
+        req_diff = str(request.get("difficulty") or "regular")
         if (
             chosen_mod
             and chosen_mod.get("effect") == "upgrade_success_level"
-            and kind == "skill"
-            and outcome != "fumble"
+            and kind in ("skill", "push_confirm")
+            and raw_out != "fumble"
             and is_roll_modifier_available(chosen_mod, sheet, skill_name=rolled_skill_name)
         ):
             max_out = str(chosen_mod.get("maxOutcome") or "extreme")
-            if outcome in _OUTCOME_LADDER and max_out in _OUTCOME_LADDER:
-                cur_idx = _OUTCOME_LADDER.index(outcome)
+            if raw_out in _OUTCOME_LADDER and max_out in _OUTCOME_LADDER:
+                cur_idx = _OUTCOME_LADDER.index(raw_out)
                 max_idx = _OUTCOME_LADDER.index(max_out)
                 if cur_idx < max_idx:
-                    outcome = _OUTCOME_LADDER[cur_idx + 1]
-                    modifier_note = f"发动「{chosen_mod.get('label', chosen_mod['id'])}」将结果提升为 {outcome}"
+                    upgraded_out = _OUTCOME_LADDER[cur_idx + 1]
+                    if (
+                        req_diff in _OUTCOME_LADDER
+                        and _OUTCOME_LADDER.index(upgraded_out) >= _OUTCOME_LADDER.index(req_diff)
+                    ):
+                        outcome = upgraded_out
+                    else:
+                        outcome = "fail"
+                    modifier_note = f"发动「{chosen_mod.get('label', chosen_mod['id'])}」将自然结果（{raw_out}）提升为 {upgraded_out}"
                     rs_data = dict(sheet.get("rulesetData") or {})
                     cools = dict(rs_data.get("cooldowns") or {})
                     cd_h = int(chosen_mod.get("cooldownGameHours") or 0)

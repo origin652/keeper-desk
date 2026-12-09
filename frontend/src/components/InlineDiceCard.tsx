@@ -26,8 +26,10 @@ import {
   getThreshold,
   isSuccessOutcome,
   outcomeLabel,
+  rawSuccessLevel,
   rollD100,
   rollFormula,
+  upgradeSuccessOutcome,
 } from '../utils/coc7Dice'
 import { api } from '../services/api'
 
@@ -366,17 +368,32 @@ export function InlineDiceCard({
 
   const noPushSkills = rulesetManifest?.mechanics?.noPushSkills ?? []
   const pushBlockedByRuleset = noPushSkills.includes(effectiveSkillName)
-  const availableUpgradeModifiers = (rulesetManifest?.mechanics?.rollModifiers ?? []).filter(
-    (m) =>
-      m.trigger === 'after_roll' &&
-      m.effect === 'upgrade_success_level' &&
-      outcome !== null &&
-      outcome !== 'critical' &&
-      outcome !== 'extreme' &&
-      outcome !== 'fumble' &&
-      request.kind === 'skill' &&
-      isRollModifierAvailable(m, investigator, effectiveSkillName)
-  )
+  const rawOutcome =
+    rolled !== null && (request.kind === 'skill' || request.kind === 'push_confirm')
+      ? rawSuccessLevel(rolled, effectiveSkillValue)
+      : null
+  const availableUpgradeModifiers = (rulesetManifest?.mechanics?.rollModifiers ?? [])
+    .map((m) => {
+      if (
+        m.trigger !== 'after_roll' ||
+        m.effect !== 'upgrade_success_level' ||
+        rawOutcome === null ||
+        (request.kind !== 'skill' && request.kind !== 'push_confirm') ||
+        !isRollModifierAvailable(m, investigator, effectiveSkillName)
+      ) {
+        return null
+      }
+      const maxOut = (m.maxOutcome as RollOutcome | undefined) ?? 'extreme'
+      const upgraded = upgradeSuccessOutcome(rawOutcome, maxOut)
+      if (!upgraded || !isSuccessOutcome(upgraded, request.difficulty)) {
+        return null
+      }
+      return { mod: m, upgraded }
+    })
+    .filter(
+      (item): item is { mod: NonNullable<typeof item>['mod']; upgraded: RollOutcome } =>
+        item !== null
+    )
 
   const handleConfirm = async (spendLuck: boolean, modifierId = '') => {
     if (rolled === null || outcome === null || committing) return
@@ -632,16 +649,16 @@ export function InlineDiceCard({
                 </button>
               )}
 
-              {availableUpgradeModifiers.map((mod) => (
+              {availableUpgradeModifiers.map(({ mod, upgraded }) => (
                 <button
                   key={mod.id}
                   className="btn-primary btn-sm"
                   disabled={committing}
                   onClick={() => handleConfirm(false, mod.id)}
-                  title="发动规则包特长修饰，将本次检定成功等级提升一级"
+                  title="发动规则包特长修饰，将本次检定自然成功等级提升一级"
                 >
                   <Sparkles size={13} />
-                  {mod.label}
+                  {mod.label}（→{outcomeLabel(upgraded)}）
                 </button>
               ))}
 

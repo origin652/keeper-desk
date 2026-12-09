@@ -3605,6 +3605,103 @@ def test_roll_modifier_upgrade_from_raw_tier_on_pushed_hard_check(tmp_path: Path
     assert "talent_upgrade" in updated_sheet["rulesetData"]["cooldowns"]
 
 
+def test_prequel_time_gap_rotation_and_opening_antagonist_contrast(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app import main as app_main
+    from mcp_server.archives import append_structured_history, sample_prequel_time_gap
+
+    hfile = tmp_path / "history.txt"
+    append_structured_history(
+        hfile,
+        summary_line="旧团一",
+        conflict_structure="多方误判罗生门",
+        opening_hook="刚到驿站即撞上全员当面对峙",
+        antagonist_pattern="无蓄意黑手、全员各有苦衷",
+        time_gap_tier="immediate",
+        campaign_id="camp-prev",
+    )
+
+    # 1. Never repeats the immediately previous campaign's timeGapTier across many trials
+    for _ in range(40):
+        gap = sample_prequel_time_gap(hfile)
+        assert gap["tier"] != "immediate"
+        assert gap["tier"] in ("overnight", "days", "weeks")
+
+    # 2. _run_prequel_background injects time gap + opening/antagonist bait & discard + history tags
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(
+        preference="",
+        use_real_event_search=False,
+        use_scifi_sparks=False,
+        campaign_scope="standard",
+    )
+    cid = meta["id"]
+    # Copy history into cm.history_file so _run_prequel_background sees it
+    cm.history_file.parent.mkdir(parents=True, exist_ok=True)
+    append_structured_history(
+        cm.history_file,
+        summary_line="旧团一",
+        conflict_structure="多方误判罗生门",
+        opening_hook="刚到驿站即撞上全员当面对峙",
+        antagonist_pattern="无蓄意黑手、全员各有苦衷",
+        time_gap_tier="immediate",
+        campaign_id="camp-prev",
+    )
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    session_counter = {"n": 0}
+    prompts: list[tuple[int, str]] = []
+
+    async def _fake_ensure(campaign_id: str):
+        session_counter["n"] += 1
+        return SimpleNamespace(
+            session_id=f"sess-{session_counter['n']}",
+            is_fresh_session=True,
+            available_models=[],
+            current_model_id="",
+        )
+
+    async def _fake_reset(campaign_id: str):
+        return None
+
+    async def _fake_send(handle, prompt: str, suppress_stream: bool = False, timeout: int = 300):
+        prompts.append((session_counter["n"], prompt))
+        if session_counter["n"] == 1:
+            return "初稿：刚进门撞见吵架，没有幕后黑手" if len(prompts) == 1 else "前传归档完成"
+        return "雪后的小镇静悄悄的，请先车卡。"
+
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "reset_campaign_session", _fake_reset)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send)
+
+    asyncio.run(
+        app_main._run_prequel_background(
+            cid,
+            preference="",
+            use_real_event_search=False,
+            use_scifi_sparks=False,
+            campaign_scope="standard",
+        )
+    )
+
+    assert len(prompts) == 3
+    bait_p = prompts[0][1]
+    assert "【调查切入方式】" in bait_p
+    assert "【是否存在蓄意黑手/幕后反派】" in bait_p
+
+    main_p = prompts[1][1]
+    assert "本局前传与调查员登场的时间差为" in main_p
+    assert "至少抛弃掉上述默认初稿里的「调查切入方式」或「是否存在蓄意黑手/反派」之一" in main_p
+    assert "刚到驿站即撞上全员当面对峙" in main_p
+    assert "无蓄意黑手、全员各有苦衷" in main_p
+
+    saved_gap = cm.get_db(cid).get_kv("prequel_time_gap")
+    assert isinstance(saved_gap, dict)
+    assert saved_gap["tier"] in ("overnight", "days", "weeks")
+
+
+
 
 
 

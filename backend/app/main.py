@@ -64,6 +64,7 @@ from mcp_server.archives import (
     resolve_archive_proxy,
     sample_cnmods_coc_module_live,
     sample_free_coc_module_live,
+    sample_prequel_time_gap,
     sample_random_entropy_seeds,
     sample_scifi_sparks_live,
     search_cnmods_coc_modules,
@@ -2586,6 +2587,19 @@ async def _run_prequel_background(
                 "全部落盘完成后，只回复“前传归档完成”即可。"
             )
         else:
+            time_gap_line = ""
+            if not skip_session1:
+                saved_gap = db.get_kv("prequel_time_gap")
+                if isinstance(saved_gap, dict) and saved_gap.get("instruction"):
+                    time_gap_info = saved_gap
+                else:
+                    time_gap_info = sample_prequel_time_gap(
+                        campaign_mgr.history_file,
+                        exclude_campaign_id=campaign_id,
+                    )
+                    db.set_kv("prequel_time_gap", time_gap_info)
+                time_gap_line = f"- {time_gap_info['instruction']}\n"
+
             step2_core_line = (
                 "2. **先定核、再反推全局**：请先从上方系统预抽的奇思盲盒种子中择定最具独特机制与反转的 1 枚（长团仅天然互补时可合 2），"
                 "严守「剥壳不剥核」深度保留并完整转译其核心反直觉法则、关键反转或困境结构，再围绕它逆向搭建最贴合所选世界观的舞台与人间处境；"
@@ -2602,13 +2616,14 @@ async def _run_prequel_background(
                 f"- {pref_clause}\n"
                 f"{directive_line}"
                 f"- {scope_clause}\n"
+                f"{time_gap_line}"
                 f"- {real_clause}\n"
                 f"- {spark_clause}\n"
                 "请按以下流程静默完成前传准备并落盘：\n"
-                "1. 调用 `read_play_history()` 检查过往四维避重记录，不仅避开近期用过的时空与行业，更要主动避开与近期对局同构的异常形态、凡人介入关系、角色职能配比与调查切入方式。\n"
+                "1. 调用 `read_play_history()` 检查过往避重记录，不仅避开近期用过的时空与行业，更要主动避开与近期对局同构的异常形态、人际关系格局、开局切入方式与善恶/黑手结构。\n"
                 f"{step2_core_line}"
-                "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
-                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
+                "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传事件（既可正面交锋，也可各自暗中行动），并严格按上方指定的前传至开局时间差结算最终落定的现场状态。\n"
+                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=..., opening_hook=..., antagonist_pattern=...)` 写入摘要与避重标签。\n"
                 "全部落盘完成后，只回复“前传归档完成”即可。"
             )
 
@@ -2650,8 +2665,10 @@ async def _run_prequel_background(
                     rs_label = str(meta.get("rulesetName") or rs_id)
                     era_part = f" · {rs_era_id}" if rs_era_id else ""
                     bait_prompt = (
-                        "请不要调用任何工具，也不要解释，用 300 字以内快速写出你针对本次跑团脑中第一个浮现的故事雏形"
-                        "（写清舞台、核心反常、主要人物矛盾与调查切入点即可）。\n"
+                        "请不要调用任何工具，也不要解释，用 300 字以内快速写出你针对本次跑团脑中第一个浮现的故事雏形：\n"
+                        "1. 简述舞台、核心反常与主要人物矛盾；\n"
+                        "2. 用一两句明确写清你默认想到的【调查切入方式】（主角进场面对何种局面、主要人物是否在场）；\n"
+                        "3. 用一两句明确写清你默认想到的【是否存在蓄意黑手/幕后反派】。\n"
                         f"- 规则背景：{rs_label}{era_part}\n"
                         f"{random_seed_line}"
                         f"- {pref_clause}"
@@ -2669,6 +2686,8 @@ async def _run_prequel_background(
                         except Exception:
                             pass
                 recent_conflicts: list[str] = []
+                recent_openings: list[str] = []
+                recent_antagonists: list[str] = []
                 try:
                     hist_snap = read_structured_history(
                         campaign_mgr.history_file,
@@ -2676,13 +2695,16 @@ async def _run_prequel_background(
                         exclude_campaign_id=campaign_id,
                         compact=True,
                     )
-                    recent_conflicts = [
-                        str(c).strip()
-                        for c in (hist_snap.get("avoid_dimensions", {}).get("recent_conflicts") or [])
-                        if str(c).strip()
+                    av = hist_snap.get("avoid_dimensions", {})
+                    recent_conflicts = [str(c).strip() for c in (av.get("recent_conflicts") or []) if str(c).strip()][-3:]
+                    recent_openings = [str(c).strip() for c in (av.get("recent_opening_hooks") or []) if str(c).strip()][-3:]
+                    recent_antagonists = [
+                        str(c).strip() for c in (av.get("recent_antagonist_patterns") or []) if str(c).strip()
                     ][-3:]
                 except Exception:
                     recent_conflicts = []
+                    recent_openings = []
+                    recent_antagonists = []
 
                 contrast_parts: list[str] = []
                 if bait_draft:
@@ -2692,13 +2714,25 @@ async def _run_prequel_background(
                     contrast_parts.append(
                         "近期已用过的矛盾骨架：" + "；".join(f"「{c}」" for c in recent_conflicts)
                     )
+                if recent_openings:
+                    contrast_parts.append(
+                        "近期已用过的开局切入方式：" + "；".join(f"「{c}」" for c in recent_openings)
+                    )
+                if recent_antagonists:
+                    contrast_parts.append(
+                        "近期已用过的黑手/善恶格局：" + "；".join(f"「{c}」" for c in recent_antagonists)
+                    )
                 if contrast_parts:
                     contrast_block = "\n".join(f"- {p}" for p in contrast_parts)
+                    pivot_break_rule = (
+                        "并且务必**至少抛弃掉上述默认初稿里的「调查切入方式」或「是否存在蓄意黑手/反派」之一（亦可两者同时打破）**，"
+                    )
                     if pre_drawn_sparks:
                         prequel_prompt += (
                             "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
                             f"{contrast_block}\n"
                             "请改以本次系统预抽的【奇思脑洞盲盒】种子为真正的第一起点，先挑定 1 枚核心机制与反转最惊艳的种子并严守「剥壳不剥核」深度保留其核心法则与反转结构，"
+                            f"{pivot_break_rule}"
                             "再在脑中构思 2 种与上述反面参照截然不同、且严格贴合所选世界观与因果逻辑自洽的转译落地方式（无需为被淘汰方案调用工具），"
                             "择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
                         )
@@ -2706,7 +2740,7 @@ async def _run_prequel_background(
                         prequel_prompt += (
                             "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
                             f"{contrast_block}\n"
-                            "请尽可能发散构思，大胆探索与上述参照截然不同的底层异常机制、人际关系格局与叙事切入视角；"
+                            f"请尽可能发散构思，大胆探索与上述参照截然不同的底层异常机制与人际关系格局，{pivot_break_rule}"
                             "同时务必确保每一个设定、角色动机与因果链条都严格贴合所选世界观并具备严密逻辑自洽。"
                             "先在脑中另拟 2 个全新雏形（无需为被淘汰方案调用工具），从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
                         )

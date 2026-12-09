@@ -2358,9 +2358,11 @@ def append_play_history(
     setting_type: str = "",
     anomaly_type: str = "",
     conflict_structure: str = "",
+    opening_hook: str = "",
+    antagonist_pattern: str = "",
     spark_titles: list[str] | None = None,
 ) -> dict[str, Any]:
-    """开局或结团后，往全局历史记录追加一行摘要及结构化四维标签（区域/年代/行业舞台/异常机制/矛盾骨架，以及可选采纳的科幻点子原题），供未来开团负向避重。"""
+    """开局或结团后，往全局历史记录追加一行摘要及结构化避重标签（区域/年代/舞台类型/异常机制/矛盾骨架/开局切入方式/是否存在蓄意黑手格局，以及可选采纳的灵感原题），供未来开团负向避重。"""
     drawn = _db().get_kv("scifi_sparks_used")
     merged_sparks = list(spark_titles or [])
     if isinstance(drawn, dict):
@@ -2371,6 +2373,8 @@ def append_play_history(
     mod_key = str(_db().get_meta().get("sourceModuleKey") or "").strip()
     if mod_key and mod_key not in merged_sparks:
         merged_sparks.append(mod_key)
+    gap_kv = _db().get_kv("prequel_time_gap")
+    time_gap_tier = str(gap_kv.get("tier") or "").strip() if isinstance(gap_kv, dict) else ""
     return append_structured_history(
         _hfile(),
         summary_line=summary_line,
@@ -2379,6 +2383,9 @@ def append_play_history(
         setting_type=setting_type,
         anomaly_type=anomaly_type,
         conflict_structure=conflict_structure,
+        opening_hook=opening_hook,
+        antagonist_pattern=antagonist_pattern,
+        time_gap_tier=time_gap_tier,
         spark_titles=merged_sparks,
         campaign_id=_cdir().name,
     )

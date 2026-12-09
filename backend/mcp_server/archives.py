@@ -1862,11 +1862,24 @@ def read_structured_history(
         ),
         "recent_anomalies": _dedup_keep_order([r["anomalyType"] for r in recent if r.get("anomalyType")]),
         "recent_conflicts": _dedup_keep_order([r["conflictStructure"] for r in recent if r.get("conflictStructure")]),
+        "recent_opening_hooks": _dedup_keep_order([r["openingHook"] for r in recent if r.get("openingHook")]),
+        "recent_antagonist_patterns": _dedup_keep_order(
+            [r["antagonistPattern"] for r in recent if r.get("antagonistPattern")]
+        ),
+        "recent_time_gap_tiers": [str(r.get("timeGapTier") or "").strip() for r in recent if r.get("timeGapTier")],
         "used_spark_titles": _dedup_keep_order([t for r in records for t in (r.get("sparkTitles") or []) if t]),
     }
 
     if compact:
-        _tag_keys = ("region", "decade", "settingType", "anomalyType", "conflictStructure")
+        _tag_keys = (
+            "region",
+            "decade",
+            "settingType",
+            "anomalyType",
+            "conflictStructure",
+            "openingHook",
+            "antagonistPattern",
+        )
         tagged_summaries = {
             str(r.get("summary") or "").strip()
             for r in records
@@ -1917,6 +1930,9 @@ def append_structured_history(
     conflict_structure: str = "",
     spark_titles: list[str] | None = None,
     campaign_id: str = "",
+    opening_hook: str = "",
+    antagonist_pattern: str = "",
+    time_gap_tier: str = "",
 ) -> dict[str, Any]:
     history_file.parent.mkdir(parents=True, exist_ok=True)
     clean_line = summary_line.strip().replace("\n", " ")
@@ -1942,11 +1958,91 @@ def append_structured_history(
         "settingType": setting_type.strip(),
         "anomalyType": anomaly_type.strip(),
         "conflictStructure": conflict_structure.strip(),
+        "openingHook": opening_hook.strip(),
+        "antagonistPattern": antagonist_pattern.strip(),
+        "timeGapTier": time_gap_tier.strip(),
         "sparkTitles": [str(t).strip() for t in (spark_titles or []) if str(t).strip()],
     }
     records.append(entry)
     json_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"appended": True, "line": clean_line, "record": entry}
+
+
+def sample_prequel_time_gap(
+    history_file: Path,
+    exclude_campaign_id: str = "",
+) -> dict[str, Any]:
+    """Randomly sample a natural prequel-to-opening time gap (immediate -> weeks later),
+    avoiding repeating the immediately previous campaign's tier."""
+    hist = read_structured_history(
+        history_file,
+        max_recent=4,
+        exclude_campaign_id=exclude_campaign_id,
+        compact=False,
+    )
+    recent_tiers = hist.get("avoid_dimensions", {}).get("recent_time_gap_tiers") or []
+    last_tier = str(recent_tiers[-1]).strip() if recent_tiers else ""
+
+    specs = [
+        ("immediate", 0.25),
+        ("overnight", 0.30),
+        ("days", 0.30),
+        ("weeks", 0.15),
+    ]
+    eligible = [(t, w) for t, w in specs if t != last_tier] or specs
+    tiers = [t for t, _ in eligible]
+    weights = [w for _, w in eligible]
+    chosen = random.choices(tiers, weights=weights, k=1)[0]
+
+    if chosen == "immediate":
+        mins = random.choice([5, 10, 15])
+        return {
+            "tier": "immediate",
+            "label": "即时接入",
+            "exactHint": f"约 {mins} 分钟内（前传尾声刚落定）",
+            "instruction": (
+                f"本局前传与调查员登场的时间差为【即时 · {mins} 分钟内】："
+                "前传推演完成后，直接让调查员紧接最后一拍的余波或现状切入。"
+            ),
+        }
+    if chosen == "overnight":
+        hours = random.randint(8, 20)
+        return {
+            "tier": "overnight",
+            "label": "半日/隔夜后",
+            "exactHint": f"约 {hours} 小时后（半日/隔夜）",
+            "instruction": (
+                f"本局前传与调查员登场的时间差为【约 {hours} 小时后（半日/隔夜）】："
+                f"请先完成前传起因推演，再将时间线客观推进约 {hours} 小时并补做一拍善后/散场结算"
+                "（让当事方各自回到日常、遮掩痕迹或转入暗处推进下一步），"
+                "最终以推进后的时间点与次日/半日后的现场状态作为 `kp_memo` 和 `update_campaign_meta` 的正式开局。"
+            ),
+        }
+    if chosen == "days":
+        days = random.randint(2, 5)
+        return {
+            "tier": "days",
+            "label": "数日后",
+            "exactHint": f"约 {days} 天后",
+            "instruction": (
+                f"本局前传与调查员登场的时间差为【约 {days} 天后】："
+                f"请先完成前传起因推演，再将时间线客观推进 {days} 天并补做一拍冷却与善后结算"
+                "（当事方早已各自散回常态生活、压下表层动静或处理完首批痕迹，现场表面回归平静、只留细微违和与滞后传闻），"
+                "最终以 {days} 天后的真实世界状态作为 `kp_memo` 和 `update_campaign_meta` 的正式开局。".format(days=days)
+            ),
+        }
+    weeks = random.randint(1, 3)
+    return {
+        "tier": "weeks",
+        "label": "数周后",
+        "exactHint": f"约 {weeks} 周后",
+        "instruction": (
+            f"本局前传与调查员登场的时间差为【约 {weeks} 周后】："
+            f"请先完成前传起因推演，再将时间线客观推进约 {weeks} 周并补做一拍沉淀结算"
+            "（当年风波已看似平息或被掩盖成旧事，当事方各安其位，直至迟来的次生异常、外围线索或委托把调查员引向此处），"
+            "最终以沉淀后的时间点与世界现状作为 `kp_memo` 和 `update_campaign_meta` 的正式开局。"
+        ),
+    }
 
 
 def pick_random_region_avoiding_recent(history_file: Path) -> str:

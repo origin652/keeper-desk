@@ -239,6 +239,12 @@ export function App() {
   const menuRef = useRef<HTMLDivElement>(null)
   const actMenuRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<CampaignWsHandle | null>(null)
+  const swipeTouchRef = useRef<{
+    x: number
+    y: number
+    time: number
+    ignored: boolean
+  } | null>(null)
 
   const visibleCampaigns = showDemoCampaigns
     ? [...campaigns, ...DEMO_CAMPAIGNS]
@@ -2255,8 +2261,85 @@ export function App() {
     )
   }
 
+  const handleMobileTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (typeof window === 'undefined' || window.innerWidth >= 900) {
+      swipeTouchRef.current = null
+      return
+    }
+    if (e.touches.length !== 1) {
+      swipeTouchRef.current = null
+      return
+    }
+    const target = e.target as HTMLElement | null
+    const selectedText = window.getSelection()?.toString()?.trim() ?? ''
+    let ignored = Boolean(selectedText)
+    if (!ignored && target) {
+      if (
+        target.closest(
+          '.modal-backdrop, .selection-popover, .map-canvas-viewport, .map-canvas, .map-board, input, textarea, select, [contenteditable="true"]'
+        )
+      ) {
+        ignored = true
+      } else {
+        // Skip elements that genuinely scroll horizontally (e.g. topbar buttons, wide tables, code blocks)
+        let cur: HTMLElement | null = target
+        while (cur && cur !== e.currentTarget) {
+          if (cur.scrollWidth > cur.clientWidth + 6) {
+            const ovx = window.getComputedStyle(cur).overflowX
+            if (ovx === 'auto' || ovx === 'scroll') {
+              ignored = true
+              break
+            }
+          }
+          cur = cur.parentElement
+        }
+      }
+    }
+    const t = e.touches[0]
+    swipeTouchRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), ignored }
+  }, [])
+
+  const handleMobileTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = swipeTouchRef.current
+      swipeTouchRef.current = null
+      if (!start || start.ignored || e.changedTouches.length !== 1) return
+      if (typeof window === 'undefined' || window.innerWidth >= 900) return
+      // Re-check if user just created a text selection during the touch
+      if (window.getSelection()?.toString()?.trim()) return
+
+      const t = e.changedTouches[0]
+      const dx = t.clientX - start.x
+      const dy = t.clientY - start.y
+      const elapsed = Date.now() - start.time
+
+      if (elapsed > 750 || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.65) {
+        return
+      }
+
+      if (!sidebarCollapsed) {
+        if (dx < 0) setSidebarCollapsed(true)
+        return
+      }
+      if (auxOpen) {
+        if (dx > 0) setAuxOpen(false)
+        return
+      }
+      if (dx > 0) {
+        setSidebarCollapsed(false)
+      } else {
+        setAuxOpen(true)
+      }
+    },
+    [sidebarCollapsed, auxOpen]
+  )
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onTouchStart={handleMobileTouchStart}
+      onTouchEnd={handleMobileTouchEnd}
+    >
       {(!sidebarCollapsed || auxOpen) && (
         <div
           className="mobile-sheet-backdrop"

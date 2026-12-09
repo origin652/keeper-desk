@@ -8,6 +8,7 @@ Keeper Desk 提供**开箱即用的桌面端安装包**（推荐）与**本地�
 
 - **Windows (x64)**：下载 `Keeper Desk_x.x.x_x64-setup.exe`（NSIS 安装包）或 `.msi` 安装包，双击安装后即可直接从开始菜单启动。
 - **macOS (Apple Silicon)**：下载 `.dmg` 镜像，拖入「应用程序」文件夹后打开。
+- **Android 远程客户端（可选）**：下载 `KeeperDesk-Android.apk` 安装到手机，通过自托管 Cloudflare 端到端加密中继直连家中电脑续玩（采用固定发布密钥签名，后续版本可直接覆盖安装，无需卸载重配）。配置方法见 [云同步与手机远程游玩](/guide/cloud-sync)。
 
 ::: info 单实例保护
 桌面端内置了单实例保护：当 Keeper Desk 已经在运行时再次双击图标，系统会自动唤起并聚焦已有窗口，不会重复启动多个后端实例导致端口或存档冲突。

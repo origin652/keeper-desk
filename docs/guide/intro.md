@@ -16,12 +16,12 @@
 
 | 模块 | 职责与实现 |
 | :--- | :--- |
-| **桌面外壳（Tauri v2）** | 轻量原生窗口 + 单实例防多开，自动托管本地 `keeper-backend` 进程 |
+| **桌面外壳（Tauri v2）** | 轻量原生窗口 + 单实例防多开 + 深浅色自适应图标与标题栏主题，自动托管本地 `keeper-backend` 进程 |
 | **规则与存档内核（FastAPI + SQLite）** | 本地真随机 CoC 7e 规则引擎、明暗双仓状态机、全流程单真值忙碌锁、WebSocket 实时推流与防作弊撤回 |
 | **声明式规则包引擎（Ruleset Engine）** | 支持导入自定义 `.zip` 扩展规则包（身份/技能/衍生公式/特质与能力槽/模块化构筑器/多路线引导），内置 SQLite FTS5 知识库与白名单 MediaWiki 检索 |
 | **进程内 Streamable HTTP MCP** | `coc7-keeper-mcp`（KP 规则、地图、规则书查询与暗仓工具）与 `coc7-npc-memory`（角色专属自存记忆库），毫秒级响应 |
 | **官方 ACP 驱动层** | 调用本机或 WSL2 中已安装的官方 `agy acp`（含子进程异常退出即时检测），绝不读取、保存或提取你的登录凭证 |
-| **端到端加密云同步（可选）** | 基于自部署 Cloudflare Workers + R2，使用 `KD1-...` 密钥在本地执行 AES-256-GCM 加密与三方自动合并 |
+| **端到端加密云同步与远程中继（可选）** | 基于自部署 Cloudflare Workers + R2 + SQLite Durable Object（`RelayHub`），使用 `KD1-...` 密钥在本地执行 AES-256-GCM 加密，同时支持多电脑增量同步与免内网穿透的 **Android APK / 手机 PWA 远程续玩** |
 
 ::: tip 下一步
 - 准备开玩？前往 [安装与启动](/guide/install) 下载桌面安装包或通过源码运行。

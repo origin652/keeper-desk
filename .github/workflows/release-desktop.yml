@@ -120,6 +120,7 @@ jobs:
             - 📖 **在线入门指南**：https://origin652.github.io/keeper-desk/
             - 🪟 **Windows (x64)**：下载 `*-setup.exe`（推荐）或 `.msi` 安装包
             - 🍎 **macOS (Apple Silicon)**：下载 `.dmg` 镜像并拖入应用程序
+            - 📱 **Android (远程联机客户端)**：下载 `KeeperDesk-Android.apk`（固定发布密钥签名，支持覆盖升级），配合电脑端 Cloudflare 端到端加密中继随时手机续玩
 
             > 所有安装包均由 GitHub Actions 从公开源码自动构建，可对照 `SHA256SUMS.txt` 校验完整性。
           files: all-assets/*

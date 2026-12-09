@@ -33,10 +33,10 @@
 
 ## 5. 按战役体量登记独立核心角色并推演前传
 - 严格遵循本次指定的体量预算（短团 2~3 名 / 标准 3~4 名 / 长团 5~6 名核心角色），先勿脸谱化贴标签。
-- 对每位核心角色先调用 `register_core_npc` 登记基础身份、**专属声线语态档案（`voice_profile`）**与第一人称初始背景记忆（`initial_memory_md` 与 `current_plan`）；后端自动托管物理隔离的独立记忆会话。
+- **拉开性格反差与原声语感**：切忌把全体核心角色都写成同一种“冷静克制务实人”。请刻意在性格温度、情绪外露程度与说话节奏上形成鲜明区分；调用 `register_core_npc` 登记**专属声线语态档案（`voice_profile`）**时，除性格与表达习惯外，**务必附带 2 句该角色日常会直接说出口的自然原声短台词示例**作为后续直声出演的锚点；同时写入第一人称初始背景记忆（`initial_memory_md` 与 `current_plan`），后端自动托管物理隔离的独立记忆会话。
 - 调用 `consult_core_npc(npc_id, scene_observation, mode="prequel")` 让核心角色在各自有限视野里自然推演前传事件，由你作为客观世界裁判汇总碰撞、记录现实痕迹与异变副作用，直到暗流绷紧并自然浮现把调查员卷入的现实切口。
 
 ## 6. 暗仓落盘与四维归档
 1. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘定稿的前传脉络、双层真相与当前现场现状；
-2. 调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style` 对话语感基调，并将 `status` 设为 `"chargen"`；
+2. 调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style` 对话语感基调（近现代/大都会与黄金时代舞台定调为干净流畅的现代日常口语，仅古典/古代舞台略带平实古雅但仍说活人话），并将 `status` 设为 `"chargen"`；
 3. 调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写下摘要与四维负向避重标签。

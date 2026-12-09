@@ -429,6 +429,7 @@ async def _make_event_cb(campaign_id: str):
 
 
 async def _ensure_campaign_session(campaign_id: str):
+    campaign_mgr.sync_workspace_skill(campaign_id)
     db = campaign_mgr.get_db(campaign_id)
     meta = db.get_meta()
     saved_sid = meta.get("acpSessionId")
@@ -444,6 +445,17 @@ async def _ensure_campaign_session(campaign_id: str):
     return handle
 
 
+_LEGACY_PINK_ELEPHANT_RE = re.compile(
+    r"[，,；;。]?\s*(?:绝不|严禁|避开|切忌)[^，,；;。]*(?:评书腔|茶馆|说书腔|戏腔|古语|油滑客套)[^，,；;。]*",
+)
+
+
+def _sanitize_legacy_voice_text(text: str) -> str:
+    """Strip legacy negative pink-elephant phrases from older saves' dialogueStyle / voice_profile."""
+    cleaned = _LEGACY_PINK_ELEPHANT_RE.sub("", str(text or "")).strip(" ，,；;。")
+    return cleaned or str(text or "").strip()
+
+
 def _build_style_anchor(
     meta: dict[str, Any],
     player_turns: int = 0,
@@ -454,11 +466,11 @@ def _build_style_anchor(
     era = str(meta.get("era") or "").strip()
     loc = str(meta.get("location") or "").strip()
     stage = " · ".join(p for p in (era, loc) if p) or "当前时代与地点"
-    custom = str(meta.get("dialogueStyle") or "").strip()
+    custom = _sanitize_legacy_voice_text(str(meta.get("dialogueStyle") or "").strip())
     if custom:
-        tone_hint = f"本局语感基调（KP 开局定调）：{custom}"
+        tone_hint = f"本局语感基调：{custom}"
     else:
-        tone_hint = f"本局舞台：{stage}，请严格贴合当地年代与人物身份的真实口语发声，避开不合该地域/时代的方言俗语、跨年代词或网文套话"
+        tone_hint = f"本局舞台：{stage}，人物对白使用干净流畅、贴合该时代与身份的现代自然口语（如同自然地道的影视中文字幕口语；仅古典/古代舞台略带平实古雅但仍说自然活人话）"
     extra_clauses: list[str] = []
     if str(meta.get("campaignScope") or "standard") == "short" and player_turns >= 45:
         extra_clauses.append(
@@ -492,7 +504,8 @@ def _build_style_anchor(
     extra_str = (" " + " ".join(extra_clauses)) if extra_clauses else ""
     return (
         f"[隐性执业锚点 · 勿向玩家提及：{tone_hint}。"
-        "1) 去 AI 报告体与人物语感：叙述正文一律用自然段落白描，即使做化验/医学/线索分析也严禁使用 `- ` 项目符号清单与满屏 `**加粗划重点**`，避开反复套用“并不是 A，而是 B”与“摘眼镜揉眉心/嘴角扯动苦笑/低声叹气/顿了顿没把话说满”等 AI 套牌；全体人物严格按本局语感与各自的 `voice_profile` 说话，避开评书茶馆套话或一次打包背诵四要素；"
+        "1) 旁白白描 vs 人物直声鲜活：KP 旁白保持平实冷静的自然段落白描（禁用 `- ` 项目符号清单与满屏 `**加粗**`，避开“并不是 A，而是 B”与“摘眼镜揉眉心/嘴角扯动苦笑/低声叹气”等套牌）；"
+        "但**人物性格与台词切忌全员压成统一的“冷静克制腔”**——调用 `consult_core_npc` 拿到角色用自己原声说出的台词后，调用 `emit_npc_speech` 时须**尽量原样保留其真实语气、脾气、停顿与口语习惯**（仅在出现世界观穿帮词或越界剧透时做极轻微调），严禁把角色原话改写成 KP 统一的书面腔或塞进全局情报播报；除古典/古代舞台外，人物一律说干净自然的现代日常口语，避免陈旧白话腔；"
         "2) 严禁复读与凑字尾段，同时赋予在场角色真实能动性：未变化的静态姿态或环境道具说过一次即可，严禁借同行配角把已说过的旧判断换词复读当每轮总结；严禁替未咨询的在场核心角色代写“某某没有先搭腔/安静坐在身侧把说话工夫留给你”这类被动闭嘴旁白——在场核心角色要不要开口由其自身意志与尾拍决定；遇方案受挫、新状况落地、转场空档或事务落入其专业/职权范围时，即使玩家未点名，也应主动唤醒最相关的 1 位在场角色（或让专业配角按常识自治），自然开口给出本行判断、推进分内杂务、提议下一步，或在真正触及其性格底线、紧迫私事或利益分歧时直言反对、提出分头甚至先行去办（分寸须严格贴合该角色真实立场与信任度，严禁为制造冲突而让所有人动辄硬唱反调或赌气单飞，且绝不替玩家做决定或列选项菜单）；纯面对面交谈回合若 `emit_npc_speech`（含 `kp_cue`）已完整演完，KP 正文可直接留空或只写极简 1 句，严禁每轮末尾硬接“窗外雨声+对方静静等你回话”的模板收尾；"
         "3) 积极交骰与规则准确：每轮判断玩家行动是否涉及观察细查、有防备/利益牵扯的社交交涉、体能潜行、专业分析或格斗风险——有不确定性就先停在结果前调 request_player_roll（好扮演给奖励骰而非免检定；常规主动技能保持 allow_push=True，仅战斗/幸运/SC/纯瞬时回忆才关；宣布孤注一掷必传 kind='push_confirm'）；"
         "4) 严守真相底座：严格忠于 `truth_archive`，未细写处按底层法则合理外推并立刻 `update_kp_memo` 锁定，前后绝不吃书。"
@@ -725,17 +738,17 @@ def _format_reaction_beat_prompt(winner: dict[str, Any], beat_index: int = 1, pr
 
     intent_lines: list[str] = []
     if speak:
-        intent_lines.append(f"- 主动开口意图：{speak}")
+        intent_lines.append(f"- 角色原声台词：{speak}")
     if act:
         intent_lines.append(f"- 自主行动意图：{act}")
-    voice_hint = f"（声线特征：{voice}）" if voice else ""
+    voice_hint = f"（声线特征：{_sanitize_legacy_voice_text(voice)}）" if voice else ""
 
     if pre_roll:
         return (
             f"\n\n[在场核心角色即时反应 · 系统已完成独立咨询，本轮请勿重复对 `{nid}` 调用 `consult_core_npc`]\n"
             f"刚才检定结果刚落地，在场的【{name}（{nid}，{role}）】{voice_hint} 按自身意志决定即时介入（紧急度 {urgency}/5）：\n"
             + "\n".join(intent_lines)
-            + "\n请在本轮结算叙述中顺势把他的反应演出来：若有开口意图，用贴合本局语感与他个人声线的自然口语调用 `emit_npc_speech`；"
+            + "\n请在本轮结算叙述中顺势把他的反应演出来：若有角色原声台词，调用 `emit_npc_speech` 时**尽量直接保留其原话语气与措辞**（仅在有世界观穿帮词或越界剧透时做极轻微调，切勿洗成 KP 书面腔或塞进额外情报）；"
             "若有自主行动意图，客观结算后果（若其决定离场/分头则顺手调 `set_scene_presence`），绝不替玩家做决定。"
         )
 
@@ -745,9 +758,9 @@ def _format_reaction_beat_prompt(winner: dict[str, Any], beat_index: int = 1, pr
         f"上一幕刚落，在场的【{name}（{nid}，{role}）】{voice_hint} 按自身真实立场与意志主动介入（紧急度 {urgency}/5）：\n"
         + "\n".join(intent_lines)
         + "\n演出要求：\n"
-        "1. 若有开口意图，直接由你写成贴合本局语感与该角色 `voice_profile` 的自然口语调用 `emit_npc_speech`；\n"
+        "1. 若有角色原声台词，调用 `emit_npc_speech` 时**尽量直接保留该角色的原话与性格棱角**（仅修正世界观穿帮词或越界信息，严禁重写成 KP 统一腔调或替他补写情报播报）；\n"
         "2. 若有自主行动意图（可与开口并行），用极简客观白描结算其动作后果（如涉及对抗按 CoC 7e 规则裁定；若其离开现场/分头行动，务必同步调用 `set_scene_presence`）；\n"
-        "3. 严禁复述上一拍刚写过的环境或对话，简短有力接完这一拍即可，把最终应对权 100% 留给玩家。"
+        "3. 严禁复述上一拍刚写过的环境或对话，把最终应对权 100% 留给玩家。"
     )
 
 
@@ -771,13 +784,13 @@ async def _query_single_npc_bid(
 
     meta = db.get_meta()
     time_label = str(meta.get("inGameTime", "当前"))
-    custom_style = str(meta.get("dialogueStyle") or "").strip()
+    custom_style = _sanitize_legacy_voice_text(str(meta.get("dialogueStyle") or "").strip())
     style_line = (
         f"本局语感基调：{custom_style}"
         if custom_style
-        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}"
+        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}（使用干净自然的现代日常口语，仅古典/古代舞台略带平实古雅但仍说活人话）"
     )
-    voice_profile = str(npc.get("voice_profile") or "").strip()
+    voice_profile = _sanitize_legacy_voice_text(str(npc.get("voice_profile") or "").strip())
     voice_line = f"你的个人性格与表达特征：{voice_profile}" if voice_profile else ""
     prompt_parts: list[str] = []
 
@@ -822,7 +835,7 @@ async def _query_single_npc_bid(
         f"{public_slice}\n\n"
         "你正与调查员同在一室/同行办事，不是局外花瓶。请严格按你的真实性格、立场、记忆与当前盘算判断此刻要不要主动介入（严禁为制造冲突而刻意叛逆，也严禁复读你先前说过的旧话）：\n"
         "- 当眼前对话或事态涉及你的职权、专业、疑点、切身盘算，或你听出了值得追问/补充/提醒/反驳/顺手推进之处时，请自然地输出单行 JSON 介入（开口与行动互不互斥，可只说、可只做、也可边说边做）：\n"
-        '  {"urgency": 1~5, "speak": "你打算说出口的核心意思（不开口则留空字符串）", "act": "你打算亲自执行的动作/推进分内杂务/分头离场/出手干预（无动作则留空字符串）"}\n'
+        '  {"urgency": 1~5, "speak": "你此时直接对在场人说出口的第一人称原声台词（带着你的真实脾气、情绪与自然现代口语，KP 将尽量原样呈现；不开口则留空字符串）", "act": "你打算亲自执行的动作/推进分内杂务/分头离场/出手干预（无动作则留空字符串）"}\n'
         "  （urgency 标尺：1~2=自然接话/顺口追问/小动作，3=明确建言/专业排查/直指疑点，4=强烈反对/急务分头/立刻动手，5=触及核心底线或紧急危局必须当场打断）\n"
         "- 仅当眼前纯属琐碎寒暄、确实没什么可补充、或按你的性格此刻刻意保持沉默观察更合适时，回复 `PASS`。"
         f"{high_bar_note}"
@@ -5058,13 +5071,13 @@ async def internal_npc_consult(req: NpcConsultReq):
 
     meta = db.get_meta()
     time_label = str(meta.get("inGameTime", "当前"))
-    custom_style = str(meta.get("dialogueStyle") or "").strip()
+    custom_style = _sanitize_legacy_voice_text(str(meta.get("dialogueStyle") or "").strip())
     style_line = (
         f"本局语感基调：{custom_style}"
         if custom_style
-        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}（思考与表达严格贴合你所处的地域、年代与身份，避开跨地域/跨年代俗语和网文套话）"
+        else f"本局舞台：{meta.get('era', '')} · {meta.get('location', '')}（使用干净流畅的现代日常口语，仅古典/古代舞台略带平实古雅但仍说自然活人话）"
     )
-    voice_profile = str(npc.get("voice_profile") or "").strip()
+    voice_profile = _sanitize_legacy_voice_text(str(npc.get("voice_profile") or "").strip())
     voice_line = f"你的个人性格与表达特征：{voice_profile}" if voice_profile else ""
     prompt_parts: list[str] = []
 
@@ -5087,12 +5100,13 @@ async def internal_npc_consult(req: NpcConsultReq):
             + "\n"
             "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
             "若需核对你自己包里或亲眼过目的文件原件，可调用 `read_my_documents`；若对方提起超过最近 8 轮之外的更早旧话头，可调用 `search_my_past_turns` 按关键词检索自己 2~3 轮过往记录。\n"
-            "回复方式（角色真实直觉 · 脑口分离 · 有主见的活人）：\n"
-            "- 不要写编号提纲或长篇利弊报告，也不要用评书/茶馆套话或网文腔；用两三句克制、贴合你身份与教养的简短意念告诉守秘人：你此刻的真实情绪与盘算、打算怎么回应或主动开口说什么、以及你自己接下来要做什么动作；\n"
+            "回复方式（直声出演 · 鲜明性格 · 活人口语）：\n"
+            "- **直接用你自己的原声开口**：对话模式下，你写出的台词（用「」标出）会被守秘人尽量原样直接呈给调查员！请充分展现你独有的脾气、情绪起伏、口语节奏与关注焦点（可以急躁、毒舌、嘴硬、吐槽、紧张结巴、直率热心或慢热审慎，完全忠于你的真实人设，不必刻意端着冷静体面）；\n"
+            "- **干净自然口语，拒绝陈旧古腔与公文汇报**：除明确的古代/古典背景外，一律使用现代日常生活里的自然口语（如同自然流畅的影视中文字幕口语），拒绝文绉绉或过时的旧白话词句；也不把所有线索打包成工整的战报通稿，按活人真实说话的零碎感与个人偏重自然表达；\n"
             "- 展现真实主观能动性（但守住人物分寸）：你不是被动受审的答录机，也不是等调查员发号施令的跟班。带着你的职业判断、职权范围与个人日程在场——遇局势受挫、新状况或分内事务时，可主动提专业思路、反问试探、顺手办妥自己职权内的杂务；若调查员的做法触及你的底线、利益冲突或你另有紧迫要事，也可直言反对、提议分头，甚至在情势紧迫或确信自身判断时按自己的主意先行一步（是否配合或反驳完全根植于你真实的性格、利害与信任度，切忌为冲突而无端唱反调或刻意叛逆）；\n"
             "- 个人行动倒计时（闹钟）：当你定下明确的时间表、等待底线或分头约定（例如“若 45 分钟后没眉目我就先去某处”或“一小时后查完回旅店汇合”）时，可调用 `set_my_alarm(after_minutes, intention, urgency)` 挂上倒计时（克制使用，仅在真有明确计划时设定；计划作废时用 `cancel_my_alarm` 取消）；\n"
-            "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的体面与谨慎只放出一截信息，不要一口气把日期、地点、细节、原因工整打包全交代；\n"
-            "- 已经说过的提醒或未发生变化的静态姿势（比如一直插在口袋里的手）不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
+            "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的防备与脾气只放出一截信息；\n"
+            "- 已经说过的提醒或未发生变化的静态姿势不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
             "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
             f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
             f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
@@ -5126,8 +5140,10 @@ async def internal_npc_consult(req: NpcConsultReq):
     else:
         prompt_parts.append(
             f"【当前现场你客观看到/听到的情况 · {time_label}】\n{req.scene_observation}\n"
-            f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）"
-            "请跳过编号报告与戏腔套话，用两三句贴合你身份与教养的简短直觉告诉守秘人：你此刻的真实判断与情绪、打算主动说什么/反问什么或只回哪一点（若有隐瞒则守住底线，不一次打包全盘托出）、以及你自己此刻要做什么动作——若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
+            f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）\n"
+            "请跳过编号报告与陈旧古腔，用自然流畅的日常口语**直接写出你要说出口的第一人称原声台词**（用「」括起，守秘人会尽量原样呈给调查员），再附一句此刻的真实内心盘算或动作："
+            "充分展现你鲜明的性格脾气、情绪起伏与个人视角（不必强装冷静克制，也不必一口气把所有情况工整打包播报）；"
+            "若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
         )
 
     raw_reply, npc_used = await acp_mgr.prompt_npc_session(

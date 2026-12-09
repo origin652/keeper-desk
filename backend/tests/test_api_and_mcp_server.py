@@ -3198,6 +3198,23 @@ def test_single_pool_spark_rotation_and_full_plot_extraction():
     assert "Critics praised" not in extracted
 
 
+def test_direct_voice_anchor_sanitizes_legacy_pink_elephant_phrases(tmp_path: Path):
+    from app import main as app_main
+
+    raw_legacy = "大都会日常口语，语速利落，绝不串出评书腔、茶馆套话或油滑客套。"
+    cleaned = app_main._sanitize_legacy_voice_text(raw_legacy)
+    assert "大都会日常口语" in cleaned
+    assert "评书腔" not in cleaned
+    assert "茶馆" not in cleaned
+
+    anchor = app_main._build_style_anchor({"era": "1920s", "location": "港城", "dialogueStyle": raw_legacy})
+    assert "尽量原样保留" in anchor
+    assert "评书腔" not in anchor
+    assert "茶馆" not in anchor
+    assert "您耳朵倒尖" not in anchor
+
+
+
 
 
 

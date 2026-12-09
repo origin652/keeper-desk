@@ -67,6 +67,17 @@ class CampaignManager:
             raise FileNotFoundError(f"Campaign not found: {campaign_id}")
         return CampaignDB(cdir)
 
+    def sync_workspace_skill(self, campaign_id: str) -> None:
+        """Keep an existing campaign's `.agents` skill files synced with the latest bundled templates."""
+        if not self.skill_src.exists():
+            return
+        try:
+            cdir = self.campaign_dir(campaign_id)
+            if cdir.is_dir():
+                shutil.copytree(self.skill_src, cdir / ".agents", dirs_exist_ok=True)
+        except Exception:
+            pass
+
     def create_campaign(
         self,
         preference: str = "",

@@ -289,6 +289,28 @@ export function App() {
     if (typeof tauriInvoke === 'function') {
       void tauriInvoke('set_app_theme', { theme }).catch(() => {})
     }
+    const statusBar = (
+      window as unknown as {
+        Capacitor?: {
+          isNativePlatform?: () => boolean
+          Plugins?: {
+            StatusBar?: {
+              setOverlaysWebView?: (opts: { overlay: boolean }) => Promise<void>
+              setStyle?: (opts: { style: 'DARK' | 'LIGHT' }) => Promise<void>
+              setBackgroundColor?: (opts: { color: string }) => Promise<void>
+            }
+          }
+        }
+      }
+    ).Capacitor
+    if (statusBar?.isNativePlatform?.() && statusBar.Plugins?.StatusBar) {
+      const sb = statusBar.Plugins.StatusBar
+      void sb.setOverlaysWebView?.({ overlay: false }).catch(() => {})
+      void sb.setStyle?.({ style: theme === 'light' ? 'LIGHT' : 'DARK' }).catch(() => {})
+      void sb
+        .setBackgroundColor?.({ color: theme === 'light' ? '#fcfcfd' : '#18191b' })
+        .catch(() => {})
+    }
   }, [theme])
 
   useEffect(() => {

@@ -7626,7 +7626,9 @@
   }
 
   .topbar-right {
-    gap: 4px;
+    flex-wrap: nowrap !important;
+    justify-content: flex-start !important;
+    gap: 5px;
     overflow-x: auto;
     max-width: 58vw;
     scrollbar-width: none;
@@ -7676,6 +7678,10 @@
     font-size: 16px !important;
   }
 
+  .composer-hint > span:last-child {
+    display: none;
+  }
+
   .modal-backdrop {
     align-items: flex-start;
     padding: max(56px, calc(env(safe-area-inset-top) + 28px)) 10px
@@ -7711,11 +7717,14 @@
   .selection-popover.mobile-dock {
     position: fixed;
     top: auto !important;
-    left: 50% !important;
+    left: 12px !important;
+    right: 12px !important;
     bottom: max(76px, calc(env(safe-area-inset-bottom) + 68px));
-    transform: translateX(-50%);
-    width: calc(100vw - 24px);
+    transform: none !important;
+    animation: none !important;
+    width: auto;
     max-width: 420px;
+    margin: 0 auto;
     padding: 10px 12px;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);

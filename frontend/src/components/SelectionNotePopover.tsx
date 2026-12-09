@@ -168,7 +168,7 @@ export function SelectionNotePopover({ onAddNote }: SelectionNotePopoverProps) {
   return (
     <div
       ref={popRef}
-      className={`selection-popover animate-entry ${sel.isMobile ? 'mobile-dock' : ''}`}
+      className={`selection-popover ${sel.isMobile ? 'mobile-dock' : 'animate-entry'}`}
       style={sel.isMobile ? undefined : { top: sel.top, left: sel.left }}
       onMouseDown={(e) => {
         e.stopPropagation()

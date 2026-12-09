@@ -913,58 +913,110 @@ export function CaseFileDrawer({
                 </div>
               )}
 
-              {selectedHandout.category === 'sketch' &&
-                (selectedHandout.svgMarkup ? (
-                  <div className="sketch-card-wrap">
-                    <div className="sketch-toolbar">
-                      <div className="sketch-mode-pills">
+              {selectedHandout.category === 'sketch' && (
+                <>
+                  {selectedHandout.svgMarkup ? (
+                    <div className="sketch-card-wrap">
+                      <div className="sketch-toolbar">
+                        <div className="sketch-mode-pills">
+                          <button
+                            className={`filter-chip ${sketchFitMode === 'fit' ? 'active' : ''}`}
+                            onClick={() => setSketchFitMode('fit')}
+                          >
+                            适应栏宽
+                          </button>
+                          <button
+                            className={`filter-chip ${sketchFitMode === 'scroll' ? 'active' : ''}`}
+                            onClick={() => setSketchFitMode('scroll')}
+                          >
+                            原尺寸横滚
+                          </button>
+                        </div>
                         <button
-                          className={`filter-chip ${sketchFitMode === 'fit' ? 'active' : ''}`}
-                          onClick={() => setSketchFitMode('fit')}
+                          className="icon-btn"
+                          style={{ width: 'auto', padding: '0 7px', fontSize: 11.5, gap: 4 }}
+                          onClick={() =>
+                            setZoomedSketch({
+                              title: selectedHandout.title,
+                              svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
+                            })
+                          }
                         >
-                          适应栏宽
-                        </button>
-                        <button
-                          className={`filter-chip ${sketchFitMode === 'scroll' ? 'active' : ''}`}
-                          onClick={() => setSketchFitMode('scroll')}
-                        >
-                          原尺寸横滚
+                          <Maximize2 size={12} />
+                          放大预览
                         </button>
                       </div>
-                      <button
-                        className="icon-btn"
-                        style={{ width: 'auto', padding: '0 7px', fontSize: 11.5, gap: 4 }}
-                        onClick={() =>
-                          setZoomedSketch({
-                            title: selectedHandout.title,
-                            svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
-                          })
-                        }
-                      >
-                        <Maximize2 size={12} />
-                        放大预览
-                      </button>
+                      <div
+                        className={`archival-paper sketch-svg-frame ${sketchFitMode}`}
+                        data-notable-source={selectedHandout.title}
+                        onClick={() => {
+                          if (sketchFitMode === 'fit') {
+                            setZoomedSketch({
+                              title: selectedHandout.title,
+                              svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
+                            })
+                          }
+                        }}
+                        title={sketchFitMode === 'fit' ? '点击可放大查看完整原图' : undefined}
+                        dangerouslySetInnerHTML={{
+                          __html: normalizeSvgMarkup(selectedHandout.svgMarkup),
+                        }}
+                      />
                     </div>
-                    <div
-                      className={`archival-paper sketch-svg-frame ${sketchFitMode}`}
+                  ) : selectedHandout.svgKey === 'signal_station_map' ? (
+                    <SignalStationSvg />
+                  ) : null}
+
+                  {((selectedHandout.paragraphs && selectedHandout.paragraphs.length > 0) ||
+                    (!selectedHandout.svgMarkup &&
+                      selectedHandout.svgKey !== 'signal_station_map')) && (
+                    <article
+                      className="archival-paper paper-doc"
                       data-notable-source={selectedHandout.title}
-                      onClick={() => {
-                        if (sketchFitMode === 'fit') {
-                          setZoomedSketch({
-                            title: selectedHandout.title,
-                            svg: normalizeSvgMarkup(selectedHandout.svgMarkup!),
-                          })
-                        }
-                      }}
-                      title={sketchFitMode === 'fit' ? '点击可放大查看完整原图' : undefined}
-                      dangerouslySetInnerHTML={{
-                        __html: normalizeSvgMarkup(selectedHandout.svgMarkup),
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <SignalStationSvg />
-                ))}
+                      style={selectedHandout.svgMarkup ? { marginTop: 10 } : undefined}
+                    >
+                      {selectedHandout.masthead && (
+                        <div className="paper-masthead">{selectedHandout.masthead}</div>
+                      )}
+                      <h3 className="paper-headline" style={{ fontSize: 15.5, marginBottom: 8 }}>
+                        {selectedHandout.title}
+                      </h3>
+                      {(selectedHandout.dateline || selectedHandout.byline || selectedHandout.sender) && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--paper-muted)',
+                            borderBottom: '1px solid var(--paper-rule)',
+                            paddingBottom: 6,
+                            marginBottom: 12,
+                          }}
+                        >
+                          {selectedHandout.dateline && <div>{selectedHandout.dateline}</div>}
+                          {(selectedHandout.byline || selectedHandout.sender) && (
+                            <div style={{ marginTop: 2 }}>
+                              {selectedHandout.byline || selectedHandout.sender}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div className="paper-body">
+                        <MarkdownContent
+                          content={
+                            selectedHandout.paragraphs && selectedHandout.paragraphs.length > 0
+                              ? formatHandoutParagraphs(selectedHandout.paragraphs)
+                              : selectedHandout.summary || '（此略图档案暂无正文文字）'
+                          }
+                        />
+                      </div>
+                      {selectedHandout.marginalia && (
+                        <div className="paper-marginalia">
+                          <MarkdownContent content={selectedHandout.marginalia} />
+                        </div>
+                      )}
+                    </article>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>

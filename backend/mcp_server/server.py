@@ -2346,7 +2346,7 @@ def read_kp_memo() -> dict[str, Any]:
 
 @mcp.tool()
 def read_play_history() -> dict[str, Any]:
-    """读取全局历史跑团精简避重标签（四维结构化标签及本机已有存档标题/时代，已省略冗长旧剧情摘要以防语境干扰），开新局创世前必读以主动避开重复的时空、行业、异变机制与矛盾骨架。"""
+    """读取全局历史跑团精简避重标签（仅保留年代、地点、舞台类型、异常机制与矛盾骨架等结构化标签，已隐去过往战役标题与冗长旧剧情以防命名与语境同质化），开新局创世前必读以主动避开重复结构。"""
     return read_structured_history(_hfile(), exclude_campaign_id=_cdir().name, compact=True)
 
 

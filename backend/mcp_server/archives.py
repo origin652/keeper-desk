@@ -1854,7 +1854,11 @@ def read_structured_history(
         "recent_decades": _dedup_keep_order([r["decade"] for r in recent if r.get("decade")]),
         "recent_settings": _dedup_keep_order(
             [r["settingType"] for r in recent if r.get("settingType")]
-            + [s["title"] for s in sibling_saves if s.get("title")]
+            + (
+                [s["location"] for s in sibling_saves if s.get("location")]
+                if compact
+                else [s["title"] for s in sibling_saves if s.get("title")]
+            )
         ),
         "recent_anomalies": _dedup_keep_order([r["anomalyType"] for r in recent if r.get("anomalyType")]),
         "recent_conflicts": _dedup_keep_order([r["conflictStructure"] for r in recent if r.get("conflictStructure")]),
@@ -1868,22 +1872,37 @@ def read_structured_history(
             for r in records
             if any(str(r.get(k) or "").strip() for k in _tag_keys)
         }
-        untagged_legacy_lines = [ln for ln in filtered_legacy_lines if ln not in tagged_summaries]
-        history_out = "\n".join(untagged_legacy_lines)
+        untagged_legacy_lines = [
+            re.sub(r"《[^》\n]{1,24}》", "", ln).strip()
+            for ln in filtered_legacy_lines
+            if ln not in tagged_summaries
+        ]
+        history_out = "\n".join(ln for ln in untagged_legacy_lines if ln)
         records_out = [
             {k: str(r.get(k)).strip() for k in _tag_keys if str(r.get(k) or "").strip()}
             for r in recent
         ]
         records_out = [r for r in records_out if r]
+        # Omit previous campaign titles & prose excerpts so KP doesn't mimic past title templates
+        sibling_out = [
+            {
+                k: s[k]
+                for k in ("era", "location", "archiveRegion")
+                if str(s.get(k) or "").strip()
+            }
+            for s in sibling_saves
+        ]
+        sibling_out = [s for s in sibling_out if s]
     else:
         history_out = filtered_legacy_text
         records_out = recent
+        sibling_out = sibling_saves
 
     return {
         "history": history_out,
         "count": max(len(filtered_legacy_lines), len(records), len(sibling_saves)),
         "structured_records": records_out,
-        "existing_local_campaigns": sibling_saves,
+        "existing_local_campaigns": sibling_out,
         "avoid_dimensions": avoid_dimensions,
     }
 

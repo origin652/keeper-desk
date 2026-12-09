@@ -3004,6 +3004,7 @@ def test_sample_random_entropy_seeds_filters_noise_and_falls_back(monkeypatch):
 
 
 def test_compact_play_history_strips_tagged_prose_and_preserves_untagged_legacy(tmp_path: Path, monkeypatch):
+    import json
     from mcp_server.archives import append_structured_history, read_structured_history
 
     hfile = tmp_path / "history.txt"
@@ -3027,16 +3028,32 @@ def test_compact_play_history_strips_tagged_prose_and_preserves_untagged_legacy(
         campaign_id="camp-old",
     )
 
+    # Sibling campaign with a stylized title must NOT leak its title or truth excerpt into compact read_play_history
+    sib_dir = tmp_path / "camp-sibling"
+    sib_dir.mkdir()
+    sib_db = CampaignDB(sib_dir)
+    sib_db.update_meta({
+        "title": "晴窗无影",
+        "era": "1927年 · 东北港城",
+        "location": "旧码头灯塔",
+        "status": "archived",
+    })
+    sib_db.set_kv("truth_archive", "# 暗仓真相档案 — 《晴窗无影》\n秘密正文")
+
     compact_hist = mcp_srv.read_play_history()
     assert compact_hist["count"] == 2
     assert "纯文本旧记录" in compact_hist["history"]
     assert "稽核员与站长查账对峙" not in compact_hist["history"]
     assert compact_hist["avoid_dimensions"]["recent_conflicts"] == ["外派核查与本地负责人隐瞒"]
     assert all("summary" not in rec for rec in compact_hist["structured_records"])
+    assert "晴窗无影" not in json.dumps(compact_hist, ensure_ascii=False)
+    assert "旧码头灯塔" in compact_hist["avoid_dimensions"]["recent_settings"]
+    assert all("title" not in c and "truthExcerpt" not in c for c in compact_hist["existing_local_campaigns"])
 
-    # Default non-compact reader preserves full legacy history text
+    # Default non-compact reader preserves full legacy history text and titles
     full_hist = read_structured_history(hfile)
     assert "稽核员与站长查账对峙" in full_hist["history"]
+    assert any(c.get("title") == "晴窗无影" for c in full_hist["existing_local_campaigns"])
 
 
 def test_undo_refunds_attached_cast_mp_and_shutdown_closes_stdin(tmp_path: Path, monkeypatch):

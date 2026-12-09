@@ -20,7 +20,7 @@ export default defineConfig({
     nav: [
       { text: '快速入门', link: '/guide/install', activeMatch: '/guide/(intro|install|acp-setup|start-campaign|chargen)' },
       { text: '游玩与工作台', link: '/guide/playing', activeMatch: '/guide/(playing|workspace|utilities)' },
-      { text: '云同步', link: '/guide/cloud-sync' },
+      { text: '云同步与部署', link: '/guide/cloud-sync', activeMatch: '/guide/(cloud-sync|linux-server)' },
       { text: '规则包开发', link: '/developer/ruleset-pack', activeMatch: '/developer/' },
       { text: 'KP 提示词', link: '/guide/kp-prompt' },
       { text: '下载 Release', link: 'https://github.com/origin652/keeper-desk/releases' },
@@ -54,6 +54,7 @@ export default defineConfig({
         text: '进阶与守秘人守则',
         items: [
           { text: '端到端加密云同步', link: '/guide/cloud-sync' },
+          { text: 'Linux Server 部署指南', link: '/guide/linux-server' },
           { text: 'KP 执业守则完整提示词', link: '/guide/kp-prompt' },
         ],
       },

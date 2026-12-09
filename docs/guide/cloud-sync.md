@@ -64,25 +64,4 @@ npm run deploy
 
 如果你有一台 24 小时开机的 Linux 服务器、家用 NAS、迷你主机或树莓派（同时支持 **`amd64` / x86_64** 与 **`arm64` / aarch64**），可以直接部署纯内核单文件二进制 `keeper-server`，把官方 `agy` ACP 与全部存档统一跑在这台主机上——以后无论手机 APK、平板 PWA 还是任意电脑浏览器，都无需再开主力电脑，直接连向同一套活会话无缝续玩。
 
-1. **下载并解压对应架构发行包**：前往 [GitHub Releases](https://github.com/origin652/keeper-desk/releases) 下载 `keeper-server-linux-amd64.tar.gz` 或 `keeper-server-linux-arm64.tar.gz` 并解压；
-2. **在 Linux 上检查并登录官方 `agy` CLI**：
-   ```bash
-   ./keeper-server --check-acp
-   ./keeper-server --login-acp
-   # 如网络环境需要代理，可附加 --proxy http://127.0.0.1:7890
-   ```
-3. **一键导入配对凭证并启动 E2EE 远程中继**：
-   ```bash
-   ./keeper-server \
-     --host 0.0.0.0 \
-     --port 8765 \
-     --data-dir ~/.local/share/KeeperDesk \
-     --device-name "Home-Linux-Core" \
-     --pairing-code "KDSYNC1:..." \
-     --relay
-   ```
-   - 首次传入 `--pairing-code` 后会自动落盘至 `sync_config.json`（权限 `0600`），后续重启只需保留 `--relay` 即可；
-   - 压缩包内已附带 `keeper-desk.service`（`systemd` 后台常驻模板），仓库 `deploy/linux-server/` 目录也提供了多架构 `Dockerfile` 与 `docker-compose.yml`；
-4. **多端接入**：
-   - **异地 / 外出**：在手机 Android APK、手机 PWA 或任意电脑浏览器打开你的 Cloudflare Worker 地址，粘贴同一串 `KDSYNC1:...` 凭证即可零知识加密直连；
-   - **局域网 / 内网穿透**：直接浏览器访问 `http://<Linux主机IP>:8765` 即可使用内置完整前端。
+> 完整的下载、官方 `agy` 终端登录、`systemd` 后台常驻、Docker Compose 与安全配置步骤，请参阅专门的 **[Linux Server 部署指南](/guide/linux-server)**。

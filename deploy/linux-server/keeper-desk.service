@@ -1,0 +1,25 @@
+[Unit]
+Description=Keeper Desk Headless Core Server (CoC 7e ACP + E2EE Relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Change User/Group and paths to match your Linux user (where official `agy` is logged in)
+User=YOUR_LINUX_USER
+WorkingDirectory=/opt/keeper-desk
+Environment=KEEPER_DESK_HOST=0.0.0.0
+Environment=KEEPER_DESK_PORT=8765
+Environment=KEEPER_DESK_DATA_DIR=/home/YOUR_LINUX_USER/.local/share/KeeperDesk
+Environment=KEEPER_DESK_RELAY=1
+Environment=KEEPER_DESK_DEVICE_NAME=Linux-Core
+# Optional: uncomment if your server needs an outbound HTTP/SOCKS proxy
+# Environment=KEEPER_DESK_PROXY=http://127.0.0.1:7890
+# Optional: set once on first start (or pass --pairing-code via CLI), then remove from unit file
+# Environment=KEEPER_DESK_PAIRING_CODE=KDSYNC1:...
+ExecStart=/opt/keeper-desk/keeper-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

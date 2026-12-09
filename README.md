@@ -2,7 +2,7 @@
 
 > 📖 **完整入门与开发指南网站**：https://origin652.github.io/keeper-desk/  
 > 🧩 **开发者 · 规则包与模组构建指南**：https://origin652.github.io/keeper-desk/developer/ruleset-pack  
-> 📦 **客户端下载（Windows / macOS / Android APK）**：https://github.com/origin652/keeper-desk/releases
+> 📦 **全平台下载（Windows / macOS Apple Silicon & Intel / Linux amd64 & arm64 / Android APK）**：https://github.com/origin652/keeper-desk/releases
 
 ---
 
@@ -24,8 +24,9 @@
 ## 快速开始
 
 1. **安装并启动**
-   - **桌面端（推荐）**：前往 [GitHub Releases](https://github.com/origin652/keeper-desk/releases) 下载 Windows（`.exe` / `.msi`）或 macOS（`.dmg`）安装包。
-   - **Android 远程客户端（可选）**：在同一 Release 页面下载 `KeeperDesk-Android.apk` 安装到手机，配合电脑端自托管 Cloudflare 加密中继随时手机续玩（详见 [云同步与手机远程游玩](https://origin652.github.io/keeper-desk/guide/cloud-sync)）。
+   - **桌面端（推荐）**：前往 [GitHub Releases](https://github.com/origin652/keeper-desk/releases) 下载 Windows（`.exe` / `.msi`）、macOS Apple Silicon（`*_aarch64.dmg`）或 macOS Intel（`*_x64.dmg`）安装包。
+   - **Linux 无头内核端（`amd64` / `arm64`）**：在同一 Release 页面下载 `keeper-server-linux-*.tar.gz` 部署到 NAS / VPS，登录官方 `agy` 并开启 E2EE 中继即可 24 小时统一供全端接入（仓库 `deploy/linux-server/` 另附 `Dockerfile` 与 `systemd` 模板）。
+   - **Android 远程客户端（可选）**：在同一 Release 页面下载 `KeeperDesk-Android.apk` 安装到手机，配合电脑端或 Linux 内核端的 Cloudflare 加密中继随时手机续玩（详见 [云同步与手机远程游玩](https://origin652.github.io/keeper-desk/guide/cloud-sync)）。
    - **源码运行**：克隆仓库后在 Windows PowerShell 运行 `.\start.ps1`（浏览器打开 `http://127.0.0.1:8765`）。
 2. **连接官方 ACP**：确保本机或 WSL2 已安装官方 `agy` CLI；点击左侧栏底部 **「ACP 连接」** 配置运行目标（与代理）并完成官方登录。
 3. **新开一局 / 规则包与车卡**：点击 **「新开一局」** 选择规则包（默认 CoC 7e，也可在「规则包管理」导入自制 `.zip` 扩展包）、题材偏好或**新手引导短团**；等待实时无剧透前传演化完成后，与 KP 对话现场车卡、导入 `.xlsx` 或直接一键关联已有存档角色卡。

@@ -155,14 +155,25 @@ def detect_rust_triple() -> str:
     raise RuntimeError("Could not detect rustc host triple")
 
 
-def build_sidecar(target_triple: str | None = None) -> Path:
-    triple = target_triple or detect_rust_triple()
-    ext = ".exe" if "windows" in triple else ""
-    BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+def build_sidecar(
+    target_triple: str | None = None,
+    *,
+    headless_server: bool = False,
+    output_dir: Path | None = None,
+) -> Path:
+    if headless_server:
+        triple = target_triple or f"{platform.system().lower()}-{platform.machine().lower()}"
+        ext = ".exe" if os.name == "nt" else ""
+        exe_name = "keeper-server"
+    else:
+        triple = target_triple or detect_rust_triple()
+        ext = ".exe" if "windows" in triple else ""
+        exe_name = "keeper-backend"
 
     sep = ";" if os.name == "nt" else ":"
     templates_dir = BACKEND / "templates"
     rules_tables = BACKEND / "mcp_server" / "rules" / "coc7_tables.json"
+    frontend_dist = ROOT / "frontend" / "dist"
     dist_dir = BACKEND / "build_sidecar_dist"
     work_dir = BACKEND / "build_sidecar_work"
 
@@ -174,7 +185,7 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         "--clean",
         "--onefile",
         "--name",
-        "keeper-backend",
+        exe_name,
         "--distpath",
         str(dist_dir),
         "--workpath",
@@ -187,44 +198,78 @@ def build_sidecar(target_triple: str | None = None) -> Path:
         f"{templates_dir}{sep}templates",
         "--add-data",
         f"{rules_tables}{sep}mcp_server/rules",
-        "--hidden-import",
-        "uvicorn.logging",
-        "--hidden-import",
-        "uvicorn.loops.auto",
-        "--hidden-import",
-        "uvicorn.protocols.http.auto",
-        "--hidden-import",
-        "uvicorn.protocols.websockets.auto",
-        "--hidden-import",
-        "uvicorn.lifespan.on",
-        "--hidden-import",
-        "mcp_server.server",
-        "--hidden-import",
-        "mcp_server.npc_memory_server",
-        "--hidden-import",
-        "mcp_server.archives",
-        "--hidden-import",
-        "app.relay_client",
-        "--hidden-import",
-        "websockets",
-        "--hidden-import",
-        "pypdf",
-        str(BACKEND / "sidecar_entry.py"),
     ]
+    if headless_server:
+        if not frontend_dist.is_dir():
+            raise FileNotFoundError(
+                f"Expected built frontend at {frontend_dist}; run `npm run build` in frontend/ first."
+            )
+        cmd.extend(["--add-data", f"{frontend_dist}{sep}frontend_dist"])
+
+    cmd.extend(
+        [
+            "--hidden-import",
+            "uvicorn.logging",
+            "--hidden-import",
+            "uvicorn.loops.auto",
+            "--hidden-import",
+            "uvicorn.protocols.http.auto",
+            "--hidden-import",
+            "uvicorn.protocols.websockets.auto",
+            "--hidden-import",
+            "uvicorn.lifespan.on",
+            "--hidden-import",
+            "mcp_server.server",
+            "--hidden-import",
+            "mcp_server.npc_memory_server",
+            "--hidden-import",
+            "mcp_server.archives",
+            "--hidden-import",
+            "app.relay_client",
+            "--hidden-import",
+            "websockets",
+            "--hidden-import",
+            "pypdf",
+            str(BACKEND / "sidecar_entry.py"),
+        ]
+    )
     print("[sidecar] Running PyInstaller:", " ".join(cmd))
     subprocess.check_call(cmd, cwd=str(BACKEND))
 
-    built_bin = dist_dir / f"keeper-backend{ext}"
+    built_bin = dist_dir / f"{exe_name}{ext}"
     if not built_bin.exists():
         raise FileNotFoundError(f"Expected sidecar binary not found: {built_bin}")
 
-    dest_bin = BINARIES_DIR / f"keeper-backend-{triple}{ext}"
+    if headless_server:
+        dest_dir = Path(output_dir).resolve() if output_dir else (ROOT / "dist-linux-server")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_bin = dest_dir / f"{exe_name}{ext}"
+    else:
+        BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+        dest_bin = BINARIES_DIR / f"keeper-backend-{triple}{ext}"
+
     shutil.copy2(built_bin, dest_bin)
-    print(f"[sidecar] Copied sidecar -> {dest_bin} ({dest_bin.stat().st_size / (1024 * 1024):.1f} MB)")
+    print(f"[sidecar] Copied binary -> {dest_bin} ({dest_bin.stat().st_size / (1024 * 1024):.1f} MB)")
     return dest_bin
 
 
 if __name__ == "__main__":
-    generate_icons()
-    triple_arg = sys.argv[1] if len(sys.argv) > 1 else None
-    build_sidecar(triple_arg)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Build Keeper Desk sidecar or standalone headless server binary")
+    parser.add_argument("triple", nargs="?", default=None, help="Rust target triple for Tauri desktop sidecar")
+    parser.add_argument(
+        "--headless-server",
+        action="store_true",
+        help="Build standalone headless server (`keeper-server`) with bundled frontend dist",
+    )
+    parser.add_argument("--output-dir", default="", help="Output directory for --headless-server")
+    cli_args = parser.parse_args()
+
+    if not cli_args.headless_server:
+        generate_icons()
+    build_sidecar(
+        cli_args.triple,
+        headless_server=cli_args.headless_server,
+        output_dir=Path(cli_args.output_dir) if cli_args.output_dir else None,
+    )

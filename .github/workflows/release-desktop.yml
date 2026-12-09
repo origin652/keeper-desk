@@ -24,6 +24,8 @@ jobs:
             target: x86_64-pc-windows-msvc
           - platform: macos-latest
             target: aarch64-apple-darwin
+          - platform: macos-15-intel
+            target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
 
@@ -119,8 +121,10 @@ jobs:
 
             - 📖 **在线入门指南**：https://origin652.github.io/keeper-desk/
             - 🪟 **Windows (x64)**：下载 `*-setup.exe`（推荐）或 `.msi` 安装包
-            - 🍎 **macOS (Apple Silicon)**：下载 `.dmg` 镜像并拖入应用程序
-            - 📱 **Android (远程联机客户端)**：下载 `KeeperDesk-Android.apk`（固定发布密钥签名，支持覆盖升级），配合电脑端 Cloudflare 端到端加密中继随时手机续玩
+            - 🍎 **macOS (Apple Silicon)**：下载 `*_aarch64.dmg` 镜像并拖入应用程序
+            - 🍎 **macOS (Intel x64)**：下载 `*_x64.dmg` 镜像并拖入应用程序
+            - 📱 **Android (远程联机客户端)**：下载 `KeeperDesk-Android.apk`（固定发布密钥签名，支持覆盖升级），配合电脑端或 Linux 内核端的 Cloudflare 端到端加密中继随时手机续玩
+            - 🐧 **Linux 无头内核端 (amd64 / arm64)**：下载 `keeper-server-linux-amd64.tar.gz` 或 `keeper-server-linux-arm64.tar.gz`，在 NAS / VPS / Linux 主机登录官方 `agy` 后开启 E2EE 中继即可供全端统一接入
 
             > 所有安装包均由 GitHub Actions 从公开源码自动构建，可对照 `SHA256SUMS.txt` 校验完整性。
           files: all-assets/*

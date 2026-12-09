@@ -1,0 +1,26 @@
+services:
+  keeper-desk:
+    build:
+      context: ../..
+      dockerfile: deploy/linux-server/Dockerfile
+    container_name: keeper-desk-server
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      KEEPER_DESK_HOST: "0.0.0.0"
+      KEEPER_DESK_PORT: "8765"
+      KEEPER_DESK_DATA_DIR: "/data"
+      KEEPER_DESK_DEVICE_NAME: "Home-Linux-Core"
+      # Enable outbound Cloudflare E2EE Relay (auto-connects when paired)
+      KEEPER_DESK_RELAY: "1"
+      # Optional: paste your KDSYNC1:... pairing code once to auto-configure sync + relay
+      # KEEPER_DESK_PAIRING_CODE: "KDSYNC1:..."
+      # Optional: outbound proxy if required by your network
+      # KEEPER_DESK_PROXY: "http://127.0.0.1:7890"
+    volumes:
+      - ./data:/data
+      # Mount your host's official `agy` binary & login state if already installed on host:
+      # - /usr/local/bin/agy:/usr/local/bin/agy:ro
+      # - ~/.gemini:/root/.gemini
+      # - ~/.config:/root/.config

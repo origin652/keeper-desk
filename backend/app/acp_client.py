@@ -70,11 +70,15 @@ def to_wsl_path(win_path: str | Path) -> str:
 
 
 def detect_default_proxy() -> str:
+    if "KEEPER_DESK_PROXY" in os.environ:
+        return os.environ["KEEPER_DESK_PROXY"].strip()
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
         val = os.environ.get(key, "").strip()
         if val:
             return val
-    return "http://127.0.0.1:7897"
+    # Only default to the common local Clash proxy port on Windows desktop;
+    # Linux headless servers / macOS should default to direct connection unless configured.
+    return "http://127.0.0.1:7897" if sys.platform == "win32" else ""
 
 
 def find_agy_binary() -> str | None:

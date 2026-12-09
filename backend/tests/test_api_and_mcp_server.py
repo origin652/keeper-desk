@@ -3701,6 +3701,54 @@ def test_prequel_time_gap_rotation_and_opening_antagonist_contrast(tmp_path: Pat
     assert saved_gap["tier"] in ("overnight", "days", "weeks")
 
 
+def test_headless_linux_server_bootstrap_and_proxy_override(tmp_path: Path, monkeypatch):
+    """Verify headless server CLI pairing bootstrap, relay enablement, and KEEPER_DESK_PROXY override."""
+    import sidecar_entry
+    from app import main as app_main
+    from app.acp_client import detect_default_proxy
+    from app.sync_crypto import encode_pairing_code, generate_sync_key
+    from app.sync_engine import SyncManager
+
+    # 1. Explicit KEEPER_DESK_PROXY="" overrides any ambient proxy or Windows default
+    monkeypatch.setenv("KEEPER_DESK_PROXY", "")
+    assert detect_default_proxy() == ""
+    monkeypatch.setenv("KEEPER_DESK_PROXY", "http://127.0.0.1:9999")
+    assert detect_default_proxy() == "http://127.0.0.1:9999"
+
+    # 2. Headless bootstrap imports KDSYNC1:... pairing bundle and enables remote relay
+    data_dir = tmp_path / "headless_data"
+    cm = CampaignManager(tmp_path / "proj", data_dir=data_dir)
+    sm = SyncManager(data_dir=data_dir, campaign_mgr=cm)
+    rt_path = cm.campaigns_root / "runtime_config.json"
+
+    monkeypatch.setattr(app_main, "DATA_DIR", data_dir)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "sync_mgr", sm)
+    monkeypatch.setattr(app_main, "RUNTIME_CONFIG_PATH", rt_path)
+
+    key = generate_sync_key()
+    pairing = encode_pairing_code("https://relay.example.workers.dev", key)
+    info = sidecar_entry._apply_headless_bootstrap(
+        pairing_code=pairing,
+        enable_relay=True,
+        device_name="Home-NAS-ARM64",
+        proxy_url="",
+    )
+
+    assert info["relayEnabled"] is True
+    assert info["workerUrl"] == "https://relay.example.workers.dev"
+    assert info["deviceName"] == "Home-NAS-ARM64"
+    assert info["proxyUrl"] == ""
+    assert sm.config.enabled is True
+    assert sm.config.worker_url == "https://relay.example.workers.dev"
+    assert sm.config.sync_key == key
+    assert sm.config.device_name == "Home-NAS-ARM64"
+    assert (data_dir / "sync_config.json").exists()
+    assert app_main._load_runtime_config()["remoteRelayEnabled"] == "true"
+    assert app_main._load_runtime_config()["proxyUrl"] == ""
+
+
+
 
 
 

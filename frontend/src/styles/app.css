@@ -7039,6 +7039,67 @@
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
 }
 
+.composer-preset-chip.locked {
+  opacity: 0.48;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
+.composer-preset-chip.locked:hover {
+  border-color: var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.composer-known-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.composer-known-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.composer-known-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.composer-unlock-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.composer-unlock-toggle:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.composer-unlock-toggle.active {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-elevated));
+}
+
 .composer-field {
   display: flex;
   flex-direction: column;
@@ -7107,6 +7168,17 @@
 
 .composer-opt-btn.reduction.active {
   border-color: var(--warn);
+}
+
+.composer-opt-btn.locked {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: var(--bg-elevated);
+  border-style: dashed;
+}
+
+.composer-opt-btn.locked .composer-opt-cost {
+  color: var(--text-muted);
 }
 
 .composer-opt-row {

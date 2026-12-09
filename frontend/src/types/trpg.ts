@@ -365,6 +365,7 @@ export interface RulesetModularComposer {
   minCost?: number
   maxReduction?: number
   checkSkill?: string
+  knownIdentityKey?: string
   guide?: string
   presets?: RulesetComposerPreset[]
   dimensions: Array<{

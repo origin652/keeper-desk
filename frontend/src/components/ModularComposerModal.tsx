@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
-import { X, Sparkles, Check } from 'lucide-react'
-import type { RulesetModularComposer } from '../types/trpg'
+import { X, Sparkles, Check, Lock, Unlock } from 'lucide-react'
+import type { RulesetComposerOption, RulesetModularComposer } from '../types/trpg'
 
 export interface ComposedAbilityPayload {
   name: string
@@ -17,14 +17,61 @@ interface ModularComposerModalProps {
   open: boolean
   composer: RulesetModularComposer | null
   mode?: 'direct' | 'check'
+  knownComponents?: string[] | null
   onClose: () => void
   onSaveItem: (item: ComposedAbilityPayload) => Promise<void> | void
+}
+
+function getOptionTier(opt: RulesetComposerOption): 'basic' | 'advanced' | 'ultimate' {
+  const tierStr = (opt.tier || opt.rarity || '').toLowerCase()
+  const sumStr = opt.summary || ''
+  if (tierStr === 'ultimate' || sumStr.includes('终极')) return 'ultimate'
+  if (tierStr === 'advanced' || sumStr.includes('进阶')) return 'advanced'
+  return 'basic'
+}
+
+function normalizeComponentToken(raw: string): string {
+  let s = String(raw || '')
+    .toLowerCase()
+    .replace(/（[^）]*）/g, '')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/^制约[:：\s]*/g, '')
+    .replace(/目标限定/g, '限制对象')
+    .replace(/无光无声|无声无光/g, '无声')
+    .replace(/公里|千米/g, 'km')
+    .replace(/米/g, 'm')
+    .replace(/分钟/g, 'min')
+    .replace(/小时/g, 'h')
+    .replace(/回合/g, 'round')
+    .replace(/\s+/g, '')
+    .replace(/[:：、,，·•\-_]/g, '')
+  // Strip trailing Roman numeral tier suffixes (I, II, III, IV)
+  s = s.replace(/(?:iv|iii|ii|i)$/i, '')
+  return s.trim()
+}
+
+function isOptionUnlocked(
+  opt: RulesetComposerOption,
+  knownSet: Set<string> | null,
+  overrideAll: boolean
+): boolean {
+  if (overrideAll || !knownSet) return true
+  if (getOptionTier(opt) === 'basic') return true
+  const idNorm = normalizeComponentToken(opt.id)
+  const labelNorm = normalizeComponentToken(opt.label)
+  const rawId = opt.id.toLowerCase().trim()
+  const rawLabel = opt.label.toLowerCase().trim()
+  if (knownSet.has(rawId) || knownSet.has(rawLabel)) return true
+  if (idNorm && knownSet.has(idNorm)) return true
+  if (labelNorm && knownSet.has(labelNorm)) return true
+  return false
 }
 
 export function ModularComposerModal({
   open,
   composer,
   mode = 'direct',
+  knownComponents,
   onClose,
   onSaveItem,
 }: ModularComposerModalProps) {
@@ -32,6 +79,23 @@ export function ModularComposerModal({
   const [effectNote, setEffectNote] = useState('')
   const [selected, setSelected] = useState<Record<string, string[]>>({})
   const [saving, setSaving] = useState(false)
+  const [unlockOverride, setUnlockOverride] = useState(false)
+
+  const knownList = useMemo(() => {
+    if (!Array.isArray(knownComponents)) return null
+    return knownComponents.map((x) => String(x || '').trim()).filter(Boolean)
+  }, [knownComponents])
+
+  const knownSet = useMemo(() => {
+    if (knownList === null) return null
+    const set = new Set<string>()
+    for (const item of knownList) {
+      set.add(item.toLowerCase().trim())
+      const norm = normalizeComponentToken(item)
+      if (norm) set.add(norm)
+    }
+    return set
+  }, [knownList])
 
   const calc = useMemo(() => {
     if (!composer)
@@ -64,11 +128,10 @@ export function ModularComposerModal({
         const opt = dim.options.find((o) => o.id === oid)
         if (!opt) continue
         labels.push(`${dim.label}:${opt.label}`)
-        const tierStr = opt.tier || opt.rarity || ''
-        const sumStr = opt.summary || ''
-        if (tierStr === 'ultimate' || sumStr.includes('终极')) {
+        const tier = getOptionTier(opt)
+        if (tier === 'ultimate') {
           maxTierRank = Math.max(maxTierRank, 2)
-        } else if (tierStr === 'advanced' || sumStr.includes('进阶')) {
+        } else if (tier === 'advanced') {
           maxTierRank = Math.max(maxTierRank, 1)
         }
         if (opt.cost < 0 || opt.isReduction) {
@@ -104,6 +167,9 @@ export function ModularComposerModal({
   const toggleOption = (dimId: string, optId: string, multi: boolean) => {
     const dim = composer.dimensions.find((d) => d.id === dimId)
     const targetOpt = dim?.options.find((o) => o.id === optId)
+    if (targetOpt && !isOptionUnlocked(targetOpt, knownSet, unlockOverride)) {
+      return
+    }
     setSelected((prev) => {
       const cur = prev[dimId] ?? []
       if (!multi) {
@@ -145,6 +211,7 @@ export function ModularComposerModal({
       setName('')
       setEffectNote('')
       setSelected({})
+      setUnlockOverride(false)
       onClose()
     } finally {
       setSaving(false)
@@ -167,26 +234,67 @@ export function ModularComposerModal({
         <div className="modal-body composer-modal-body">
           {composer.guide && <div className="composer-guide-box">{composer.guide}</div>}
 
+          {knownList !== null && (
+            <div className="composer-known-bar">
+              <div className="composer-known-text">
+                <span className="composer-known-label">已掌握高阶组件：</span>
+                {knownList.length > 0 ? (
+                  <span>{knownList.join(' · ')}</span>
+                ) : (
+                  <span className="muted">暂未登记（基础组件已全部可用）</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`composer-unlock-toggle ${unlockOverride ? 'active' : ''}`}
+                onClick={() => setUnlockOverride((v) => !v)}
+                title="仅在学习新法术或 KP 特批允许使用未习得组件时临时解锁"
+              >
+                {unlockOverride ? <Unlock size={11} /> : <Lock size={11} />}
+                <span>{unlockOverride ? '已临时解锁全部' : '研习 / KP 特批解锁'}</span>
+              </button>
+            </div>
+          )}
+
           {composer.presets && composer.presets.length > 0 && (
             <div className="composer-preset-bar">
               <span className="composer-preset-label">经典范例一键载入：</span>
               <div className="composer-preset-chips">
-                {composer.presets.map((pr) => (
-                  <button
-                    key={pr.id}
-                    type="button"
-                    className="composer-preset-chip"
-                    title={pr.summary || pr.effect || pr.name}
-                    onClick={() => {
-                      setName(pr.name)
-                      setEffectNote(pr.effect || pr.summary || '')
-                      setSelected({ ...pr.selections })
-                    }}
-                  >
-                    <Sparkles size={11} />
-                    <span>{pr.name}</span>
-                  </button>
-                ))}
+                {composer.presets.map((pr) => {
+                  const lockedLabels: string[] = []
+                  for (const [did, oids] of Object.entries(pr.selections || {})) {
+                    const dim = composer.dimensions.find((d) => d.id === did)
+                    for (const oid of oids || []) {
+                      const opt = dim?.options.find((o) => o.id === oid)
+                      if (opt && !isOptionUnlocked(opt, knownSet, unlockOverride)) {
+                        lockedLabels.push(opt.label)
+                      }
+                    }
+                  }
+                  const presetLocked = lockedLabels.length > 0
+                  return (
+                    <button
+                      key={pr.id}
+                      type="button"
+                      className={`composer-preset-chip ${presetLocked ? 'locked' : ''}`}
+                      disabled={presetLocked}
+                      title={
+                        presetLocked
+                          ? `含未习得组件：${lockedLabels.join('、')}（习得后或开启研习解锁可用）`
+                          : pr.summary || pr.effect || pr.name
+                      }
+                      onClick={() => {
+                        if (presetLocked) return
+                        setName(pr.name)
+                        setEffectNote(pr.effect || pr.summary || '')
+                        setSelected({ ...pr.selections })
+                      }}
+                    >
+                      {presetLocked ? <Lock size={11} /> : <Sparkles size={11} />}
+                      <span>{pr.name}</span>
+                    </button>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -238,26 +346,39 @@ export function ModularComposerModal({
                   <div className="composer-opt-grid">
                     {dim.options.map((opt) => {
                       const active = picks.includes(opt.id)
+                      const unlocked = isOptionUnlocked(opt, knownSet, unlockOverride)
+                      const locked = !unlocked && !active
+                      const tier = getOptionTier(opt)
                       const costText =
                         opt.cost > 0 ? `+${opt.cost}` : opt.cost < 0 ? `${opt.cost}` : '0'
                       return (
                         <button
                           key={opt.id}
                           type="button"
+                          disabled={locked}
                           className={`composer-opt-btn ${active ? 'active' : ''} ${
                             opt.cost < 0 ? 'reduction' : ''
-                          }`}
+                          } ${locked ? 'locked' : ''}`}
                           onClick={() => toggleOption(dim.id, opt.id, Boolean(dim.multi))}
-                          title={opt.summary || opt.label}
+                          title={
+                            locked
+                              ? `尚未习得此${tier === 'ultimate' ? '终极' : '进阶'}组件（可通过研习新法术/古籍或大成功触类旁通掌握）`
+                              : opt.summary || opt.label
+                          }
                         >
                           <div className="composer-opt-row">
                             <span className="composer-opt-label">
                               {active && <Check size={11} />}
+                              {locked && <Lock size={10} />}
                               {opt.label}
                             </span>
                             <span className="composer-opt-cost tabular">{costText}</span>
                           </div>
-                          {opt.summary && <div className="composer-opt-sub">{opt.summary}</div>}
+                          {opt.summary && (
+                            <div className="composer-opt-sub">
+                              {locked ? `未习得 · ${opt.summary}` : opt.summary}
+                            </div>
+                          )}
                         </button>
                       )
                     })}

@@ -3163,6 +3163,14 @@ export function App() {
             ? 'check'
             : 'direct'
         }
+        knownComponents={(() => {
+          const kKey = activeRulesetManifest?.mechanics?.modularComposer?.knownIdentityKey
+          if (!kKey) return null
+          const raw = (investigator.rulesetData?.identity as Record<string, unknown> | undefined)?.[
+            kKey
+          ]
+          return Array.isArray(raw) ? raw.map((x) => String(x)) : null
+        })()}
         onClose={() => setComposerModalOpen(false)}
         onSaveItem={async (item) => {
           const comp = activeRulesetManifest?.mechanics?.modularComposer

@@ -10,7 +10,16 @@ interface MarkdownContentProps {
 export function MarkdownContent({ content, className = '' }: MarkdownContentProps) {
   return (
     <div className={`md-content ${className}`.trim()}>
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly]}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkCjkFriendly]}
+        components={{
+          table: ({ node: _node, ...props }) => (
+            <div className="md-table-wrap">
+              <table {...props} />
+            </div>
+          ),
+        }}
+      >
         {content}
       </ReactMarkdown>
     </div>

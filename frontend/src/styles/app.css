@@ -475,11 +475,14 @@
 .chat-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 26px 24px 20px;
 }
 
 .chat-measure {
   max-width: 720px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -838,10 +841,24 @@
   padding: 0;
 }
 
+.md-content {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 0.75em 0;
+}
+
 .md-content table {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.75em 0;
+  margin: 0;
   font-family: var(--font-sans);
   font-size: 12.5px;
 }

@@ -244,6 +244,8 @@ export function App() {
     y: number
     time: number
     ignored: boolean
+    hScrollEl: HTMLElement | null
+    hScrollLeft: number
   } | null>(null)
 
   const visibleCampaigns = showDemoCampaigns
@@ -2295,6 +2297,8 @@ export function App() {
     const target = e.target as HTMLElement | null
     const selectedText = window.getSelection()?.toString()?.trim() ?? ''
     let ignored = Boolean(selectedText)
+    let hScrollEl: HTMLElement | null = null
+    let hScrollLeft = 0
     if (!ignored && target) {
       if (
         target.closest(
@@ -2303,13 +2307,21 @@ export function App() {
       ) {
         ignored = true
       } else {
-        // Skip elements that genuinely scroll horizontally (e.g. topbar buttons, wide tables, code blocks)
+        // Track inner horizontal scroll containers (tables, code blocks, topbar chips) without blocking
+        // swipe on normal chat paragraphs or when the scroller is already at its boundary.
         let cur: HTMLElement | null = target
         while (cur && cur !== e.currentTarget) {
-          if (cur.scrollWidth > cur.clientWidth + 6) {
+          if (
+            !cur.classList.contains('chat-scroll') &&
+            !cur.classList.contains('main-pane') &&
+            !cur.classList.contains('aux-body') &&
+            !cur.classList.contains('campaign-list') &&
+            cur.scrollWidth > cur.clientWidth + 6
+          ) {
             const ovx = window.getComputedStyle(cur).overflowX
             if (ovx === 'auto' || ovx === 'scroll') {
-              ignored = true
+              hScrollEl = cur
+              hScrollLeft = cur.scrollLeft
               break
             }
           }
@@ -2318,7 +2330,14 @@ export function App() {
       }
     }
     const t = e.touches[0]
-    swipeTouchRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), ignored }
+    swipeTouchRef.current = {
+      x: t.clientX,
+      y: t.clientY,
+      time: Date.now(),
+      ignored,
+      hScrollEl,
+      hScrollLeft,
+    }
   }, [])
 
   const handleMobileTouchEnd = useCallback(
@@ -2329,6 +2348,10 @@ export function App() {
       if (typeof window === 'undefined' || window.innerWidth >= 900) return
       // Re-check if user just created a text selection during the touch
       if (window.getSelection()?.toString()?.trim()) return
+      // If an inner horizontal scroller (e.g. a wide Markdown table) actually scrolled, keep it as a table scroll
+      if (start.hScrollEl && Math.abs(start.hScrollEl.scrollLeft - start.hScrollLeft) > 3) {
+        return
+      }
 
       const t = e.changedTouches[0]
       const dx = t.clientX - start.x

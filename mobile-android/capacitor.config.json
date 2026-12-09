@@ -1,0 +1,13 @@
+{
+  "appId": "com.keeperdesk.mobile",
+  "appName": "Keeper Desk",
+  "webDir": "../frontend/dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#18191b"
+  }
+}

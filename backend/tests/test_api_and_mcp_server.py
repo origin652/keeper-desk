@@ -3214,6 +3214,52 @@ def test_direct_voice_anchor_sanitizes_legacy_pink_elephant_phrases(tmp_path: Pa
     assert "您耳朵倒尖" not in anchor
 
 
+def test_archived_campaign_allows_debrief_chat_until_player_locks(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    meta = cm.create_campaign(preference="结团后日谈测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "archived"})
+
+    seen_calls: list[tuple[str, bool]] = []
+
+    async def _fake_kp_turn(campaign_id: str, prompt: str, **kwargs):
+        seen_calls.append((prompt, bool(kwargs.get("enable_post_reactions", True))))
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _fake_kp_turn)
+
+    with TestClient(app_main.app) as client:
+        # 1. Archived by KP without player lock -> player can still discuss aftermath/debrief!
+        r1 = client.post(f"/api/campaigns/{cid}/message", json={"text": "我想听幕后真相，顺便商量下成长"})
+        assert r1.status_code == 200
+        assert len(seen_calls) == 1
+        assert "结团后日谈与复盘商议" in seen_calls[0][0]
+        assert seen_calls[0][1] is False
+
+        # 2. Player clicks 确认封档 -> locked cleanly
+        r_lock = client.put(f"/api/campaigns/{cid}/archive-lock", json={"locked": True})
+        assert r_lock.status_code == 200
+        assert r_lock.json()["locked"] is True
+        r2 = client.post(f"/api/campaigns/{cid}/message", json={"text": "再问一句"})
+        assert r2.status_code == 400
+
+        # 3. Player clicks 解除封档 -> reopened cleanly
+        r_unlock = client.put(f"/api/campaigns/{cid}/archive-lock", json={"locked": False})
+        assert r_unlock.status_code == 200
+        assert r_unlock.json()["locked"] is False
+        r3 = client.post(f"/api/campaigns/{cid}/message", json={"text": "补问一个细节"})
+        assert r3.status_code == 200
+
+
+
 
 
 

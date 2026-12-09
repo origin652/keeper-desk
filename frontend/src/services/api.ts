@@ -491,6 +491,14 @@ export const api = {
         body: JSON.stringify({ shelved }),
       }
     ),
+  setCampaignArchiveLocked: (id: string, locked: boolean) =>
+    apiJson<{ locked: boolean; meta: CampaignSummary }>(
+      `/api/campaigns/${id}/archive-lock`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ locked }),
+      }
+    ),
   getCampaign: (id: string) => apiJson<CampaignSnapshot>(`/api/campaigns/${id}`),
 
   resumePrequel: (id: string) =>

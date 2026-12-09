@@ -669,6 +669,7 @@ export interface CampaignSummary {
   moduleMode?: 'faithful' | 'reskin' | 'evolve' | ''
   sourceModuleTitle?: string
   shelved?: boolean
+  chatLocked?: boolean
   rulesetId?: string
   rulesetName?: string
   rulesetShortName?: string

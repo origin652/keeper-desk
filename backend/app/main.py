@@ -1816,6 +1816,20 @@ async def shelve_campaign(campaign_id: str, req: ShelveCampaignReq):
     return {"shelved": bool(req.shelved), "meta": meta}
 
 
+class ArchiveLockReq(BaseModel):
+    locked: bool
+
+
+@app.put("/api/campaigns/{campaign_id}/archive-lock")
+async def set_campaign_archive_lock(campaign_id: str, req: ArchiveLockReq):
+    """Allow the player (not KP) to lock or reopen post-epilogue chat after a campaign is archived."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.update_meta({"chatLocked": bool(req.locked)})
+    await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=1.5)
+    return {"locked": bool(req.locked), "meta": meta}
+
+
 @app.get("/api/campaigns")
 async def list_campaigns():
     return {"campaigns": campaign_mgr.list_campaigns()}
@@ -2980,8 +2994,12 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
 
     db = campaign_mgr.get_db(campaign_id)
     meta_check = db.get_meta()
-    if meta_check.get("status") == "archived":
-        raise HTTPException(status_code=400, detail="本局已结团归档，无法继续发送行动。")
+    is_archived_debrief = meta_check.get("status") == "archived"
+    if is_archived_debrief and bool(meta_check.get("chatLocked")):
+        raise HTTPException(
+            status_code=400,
+            detail="本局已由玩家封档锁定，如需继续与守秘人复盘请先解除封档。",
+        )
     busy_now = _get_campaign_busy_state(campaign_id)
     if busy_now["busy"]:
         raise HTTPException(status_code=409, detail=busy_now["reason"] or "当前回合尚未结束，请稍候再发送。")
@@ -3266,12 +3284,22 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
     else:
         kp_input = f"调查员行动：{display_text}{handouts_block}{notes_block}{cast_kp_block}{compose_kp_block}"
 
+    if is_archived_debrief:
+        kp_input = (
+            "[系统说明 · 结团后日谈与复盘商议：本局已标记结团归档，但玩家尚未封档锁盘，仍可自由与你商量善后安排、休整期成长/新法术与组件习得、角色卡微调或索要无保留的幕后真相与暗线复盘。"
+            "请直接自然回应玩家；若涉及更新角色卡数值、背景或已掌握组件，请照常调用工具同步落盘并更新 `investigator.xlsx`。]\n"
+            f"{kp_input}"
+        )
+
     _active_kp_turns.add(campaign_id)
     await _broadcast_busy_state(campaign_id)
 
     async def _run_guarded_turn() -> None:
         try:
-            await _run_kp_turn(campaign_id, kp_input)
+            if is_archived_debrief:
+                await _run_kp_turn(campaign_id, kp_input, enable_post_reactions=False)
+            else:
+                await _run_kp_turn(campaign_id, kp_input)
         finally:
             if campaign_id in _active_kp_turns and campaign_id not in _active_kp_stream_ids:
                 _active_kp_turns.discard(campaign_id)

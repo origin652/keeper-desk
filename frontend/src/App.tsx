@@ -31,6 +31,8 @@ import {
   ShieldCheck,
   GraduationCap,
   Loader2,
+  Lock,
+  Unlock,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { ChatStream } from './components/ChatStream'
@@ -1371,8 +1373,12 @@ export function App() {
       (e.request.kind === 'sanity' || e.request.kind === 'combat_defense')
   )
 
+  const isArchiveLocked = Boolean(
+    activeCampaign?.status === 'archived' && activeCampaign?.chatLocked
+  )
+
   const sendLockReason: string | null = (() => {
-    if (activeCampaign?.status === 'archived') return '本局已结团归档，无法继续发送行动'
+    if (isArchiveLocked) return '本局已由你封档锁定（可点右上角「解除封档」继续复盘）'
     if (prequelState.running || activeCampaign?.status === 'prequel')
       return '正在演化世界背景与前传，请稍候…'
     if (backendBusy.busy) return backendBusy.reason || '当前回合尚未结束，请稍候…'
@@ -2411,14 +2417,44 @@ export function App() {
             )}
 
             {isLiveCampaign && activeCampaign.status === 'archived' && (
-              <button
-                className={`ghost-top-btn novel-top-btn ${novelModalOpen ? 'active' : ''}`}
-                onClick={() => setNovelModalOpen(true)}
-                title="结团后可选：按任意视角一键将本局跑团改编为小说"
-              >
-                <Feather size={14} />
-                <span>{novelGenerating ? '小说生成中…' : '结团小说'}</span>
-              </button>
+              <>
+                <button
+                  className={`ghost-top-btn novel-top-btn ${novelModalOpen ? 'active' : ''}`}
+                  onClick={() => setNovelModalOpen(true)}
+                  title="结团后可选：按任意视角一键将本局跑团改编为小说"
+                >
+                  <Feather size={14} />
+                  <span>{novelGenerating ? '小说生成中…' : '结团小说'}</span>
+                </button>
+                <button
+                  className={`ghost-top-btn ${isArchiveLocked ? 'active' : ''}`}
+                  onClick={async () => {
+                    if (!activeCampaignId) return
+                    try {
+                      const nextLocked = !isArchiveLocked
+                      const res = await api.setCampaignArchiveLocked(activeCampaignId, nextLocked)
+                      setCampaigns((prev) =>
+                        prev.map((c) => (c.id === activeCampaignId ? { ...c, ...res.meta } : c))
+                      )
+                      showToast(
+                        nextLocked
+                          ? '已正式封档锁定本局输入（随时可点「解除封档」重开复盘）'
+                          : '已解除封档锁定，可继续与 KP 商量善后或复盘'
+                      )
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : '操作失败')
+                    }
+                  }}
+                  title={
+                    isArchiveLocked
+                      ? '重新开放本局对话，继续与守秘人商量善后或复盘'
+                      : '聊完善后与复盘后，点此正式封档锁定本局输入'
+                  }
+                >
+                  {isArchiveLocked ? <Unlock size={14} /> : <Lock size={14} />}
+                  <span>{isArchiveLocked ? '解除封档' : '确认封档'}</span>
+                </button>
+              </>
             )}
 
             {(() => {
@@ -2801,12 +2837,44 @@ export function App() {
                   </div>
                 )}
 
+                {isLiveCampaign &&
+                  activeCampaign?.status === 'archived' &&
+                  !isArchiveLocked &&
+                  !sendLockReason && (
+                    <div className="composer-epilogue-bar" role="status">
+                      <span>
+                        已进入结团后日谈与复盘阶段，可继续与 KP 商量善后、成长或询问幕后真相；聊完后由你自行封档。
+                      </span>
+                      <button
+                        type="button"
+                        className="composer-epilogue-lock-btn"
+                        onClick={async () => {
+                          if (!activeCampaignId) return
+                          try {
+                            const res = await api.setCampaignArchiveLocked(activeCampaignId, true)
+                            setCampaigns((prev) =>
+                              prev.map((c) =>
+                                c.id === activeCampaignId ? { ...c, ...res.meta } : c
+                              )
+                            )
+                            showToast('已正式封档锁定本局输入（随时可点右上角「解除封档」重开）')
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '封档失败')
+                          }
+                        }}
+                      >
+                        <Lock size={11} />
+                        <span>确认封档</span>
+                      </button>
+                    </div>
+                  )}
+
                 {sendLockReason && (
                   <div className="composer-lock-hint" role="status" aria-live="polite">
-                    <Loader2 size={12} className="spin" />
+                    {isArchiveLocked ? <Lock size={12} /> : <Loader2 size={12} className="spin" />}
                     <span>
                       {sendLockReason}
-                      {activeCampaign?.status !== 'archived' && !mandatoryPendingDice && !madnessBout?.active
+                      {!isArchiveLocked && !mandatoryPendingDice && !madnessBout?.active
                         ? '（可先输入草稿，完成后自动解锁发送）'
                         : ''}
                     </span>
@@ -2869,7 +2937,7 @@ export function App() {
                     }
                     title={sendLockReason ?? '发送 (Enter)'}
                   >
-                    {sendLockReason && !mandatoryPendingDice && activeCampaign?.status !== 'archived' ? (
+                    {sendLockReason && !mandatoryPendingDice && !isArchiveLocked ? (
                       <Loader2 size={15} className="spin" />
                     ) : (
                       <ArrowUp size={16} />

@@ -3747,6 +3747,47 @@ def test_headless_linux_server_bootstrap_and_proxy_override(tmp_path: Path, monk
     assert app_main._load_runtime_config()["remoteRelayEnabled"] == "true"
     assert app_main._load_runtime_config()["proxyUrl"] == ""
 
+    # 3. Verify zero-exposed-port default for `keeper-server` vs explicit LAN opt-in & desktop sidecar
+    monkeypatch.delenv("KEEPER_DESK_HOST", raising=False)
+    monkeypatch.delenv("KEEPER_DESK_PORT", raising=False)
+    monkeypatch.delenv("KEEPER_DESK_RELAY_ONLY", raising=False)
+
+    headless_default = sidecar_entry._resolve_server_bind(
+        cli_host=None,
+        cli_port=None,
+        cli_relay_only=False,
+        cli_web=False,
+        is_headless_binary=True,
+    )
+    assert headless_default["relayOnly"] is True
+    assert headless_default["host"] == "127.0.0.1"
+    assert headless_default["exposeWeb"] is False
+    assert isinstance(headless_default["port"], int) and headless_default["port"] > 0
+
+    lan_opt_in = sidecar_entry._resolve_server_bind(
+        cli_host="0.0.0.0",
+        cli_port=8765,
+        cli_relay_only=False,
+        cli_web=False,
+        is_headless_binary=True,
+    )
+    assert lan_opt_in["relayOnly"] is False
+    assert lan_opt_in["host"] == "0.0.0.0"
+    assert lan_opt_in["port"] == 8765
+    assert lan_opt_in["exposeWeb"] is True
+
+    desktop_sidecar = sidecar_entry._resolve_server_bind(
+        cli_host=None,
+        cli_port=None,
+        cli_relay_only=False,
+        cli_web=False,
+        is_headless_binary=False,
+    )
+    assert desktop_sidecar["relayOnly"] is False
+    assert desktop_sidecar["host"] == "127.0.0.1"
+    assert desktop_sidecar["port"] == 8765
+    assert desktop_sidecar["exposeWeb"] is True
+
 
 
 

@@ -1,4 +1,5 @@
 # Multi-arch (linux/amd64 & linux/arm64) Keeper Desk Headless Core Server
+# Defaults to ZERO external ports (relay-only mode via outbound Cloudflare E2EE tunnel).
 # Build from repository root:
 #   docker build -f deploy/linux-server/Dockerfile -t keeper-desk-server:latest .
 
@@ -14,8 +15,7 @@ WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    KEEPER_DESK_HOST=0.0.0.0 \
-    KEEPER_DESK_PORT=8765 \
+    KEEPER_DESK_RELAY_ONLY=1 \
     KEEPER_DESK_DATA_DIR=/data
 
 RUN apt-get update \
@@ -29,7 +29,8 @@ COPY backend /app/backend
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
 VOLUME ["/data"]
-EXPOSE 8765
+# No port exposed by default (zero inbound surface).
+# For optional LAN Web UI, pass KEEPER_DESK_HOST=0.0.0.0 KEEPER_DESK_PORT=8765 and publish -p 8765:8765.
 
 # Note: Mount or install the official `agy` CLI and its login state directory (e.g. ~/.gemini / ~/.config)
 # into the container, or set AGY_BINARY if mounted at a custom path.

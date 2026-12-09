@@ -2,9 +2,11 @@
   Keeper Desk · Linux Headless Core Server (amd64 / arm64)
 ====================================================================
 
-This standalone binary bundles the FastAPI CoC 7e rules engine,
-in-process HTTP MCP servers, Cloudflare E2EE remote relay host,
-and the complete React Web UI.
+Default security model: ZERO EXTERNAL PORTS (relay-only mode).
+By default, `keeper-server` binds NO external network interface and
+does NOT occupy port 8765 — it only allocates an ephemeral internal
+127.0.0.1 loopback socket for local `agy` HTTP MCP callbacks and
+connects outbound to your self-hosted Cloudflare E2EE Relay.
 
 Quick Start (3 steps):
 
@@ -13,21 +15,20 @@ Quick Start (3 steps):
      ./keeper-server --login-acp
    (If your network requires a proxy, add: --proxy http://127.0.0.1:7890)
 
-2. Pair with your Cloudflare Worker & start the E2EE Relay:
+2. Pair with your Cloudflare Worker (zero external ports):
      ./keeper-server \
-       --host 0.0.0.0 \
-       --port 8765 \
        --data-dir ~/.local/share/KeeperDesk \
        --device-name "My-Linux-Core" \
-       --pairing-code "KDSYNC1:..." \
-       --relay
+       --pairing-code "KDSYNC1:..."
    (After the first run, `--pairing-code` is persisted in sync_config.json
-    and you only need `--relay` on subsequent runs.)
+    and subsequent runs only need `./keeper-server`!)
+
+   Optional LAN Web UI: if you explicitly want to open a local/LAN web port,
+   pass `--host 0.0.0.0 --port 8765` (or `--web` for 127.0.0.1:8765).
 
 3. Connect from any device:
    - Android APK (`KeeperDesk-Android.apk`): paste the same `KDSYNC1:...` code.
-   - Any PC / Mobile Browser (Remote): open your Cloudflare Worker URL and paste `KDSYNC1:...`.
-   - LAN / Reverse Proxy Browser: open `http://<your-linux-ip>:8765` directly.
+   - Any PC / Mobile Browser: open your Cloudflare Worker URL and paste `KDSYNC1:...`.
 
 For 24/7 background operation, edit `keeper-desk.service` and install it under
 `/etc/systemd/system/keeper-desk.service`, then run:

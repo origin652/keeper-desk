@@ -57,23 +57,20 @@ cd /opt/keeper-desk
 与 Windows 桌面端不同，Linux 无头内核**默认直连**（不预设本地 `7897` 代理）。只有当你显式传入 `--proxy` 或设置环境变量 `KEEPER_DESK_PROXY` / `HTTPS_PROXY` 时才会走代理。
 :::
 
-### 3. 一键绑定配对凭证并启动
+### 3. 一键绑定配对凭证并启动（默认对外零端口暴露）
 
-先按 [端到端加密云同步](/guide/cloud-sync) 准备好你的 Cloudflare Worker 与一键配对凭证（`KDSYNC1:...`），首次启动直接通过命令行导入并拉起加密中继：
+先按 [端到端加密云同步](/guide/cloud-sync) 准备好你的 Cloudflare Worker 与一键配对凭证（`KDSYNC1:...`），首次启动直接通过命令行导入即可：
 
 ```bash
 ./keeper-server \
-  --host 0.0.0.0 \
-  --port 8765 \
   --data-dir ~/.local/share/KeeperDesk \
   --device-name "Home-Linux-Core" \
-  --pairing-code "KDSYNC1:..." \
-  --relay
+  --pairing-code "KDSYNC1:..."
 ```
 
-- 首次传入 `--pairing-code` 后，配置会自动加密保存至数据目录下的 `sync_config.json`（POSIX 权限自动设为 `0600`），并自动开启 `remoteRelayEnabled`；
-- 之后再次启动只需保留 `--relay`，无需再在命令行暴露配对码；
-- 启动成功时终端会打印监听地址、存档目录、`agy` 路径与 E2EE 中继状态。
+- **默认纯中继隐身模式（对外 0 端口、不占 8765）**：`keeper-server` 默认**不监听任何外部网卡、不占用固定端口 8765、也不挂载静态网页**——仅在 `127.0.0.1` 内部申请一个随机临时回环口供本机 `agy` 子进程回调毫秒级 HTTP MCP，全部外部访问仅通过出站 Cloudflare E2EE 加密隧道完成，服务器防火墙无需放行任何入站端口；
+- 首次传入 `--pairing-code` 后，配置会自动加密保存至数据目录下的 `sync_config.json`（POSIX 权限自动设为 `0600`），并自动开启 `remoteRelayEnabled`；之后重启直接运行 `./keeper-server` 即可；
+- **按需开启局域网网页端口**：如果你确实希望在局域网或反向代理后直接用浏览器打开内置前端，只需显式加上 `--host 0.0.0.0 --port 8765`（或 `--web` 监听 `127.0.0.1:8765`）。
 
 ### 4. 配置 `systemd` 开机自启与后台常驻
 
@@ -115,12 +112,14 @@ docker compose logs -f
 
 | CLI 参数 | 对应环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `--host` | `KEEPER_DESK_HOST` | `127.0.0.1` | 监听地址（局域网/Docker 需设为 `0.0.0.0`） |
-| `--port` | `KEEPER_DESK_PORT` | `8765` | HTTP 与 WebSocket 服务端口 |
+| `--relay-only` | `KEEPER_DESK_RELAY_ONLY` | `keeper-server` 默认开启 | 纯中继隐身模式：对外 0 端口、不占 8765（仅内部随机 `127.0.0.1` 回环口供 `agy` MCP 回调）、关闭网页静态挂载 |
+| `--web` | — | 关闭 | 在 `keeper-server` 上显式启用本地 Web UI（默认 `127.0.0.1:8765`） |
+| `--host` | `KEEPER_DESK_HOST` | `keeper-server` 默认不对外监听 | 显式指定 HTTP 监听地址（传入 `0.0.0.0` 即同时开启局域网网页访问） |
+| `--port` | `KEEPER_DESK_PORT` | `keeper-server` 默认随机内部回环口 | 显式指定监听端口（如 `8765`；`0` 表示随机空闲回环口） |
 | `--data-dir` | `KEEPER_DESK_DATA_DIR` | 系统用户数据目录 | 存档、SQLite、规则包与 `sync_config.json` 存放位置 |
 | `--device-name` | `KEEPER_DESK_DEVICE_NAME` | 主机名 | 手机端/远程客户端显示的在线主机名称 |
 | `--pairing-code` | `KEEPER_DESK_PAIRING_CODE` | 空 | 导入 `KDSYNC1:...` 配对凭证并自动开启云同步与 E2EE 中继 |
-| `--relay` | `KEEPER_DESK_RELAY` | `false` | 启动时自动出网连接 Cloudflare E2EE 远程中继（环境变量设 `1`） |
+| `--relay` | `KEEPER_DESK_RELAY` | `keeper-server` 默认开启 | 启动时自动出网连接 Cloudflare E2EE 远程中继 |
 | `--proxy` | `KEEPER_DESK_PROXY` | Linux 默认空（直连） | 可选出网 HTTP/SOCKS 代理地址（传空字符串 `""` 强制直连） |
 | `--check-acp` | — | — | 检查官方 `agy` CLI 路径与版本后退出 |
 | `--login-acp` | — | — | 在当前终端交互式调用官方 `agy acp --login` 后退出 |

@@ -1,18 +1,22 @@
 """Unified PyInstaller entry point for Keeper Desk Desktop Sidecar & Headless Linux Server.
 
 Modes:
-1. Default: starts the FastAPI + WebSocket + In-Process HTTP MCP server on `<host>:<port>`
-   using the OS standard application data directory (unless `--data-dir` / `KEEPER_DESK_DATA_DIR` is given).
-2. `--run-mcp-keeper ...`: delegates stdio directly to `mcp_server/server.py` (zero external Python needed).
-3. `--run-mcp-npc ...`: delegates stdio directly to `mcp_server/npc_memory_server.py`.
-4. `--check-acp`: prints detected official `agy` CLI path and exits (useful on headless Linux servers).
-5. `--login-acp`: delegates interactively to `agy acp --login` on the current TTY (never reads or stores credentials).
+1. Desktop sidecar (`keeper-backend`): starts local FastAPI + WebSocket server on 127.0.0.1:8765.
+2. Linux headless server (`keeper-server` or `--relay-only`): by default opens ZERO external ports
+   and occupies NO fixed port (binds only an ephemeral `127.0.0.1` loopback port for in-process
+   `agy` HTTP MCP callbacks, disables static Web UI, and serves remote clients strictly over
+   outbound Cloudflare E2EE Relay). Pass `--host 0.0.0.0 --port 8765` or `--web` to opt into LAN Web UI.
+3. `--run-mcp-keeper ...`: delegates stdio directly to `mcp_server/server.py` (zero external Python needed).
+4. `--run-mcp-npc ...`: delegates stdio directly to `mcp_server/npc_memory_server.py`.
+5. `--check-acp`: prints detected official `agy` CLI path and exits.
+6. `--login-acp`: delegates interactively to `agy acp --login` on the current TTY.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +28,66 @@ if str(_THIS_DIR) not in sys.path:
 
 def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_headless_server_binary(argv0: str = "") -> bool:
+    """Detect whether we are invoked as the standalone `keeper-server` headless binary."""
+    names = {Path(sys.executable).stem.lower()}
+    if argv0:
+        names.add(Path(argv0).stem.lower())
+    return any(n.startswith("keeper-server") for n in names)
+
+
+def _pick_ephemeral_loopback_port() -> int:
+    """Reserve a free OS-assigned ephemeral TCP port on 127.0.0.1 for internal `agy` MCP callbacks."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _resolve_server_bind(
+    *,
+    cli_host: str | None,
+    cli_port: int | None,
+    cli_relay_only: bool,
+    cli_web: bool,
+    is_headless_binary: bool,
+) -> dict[str, object]:
+    """Resolve final bind host/port and whether static Web UI & relay-only mode are active."""
+    env_host = os.environ.get("KEEPER_DESK_HOST", "").strip()
+    env_port_raw = os.environ.get("KEEPER_DESK_PORT", "").strip()
+    env_port = int(env_port_raw) if env_port_raw.isdigit() else None
+    env_relay_only = _env_truthy("KEEPER_DESK_RELAY_ONLY")
+
+    explicit_host = cli_host if cli_host is not None else (env_host or None)
+    explicit_port = cli_port if cli_port is not None else env_port
+
+    if cli_relay_only:
+        relay_only = True
+    elif cli_web or explicit_host is not None or (explicit_port is not None and explicit_port > 0):
+        relay_only = False
+    elif env_relay_only or is_headless_binary:
+        relay_only = True
+    else:
+        relay_only = False
+
+    if relay_only:
+        host = "127.0.0.1"
+        port = _pick_ephemeral_loopback_port()
+        expose_web = False
+    else:
+        host = explicit_host or "127.0.0.1"
+        port = explicit_port if (explicit_port is not None and explicit_port > 0) else 8765
+        if explicit_port == 0:
+            port = _pick_ephemeral_loopback_port()
+        expose_web = True
+
+    return {
+        "relayOnly": relay_only,
+        "host": host,
+        "port": port,
+        "exposeWeb": expose_web,
+    }
 
 
 def _apply_headless_bootstrap(
@@ -130,8 +194,27 @@ def main() -> None:
         return
 
     parser = argparse.ArgumentParser(description="Keeper Desk Local Sidecar & Headless Core Server")
-    parser.add_argument("--host", default=os.environ.get("KEEPER_DESK_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("KEEPER_DESK_PORT", "8765")))
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="HTTP listen host (omit on keeper-server for zero external ports / relay-only mode)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP listen port (omit on keeper-server to use an internal ephemeral loopback port; 0 = ephemeral)",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Enable local Web UI on 127.0.0.1:8765 (or specified --host/--port) on keeper-server",
+    )
+    parser.add_argument(
+        "--relay-only",
+        action="store_true",
+        help="Force zero external ports & no fixed port (internal loopback MCP only + outbound Cloudflare E2EE relay)",
+    )
     parser.add_argument("--data-dir", default=os.environ.get("KEEPER_DESK_DATA_DIR", ""))
     parser.add_argument(
         "--proxy",
@@ -158,7 +241,6 @@ def main() -> None:
     parser.add_argument("--login-acp", action="store_true", help="Run official `agy acp --login` interactively and exit")
     args = parser.parse_args()
 
-    os.environ["KEEPER_DESK_PORT"] = str(args.port)
     if args.data_dir:
         os.environ["KEEPER_DESK_DATA_DIR"] = args.data_dir
     if args.proxy is not None:
@@ -169,9 +251,28 @@ def main() -> None:
     if args.login_acp:
         raise SystemExit(_run_login_acp(args.proxy))
 
+    is_headless = _is_headless_server_binary(sys.argv[0] if sys.argv else "")
+    bind = _resolve_server_bind(
+        cli_host=args.host,
+        cli_port=args.port,
+        cli_relay_only=args.relay_only,
+        cli_web=args.web,
+        is_headless_binary=is_headless,
+    )
+    host = str(bind["host"])
+    port = int(bind["port"])
+    relay_only = bool(bind["relayOnly"])
+    expose_web = bool(bind["exposeWeb"])
+
+    os.environ["KEEPER_DESK_PORT"] = str(port)
+    if not expose_web:
+        os.environ["KEEPER_DESK_DISABLE_STATIC_UI"] = "1"
+    else:
+        os.environ.pop("KEEPER_DESK_DISABLE_STATIC_UI", None)
+
     info = _apply_headless_bootstrap(
         pairing_code=args.pairing_code,
-        enable_relay=args.relay,
+        enable_relay=bool(args.relay or relay_only),
         device_name=args.device_name,
         proxy_url=args.proxy,
     )
@@ -182,18 +283,21 @@ def main() -> None:
 
     agy_path = find_agy_binary()
     print("============================================================")
-    print(f"  Keeper Desk Core Server")
-    print(f"  Listen URL : http://{args.host}:{args.port}")
+    print("  Keeper Desk Core Server")
+    if relay_only:
+        print(f"  Network    : ZERO EXTERNAL PORTS (relay-only; internal MCP loopback 127.0.0.1:{port})")
+    else:
+        print(f"  Listen URL : http://{host}:{port}")
     print(f"  Data Dir   : {info['dataDir']}")
     print(f"  Device Name: {info['deviceName']}")
     print(f"  Official agy: {agy_path or 'NOT FOUND (install agy CLI or set AGY_BINARY)'}")
     if info["relayEnabled"]:
-        print(f"  E2EE Relay : ENABLED -> {info['workerUrl'] or '(missing Worker URL!)'}")
+        print(f"  E2EE Relay : ENABLED -> {info['workerUrl'] or '(not paired yet! pass --pairing-code KDSYNC1:...)'}")
     else:
         print("  E2EE Relay : disabled (pass --pairing-code KDSYNC1:... or --relay to enable)")
     print("============================================================")
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

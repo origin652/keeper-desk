@@ -6094,11 +6094,12 @@ async def ws_campaign(ws: WebSocket, campaign_id: str):
         hub.disconnect(campaign_id, ws)
 
 
-# Serve built frontend in production if dist/ exists
+# Serve built frontend in production if dist/ exists (unless disabled in relay-only mode)
 _DIST_DIR = (
     Path(getattr(sys, "_MEIPASS", "")) / "frontend_dist"
     if getattr(sys, "frozen", False)
     else _PROJECT_ROOT / "frontend" / "dist"
 )
-if _DIST_DIR.exists():
+_STATIC_UI_DISABLED = os.environ.get("KEEPER_DESK_DISABLE_STATIC_UI", "").strip().lower() in ("1", "true", "yes")
+if _DIST_DIR.exists() and not _STATIC_UI_DISABLED:
     app.mount("/", StaticFiles(directory=str(_DIST_DIR), html=True), name="static")

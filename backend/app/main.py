@@ -64,6 +64,7 @@ from mcp_server.archives import (
     sample_cnmods_coc_module_live,
     sample_free_coc_module_live,
     sample_random_entropy_seeds,
+    sample_scifi_sparks_live,
     search_cnmods_coc_modules,
 )
 from mcp_server.excel_sheet import sync_state_to_excel
@@ -2342,6 +2343,9 @@ async def _run_prequel_background(
         existing_npcs = len(db.list_core_npcs())
         existing_npc_turns = int(db.count_npc_turns())
         skip_session1 = bool(resume and existing_has_memo and existing_has_truth)
+        has_saved_prequel_progress = (
+            existing_npcs > 0 or existing_npc_turns > 0 or existing_has_memo or existing_has_truth
+        )
 
         clean_directive = (kp_directive or "").strip()
         handle = None
@@ -2420,16 +2424,78 @@ async def _run_prequel_background(
         directive_line = f"- {directive_clause}\n" if directive_clause else ""
 
         random_seed_line = ""
+        pre_drawn_sparks: list[dict[str, Any]] = []
         if use_scifi_sparks and not (origin != "original" and m_mode == "faithful"):
             spark_merge_rule = (
-                "本局为长篇沙盒：默认提炼 1 个核心机制，仅当抽中 2 个底层逻辑天然互补、兼容性极高的内核时才可审慎融合（没有合适组合绝不硬缝）"
+                "本局为长篇沙盒：默认择定 1 枚核心种子，仅当其中 2 枚底层逻辑天然互补、兼容性极高时才可审慎融合（没有合适组合绝不硬缝）"
                 if scope == "long"
-                else "本局最多只提炼 1 个最凝练的核心内核（绝不硬凑多个不搭的异常机制）"
+                else "本局最多只择定 1 枚最凝练的核心种子（绝不硬凑多枚不搭的异常机制）"
             )
-            spark_clause = (
-                f"玩家已开启【奇思脑洞盲盒】：请调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按局单池抽取并统一去壳整理，**本局仅可调用 1 次**）。"
-                f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局，更严禁照搬原故事外壳、组织名称或人名；{spark_merge_rule}，将其彻底去壳降维缝合进不可归约超自然核心（若均不契合可直接全部舍弃）。"
-            )
+            if not skip_session1 and not has_saved_prequel_progress:
+                existing_sparks_kv = db.get_kv("scifi_sparks_used")
+                if (
+                    isinstance(existing_sparks_kv, dict)
+                    and existing_sparks_kv.get("called")
+                    and (existing_sparks_kv.get("sparks") or [])
+                ):
+                    pre_drawn_sparks = list(existing_sparks_kv.get("sparks") or [])
+                else:
+                    await _record_prequel_activity(campaign_id, "正在预抽奇思灵感盲盒，提炼核心机制种子…")
+                    try:
+                        hist_for_sparks = read_structured_history(
+                            campaign_mgr.history_file,
+                            exclude_campaign_id=campaign_id,
+                        )
+                        exclude_spark_titles = set(
+                            hist_for_sparks.get("avoid_dimensions", {}).get("used_spark_titles") or []
+                        )
+                        recent_recs = hist_for_sparks.get("structured_records") or []
+                        last_spark_titles = (
+                            list(recent_recs[-1].get("sparkTitles") or []) if recent_recs else []
+                        )
+                        proxy_seed = resolve_archive_proxy(campaign_mgr.history_file)
+                        pre_res = await asyncio.to_thread(
+                            sample_scifi_sparks_live,
+                            count=6,
+                            topic_hint="",
+                            exclude_titles=exclude_spark_titles,
+                            proxy_url=proxy_seed,
+                            recent_spark_titles=last_spark_titles,
+                        )
+                        drawn_list = list((pre_res or {}).get("sparks") or [])
+                        if drawn_list:
+                            pre_drawn_sparks = drawn_list
+                            db.set_kv(
+                                "scifi_sparks_used",
+                                {
+                                    "called": True,
+                                    "requestedCount": pre_res.get("requestedCount"),
+                                    "splitSummary": pre_res.get("splitSummary"),
+                                    "sparks": pre_drawn_sparks,
+                                },
+                            )
+                    except Exception:
+                        pre_drawn_sparks = []
+
+            if pre_drawn_sparks:
+                formatted_sparks = "\n\n".join(
+                    f"【{s.get('title') or f'灵感种子 #{idx}'}】\n{str(s.get('plot') or '').strip()}"
+                    for idx, s in enumerate(pre_drawn_sparks, 1)
+                    if str(s.get("plot") or "").strip()
+                )
+                spark_clause = (
+                    "玩家已开启【奇思脑洞盲盒】，系统已为你预先抽好本次 6 枚灵感种子并自动落盘（**无需再调用 `sample_scifi_sparks`**）。\n"
+                    f"  - **先定核、再反推全局**：请将下方盲盒作为本局构思的**第一起点**，{spark_merge_rule}（多抽仅用于扩大挑选面，严禁硬塞多篇）；\n"
+                    "  - **严守「剥壳不剥核」原则**：\n"
+                    "    * **剥壳**：彻底剥去原故事的地球人名、现代收容/机构组织、未来科技或太空皮肤，绝不照搬表层外壳；\n"
+                    "    * **不剥核**：**必须深度保留并完整转译所选种子最核心的反直觉法则、关键反转、因果/认知悖论或两难困境结构**，让它真正成为本局不可归约的超自然骨架与破案关键机制，再围绕该核心机制逆向搭建最贴合所选世界观的舞台、人物关系与人间张力（绝不沦为无关紧要的背景点缀；仅当全部种子均实在不契合时才可全部舍弃、独立构思）。\n"
+                    f"【本次预抽奇思盲盒种子】\n{formatted_sparks}"
+                )
+            else:
+                spark_clause = (
+                    f"玩家已开启【奇思脑洞盲盒】：请优先调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按局单池抽取并统一去壳整理，**本局仅可调用 1 次**）。"
+                    f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局；{spark_merge_rule}，严守「剥壳不剥核」——彻底剥去原故事外壳、组织名称与人名，同时深度保留并完整转译所选种子最核心的反直觉法则、关键反转或困境结构，再围绕它逆向搭建舞台与人间张力（若均不契合可直接全部舍弃）。"
+                )
         elif origin == "original" and not skip_session1:
             proxy_seed = resolve_archive_proxy(campaign_mgr.history_file)
             seed_res = await asyncio.to_thread(
@@ -2500,6 +2566,16 @@ async def _run_prequel_background(
                 "全部落盘完成后，只回复“前传归档完成”即可。"
             )
         else:
+            step2_core_line = (
+                "2. **先定核、再反推全局**：请先从上方系统预抽的奇思盲盒种子中择定最具独特机制与反转的 1 枚（长团仅天然互补时可合 2），"
+                "严守「剥壳不剥核」深度保留并完整转译其核心反直觉法则、关键反转或困境结构，再围绕它逆向搭建最贴合所选世界观的舞台与人间处境；"
+                "构思请尽可能发散开阔，同时务必严格贴合所选世界观肌理并保证每一环因果逻辑严密自洽；再按需用 `search_web`（若开启）核对年代风貌与人物身份，"
+                "最终定稿严格咬合的双层真相（`truth_archive` 必须显式写清【第一层：人间张力与现实处境】与【第二层：不可归约的超自然核心】）。\n"
+                if pre_drawn_sparks
+                else "2. 先确立本局的核心反常机制与人间处境（若开启盲盒，优先调用 `sample_scifi_sparks` 抽取灵感并严守「剥壳不剥核」定核）："
+                "构思请尽可能发散开阔，同时务必严格贴合所选世界观肌理并保证每一环因果逻辑严密自洽；再按需用 `search_web`（若开启）核对年代风貌与人物身份，"
+                "最终定稿严格咬合的双层真相（`truth_archive` 必须显式写清【第一层：人间张力与现实处境】与【第二层：不可归约的超自然核心】）。\n"
+            )
             prequel_prompt = (
                 "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
                 "现在开始【静默创世与前传演化】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
@@ -2510,7 +2586,7 @@ async def _run_prequel_background(
                 f"- {spark_clause}\n"
                 "请按以下流程静默完成前传准备并落盘：\n"
                 "1. 调用 `read_play_history()` 检查过往四维避重记录，不仅避开近期用过的时空与行业，更要主动避开与近期对局同构的异常形态、凡人介入关系、角色职能配比与调查切入方式。\n"
-                "2. 先确立本局的核心反常机制与人间处境（若开启盲盒，优先调用 `sample_scifi_sparks` 抽取灵感定核）：构思请尽可能发散开阔，同时务必严格贴合所选世界观肌理并保证每一环因果逻辑严密自洽；再按需用 `search_web`（若开启）核对年代风貌与人物身份，最终定稿严格咬合的双层真相（`truth_archive` 必须显式写清【第一层：人间张力与现实处境】与【第二层：不可归约的超自然核心】）。\n"
+                f"{step2_core_line}"
                 "3. 按本局体量预算，调用 `register_core_npc` 登记各位核心角色的基础档案、专属 `voice_profile` 声线语态与初始第一人称记忆；再调用 `consult_core_npc(npc_id, scene_observation, mode='prequel')` 在物理隔离通道中推演 2~4 拍前传碰撞，由你结算客观后果与现实残留痕迹。\n"
                 "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整存下前传脉络、双层真相档案与开局现场现状；调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=...)` 写入摘要与四维避重标签。\n"
                 "全部落盘完成后，只回复“前传归档完成”即可。"
@@ -2527,9 +2603,6 @@ async def _run_prequel_background(
         if prequel_rs_overlay:
             prequel_prompt = f"{prequel_prompt}\n\n---\n{prequel_rs_overlay}"
 
-        has_saved_prequel_progress = (
-            existing_npcs > 0 or existing_npc_turns > 0 or existing_has_memo or existing_has_truth
-        )
         if resume and has_saved_prequel_progress:
             prequel_prompt += (
                 "\n\n【重要 · 断点续接演化】本次前传此前在中途意外中断，但数据库中已完整保留部分已完成进度"
@@ -2601,13 +2674,22 @@ async def _run_prequel_background(
                     )
                 if contrast_parts:
                     contrast_block = "\n".join(f"- {p}" for p in contrast_parts)
-                    prequel_prompt += (
-                        "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
-                        f"{contrast_block}\n"
-                        "请尽可能发散构思，大胆探索与上述参照截然不同的底层异常机制、人际关系格局与叙事切入视角；"
-                        "同时务必确保每一个设定、角色动机与因果链条都严格贴合所选世界观并具备严密逻辑自洽。"
-                        "先在脑中另拟 2 个全新雏形（无需为被淘汰方案调用工具），从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
-                    )
+                    if pre_drawn_sparks:
+                        prequel_prompt += (
+                            "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
+                            f"{contrast_block}\n"
+                            "请改以本次系统预抽的【奇思脑洞盲盒】种子为真正的第一起点，先挑定 1 枚核心机制与反转最惊艳的种子并严守「剥壳不剥核」深度保留其核心法则与反转结构，"
+                            "再在脑中构思 2 种与上述反面参照截然不同、且严格贴合所选世界观与因果逻辑自洽的转译落地方式（无需为被淘汰方案调用工具），"
+                            "择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
+                        )
+                    else:
+                        prequel_prompt += (
+                            "\n\n【反套路发散指令】请将以下默认路径与近期结构整体作为反面参照并彻底弃用：\n"
+                            f"{contrast_block}\n"
+                            "请尽可能发散构思，大胆探索与上述参照截然不同的底层异常机制、人际关系格局与叙事切入视角；"
+                            "同时务必确保每一个设定、角色动机与因果链条都严格贴合所选世界观并具备严密逻辑自洽。"
+                            "先在脑中另拟 2 个全新雏形（无需为被淘汰方案调用工具），从中择优其一作为本局真实方案正式推进后续检索、角色登记与前传推演。"
+                        )
 
             # Suppress streaming chunks during silent prequel evolution so user only sees clean loader.
             # Generous 30-minute timeout since deep multi-agent prequel evolution is not latency-constrained.

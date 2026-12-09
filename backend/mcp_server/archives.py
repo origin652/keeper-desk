@@ -421,7 +421,7 @@ def _extract_plot_section(
         if stop:
             body = body[: stop.start()]
         cleaned = clean_text(body, max_len=max_len)
-        min_len = 140 if require_plot_section else 40
+        min_len = 260 if require_plot_section else 40
         if len(cleaned) >= min_len:
             return cleaned
     if require_plot_section:
@@ -859,9 +859,10 @@ def sample_scifi_sparks_live(
         "sparks": sparks,
         "error": err_msg,
         "guidance": (
-            "本局奇思脑洞盲盒已抽取完毕（限 1 次）。多抽几条仅用于扩大挑选面，严禁为了“不浪费”把多条硬凑在一起，"
-            "更严禁照搬原故事外壳、现代收容组织、未来科技、太空设定或原人名：请提炼其中最独特的一枚核心反常机制，"
-            "彻底去壳重铸并自然融入本局所选世界观与时代肌理。"
+            "本局奇思脑洞盲盒已抽取完毕（限 1 次）。多抽几条仅用于扩大挑选面，严禁为了“不浪费”把多条硬凑在一起。"
+            "请严守「剥壳不剥核」原则：\n"
+            "- **剥壳**：彻底剥去原故事的地球人名、现代收容组织、未来科技或太空外壳，绝不照搬表层皮肤；\n"
+            "- **不剥核**：必须深度保留并完整转译所选种子最核心的反直觉法则、关键反转或两难困境结构，让它成为本局不可归约的超自然骨架与破案关键机制，再围绕它逆向搭建最贴合所选世界观的舞台与人间张力（绝不沦为无关紧要的背景点缀）。\n"
             "短团与标准团最多只取 1 个核心内核；仅长篇沙盒在两条内核底层逻辑天然互补时才可审慎合并最多 2 个；若均不契合请直接全部舍弃。"
         ),
     }

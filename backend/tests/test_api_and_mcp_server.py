@@ -3259,6 +3259,125 @@ def test_archived_campaign_allows_debrief_chat_until_player_locks(tmp_path: Path
         assert r3.status_code == 200
 
 
+def test_spark_first_predraw_and_core_preservation(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+    from mcp_server.archives import _extract_plot_section
+
+    # 1. Plot extraction threshold raised to 260 chars to skip thin stubs
+    thin_body = "A scientist builds a tiny clock that skips five seconds every midnight and confuses his neighbor."
+    thin_article = f"Clockwork Stub is a science fiction short story.\n\nPlot\n\n{thin_body}\n\nReception\nShort."
+    assert len(thin_body) < 260
+    assert _extract_plot_section(thin_article, max_len=1500, require_plot_section=True) == ""
+
+    # 2. Pre-draw sparks BEFORE Session #1 and anchor contrastive pivot + core preservation
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(
+        preference="海边钟楼奇案",
+        use_real_event_search=False,
+        use_scifi_sparks=True,
+        campaign_scope="standard",
+    )
+    cid = meta["id"]
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    fake_sparks = [
+        {
+            "title": "灵感种子 #1",
+            "internalKey": "The Counterfactual Tide",
+            "source": "奇思灵感盲盒",
+            "url": "",
+            "plot": "Every time a lighthouse keeper logs a ship that never arrived, the vessel's drowned crew slowly overwrites living townsfolk who share their surnames, until the keeper realizes his own ledger entries are deciding who survives the storm.",
+        },
+        {
+            "title": "灵感种子 #2",
+            "internalKey": "Echoes of Glass",
+            "source": "奇思灵感盲盒",
+            "url": "",
+            "plot": "A glassblower discovers his blown lenses capture thirty seconds of unspoken intent from whoever stands behind the furnace, revealing an impossible crime that has not yet happened.",
+        },
+    ]
+    draw_calls: list[dict] = []
+
+    def _fake_predraw(**kwargs):
+        draw_calls.append(kwargs)
+        return {
+            "allowed": True,
+            "pool": "literature",
+            "requestedCount": 6,
+            "count": len(fake_sparks),
+            "splitSummary": {"pool": "literature", "literature": len(fake_sparks), "anomaly": 0},
+            "sparks": fake_sparks,
+        }
+
+    monkeypatch.setattr(app_main, "sample_scifi_sparks_live", _fake_predraw)
+
+    session_counter = {"n": 0}
+    prompts: list[tuple[int, str]] = []
+
+    async def _fake_ensure(campaign_id: str):
+        session_counter["n"] += 1
+        return SimpleNamespace(
+            session_id=f"sess-{session_counter['n']}",
+            is_fresh_session=True,
+            available_models=[],
+            current_model_id="",
+        )
+
+    async def _fake_reset(campaign_id: str):
+        return None
+
+    async def _fake_send(handle, prompt: str, suppress_stream: bool = False, timeout: int = 300):
+        prompts.append((session_counter["n"], prompt))
+        if session_counter["n"] == 1:
+            return "默认套路初稿：码头失踪案" if len(prompts) == 1 else "前传归档完成"
+        return "潮声拍打着海堤，请告诉我你想扮演的调查员。"
+
+    monkeypatch.setattr(app_main, "_ensure_campaign_session", _fake_ensure)
+    monkeypatch.setattr(app_main.acp_mgr, "reset_campaign_session", _fake_reset)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send)
+
+    asyncio.run(
+        app_main._run_prequel_background(
+            cid,
+            preference="海边钟楼奇案",
+            use_real_event_search=False,
+            use_scifi_sparks=True,
+            campaign_scope="standard",
+        )
+    )
+
+    assert len(draw_calls) == 1
+    assert draw_calls[0]["count"] == 6
+    assert len(prompts) == 3
+
+    # Step 1a blind-bait stays blind to sparks
+    assert "The Counterfactual Tide" not in prompts[0][1]
+    assert "lighthouse keeper logs a ship" not in prompts[0][1]
+
+    # Step 1b injects pre-drawn plots + 「剥壳不剥核」 + skips MCP re-draw + anchors anti-cliché pivot
+    main_prequel = prompts[1][1]
+    assert "无需再调用 `sample_scifi_sparks`" in main_prequel
+    assert "剥壳不剥核" in main_prequel
+    assert "【灵感种子 #1】" in main_prequel
+    assert "lighthouse keeper logs a ship" in main_prequel
+    assert "The Counterfactual Tide" not in main_prequel  # internalKey never leaked to KP
+    assert "改以本次系统预抽的【奇思脑洞盲盒】种子为真正的第一起点" in main_prequel
+
+    # Persisted in DB and enforces MCP 1-shot lock
+    db = cm.get_db(cid)
+    saved = db.get_kv("scifi_sparks_used")
+    assert saved["called"] is True
+    assert len(saved["sparks"]) == 2
+    with mcp_srv.use_campaign_context(db, cm.campaign_dir(cid), tmp_path / "history.txt"):
+        blocked = mcp_srv.sample_scifi_sparks(count=6)
+        assert blocked["allowed"] is False
+        assert blocked["already_drawn"] is True
+
+
+
 
 
 

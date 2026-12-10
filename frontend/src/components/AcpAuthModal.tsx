@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw } from 'lucide-react'
-import type { AcpAuthStatus, AcpQuotaResponse } from '../services/api'
+import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff } from 'lucide-react'
+import { api, type AcpAuthStatus, type AcpQuotaResponse, type RuntimeConfigPayload } from '../services/api'
 import { formatResetCountdown, quotaTone } from '../utils/quotaFormat'
 
 interface AcpAuthModalProps {
@@ -21,11 +21,7 @@ interface AcpAuthModalProps {
     kpThoughtLevel?: string
     npcModelTier?: string
   }) => void
-  onSaveRuntime: (cfg: {
-    acpTarget: 'windows' | 'wsl'
-    wslDistro: string
-    proxyUrl: string
-  }) => Promise<void>
+  onSaveRuntime: (cfg: RuntimeConfigPayload) => Promise<void>
 }
 
 const NPC_TIER_OPTS = [
@@ -51,22 +47,46 @@ export function AcpAuthModal({
   onUpdateConfig,
   onSaveRuntime,
 }: AcpAuthModalProps) {
-  const [acpTarget, setAcpTarget] = useState<'windows' | 'wsl'>('windows')
+  const [engineMode, setEngineMode] = useState<'acp' | 'openai_api'>('acp')
+  const [acpTarget, setAcpTarget] = useState<'windows' | 'wsl' | 'native'>('windows')
   const [wslDistro, setWslDistro] = useState('Ubuntu-24.04')
   const [proxyUrl, setProxyUrl] = useState('http://127.0.0.1:7897')
+
+  // Minimal 5 fields for OpenAI-compatible API key mode
+  const [apiBaseUrl, setApiBaseUrl] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [showApiKey, setShowApiKey] = useState(false)
+  const [apiModel, setApiModel] = useState('')
+  const [apiMaxContext, setApiMaxContext] = useState('128000')
+  const [apiMaxOutput, setApiMaxOutput] = useState('8192')
+
+  const [probingModels, setProbingModels] = useState(false)
+  const [probedModels, setProbedModels] = useState<string[]>([])
+  const [probeMsg, setProbeMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [applyingRuntime, setApplyingRuntime] = useState(false)
 
   useEffect(() => {
     if (open && status) {
+      setEngineMode(status.engineMode === 'openai_api' ? 'openai_api' : 'acp')
       if (status.acpTarget) setAcpTarget(status.acpTarget)
       if (status.wslDistro) setWslDistro(status.wslDistro)
       if (status.proxyUrl !== undefined) setProxyUrl(status.proxyUrl)
+      if (status.apiBaseUrl !== undefined) setApiBaseUrl(status.apiBaseUrl)
+      if (status.apiModel !== undefined) setApiModel(status.apiModel)
+      if (status.apiMaxContext) setApiMaxContext(String(status.apiMaxContext))
+      if (status.apiMaxOutput) setApiMaxOutput(String(status.apiMaxOutput))
+      setApiKey('')
+      setProbeMsg(null)
+      if (status.engineMode === 'openai_api' && status.availableModels?.length) {
+        setProbedModels(status.availableModels.map((m) => m.modelId))
+      }
     }
   }, [open, status])
 
   if (!open) return null
 
   const connected = Boolean(status?.connected)
+  const activeEngine = status?.engineMode === 'openai_api' ? 'openai_api' : 'acp'
   const modelOptions = status?.modelOptions ?? []
   const thoughtOptions = status?.thoughtOptions ?? [
     { value: 'low', name: 'Low' },
@@ -75,17 +95,74 @@ export function AcpAuthModal({
     { value: 'xhigh', name: 'Extra' },
   ]
 
-  const runtimeDirty =
+  const acpDirty =
+    engineMode !== activeEngine ||
     acpTarget !== (status?.acpTarget ?? 'windows') ||
     wslDistro !== (status?.wslDistro ?? 'Ubuntu-24.04') ||
     proxyUrl !== (status?.proxyUrl ?? '')
 
+  const parsedMaxCtx = Math.max(4096, Number.parseInt(apiMaxContext, 10) || 128000)
+  const parsedMaxOut = Math.max(256, Number.parseInt(apiMaxOutput, 10) || 8192)
+  const apiDirty =
+    engineMode !== activeEngine ||
+    apiBaseUrl.trim() !== (status?.apiBaseUrl ?? '') ||
+    apiKey.trim().length > 0 ||
+    apiModel.trim() !== (status?.apiModel ?? '') ||
+    parsedMaxCtx !== (status?.apiMaxContext ?? 128000) ||
+    parsedMaxOut !== (status?.apiMaxOutput ?? 8192) ||
+    proxyUrl !== (status?.proxyUrl ?? '')
+
   const handleApplyRuntime = async () => {
     setApplyingRuntime(true)
+    setProbeMsg(null)
     try {
-      await onSaveRuntime({ acpTarget, wslDistro, proxyUrl })
+      await onSaveRuntime({
+        engineMode,
+        acpTarget,
+        wslDistro,
+        proxyUrl,
+        apiBaseUrl: apiBaseUrl.trim(),
+        apiKey: apiKey.trim() || undefined,
+        apiModel: apiModel.trim(),
+        apiMaxContext: parsedMaxCtx,
+        apiMaxOutput: parsedMaxOut,
+      })
+      setApiKey('')
     } finally {
       setApplyingRuntime(false)
+    }
+  }
+
+  const handleProbeModels = async () => {
+    if (!apiBaseUrl.trim()) {
+      setProbeMsg({ ok: false, text: '请先填写 API 地址（例如 https://api.openai.com/v1）' })
+      return
+    }
+    if (!apiKey.trim() && !status?.apiHasKey) {
+      setProbeMsg({ ok: false, text: '请先填写 API 密钥' })
+      return
+    }
+    setProbingModels(true)
+    setProbeMsg(null)
+    try {
+      const res = await api.probeApiModels({
+        apiBaseUrl: apiBaseUrl.trim(),
+        apiKey: apiKey.trim() || undefined,
+        proxyUrl,
+      })
+      const ids = (res.models || []).map((m) => m.modelId).filter(Boolean)
+      setProbedModels(ids)
+      if (ids.length > 0 && !apiModel.trim()) {
+        setApiModel(ids[0])
+      }
+      setProbeMsg({
+        ok: true,
+        text: ids.length > 0 ? `连接成功，发现 ${ids.length} 个可用模型` : '连接成功（服务端未返回模型列表，可手动填写模型名）',
+      })
+    } catch (err) {
+      setProbeMsg({ ok: false, text: String(err) })
+    } finally {
+      setProbingModels(false)
     }
   }
 
@@ -99,8 +176,8 @@ export function AcpAuthModal({
       >
         <div className="modal-header">
           <div>
-            <div className="modal-kicker">AGENT CLIENT PROTOCOL · 模型与运行环境</div>
-            <h2 className="modal-title">Antigravity ACP 设置</h2>
+            <div className="modal-kicker">MODEL ENGINE · 守秘人驱动引擎</div>
+            <h2 className="modal-title">模型引擎与运行环境</h2>
           </div>
           <button className="icon-btn" onClick={onClose}>
             <X size={16} />
@@ -108,6 +185,65 @@ export function AcpAuthModal({
         </div>
 
         <div className="modal-body">
+          {/* Engine Mode Segmented Switcher */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 6,
+              padding: 4,
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--bg-canvas)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setEngineMode('acp')}
+              style={{
+                padding: '7px 10px',
+                borderRadius: 'calc(var(--radius-sm) - 2px)',
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                fontWeight: engineMode === 'acp' ? 600 : 500,
+                background: engineMode === 'acp' ? 'var(--bg-surface)' : 'transparent',
+                color: engineMode === 'acp' ? 'var(--text-primary)' : 'var(--text-muted)',
+                boxShadow: engineMode === 'acp' ? 'var(--shadow-sm)' : 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+              }}
+            >
+              <Terminal size={13} />
+              官方 ACP
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngineMode('openai_api')}
+              style={{
+                padding: '7px 10px',
+                borderRadius: 'calc(var(--radius-sm) - 2px)',
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                fontWeight: engineMode === 'openai_api' ? 600 : 500,
+                background: engineMode === 'openai_api' ? 'var(--bg-surface)' : 'transparent',
+                color: engineMode === 'openai_api' ? 'var(--text-primary)' : 'var(--text-muted)',
+                boxShadow: engineMode === 'openai_api' ? 'var(--shadow-sm)' : 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+              }}
+            >
+              <KeyRound size={13} />
+              自定义 API（OpenAI）
+            </button>
+          </div>
+
+          {/* Live Status Card */}
           <div
             style={{
               padding: '10px 12px',
@@ -126,19 +262,21 @@ export function AcpAuthModal({
                 className="tabular"
                 style={{ color: backendOnline ? 'var(--ok)' : 'var(--danger)' }}
               >
-                {backendOnline ? '127.0.0.1:8765 · 在线' : '未连接'}
+                {backendOnline ? '在线' : '未连接'}
               </span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-muted)' }}>当前引擎</span>
+              <span style={{ color: 'var(--text-muted)' }}>当前生效引擎</span>
               <span className="tabular">
-                {status?.version
-                  ? `${status.acpTarget === 'wsl' ? `WSL (${status.wslDistro})` : 'Windows'} · v${status.version}`
-                  : '未检测到 agy'}
+                {activeEngine === 'openai_api'
+                  ? `自定义 API · ${status?.apiModel || '未填模型'}`
+                  : status?.version
+                    ? `${status.acpTarget === 'wsl' ? `WSL (${status.wslDistro})` : '本机 ACP'} · v${status.version}`
+                    : '未检测到 agy'}
               </span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-muted)' }}>鉴权状态</span>
+              <span style={{ color: 'var(--text-muted)' }}>连接状态</span>
               <span
                 style={{
                   color: connected ? 'var(--ok)' : 'var(--danger)',
@@ -149,10 +287,14 @@ export function AcpAuthModal({
                 }}
               >
                 <CheckCircle2 size={13} />
-                {connected ? 'ACP 握手就绪' : status?.error || '待登录'}
+                {connected
+                  ? activeEngine === 'openai_api'
+                    ? 'API 就绪'
+                    : 'ACP 握手就绪'
+                  : status?.error || '未就绪'}
               </span>
             </div>
-            {connected && status?.subscriptionTier && (
+            {connected && activeEngine === 'acp' && status?.subscriptionTier && (
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-muted)' }}>当前订阅</span>
                 <span style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
@@ -162,185 +304,368 @@ export function AcpAuthModal({
             )}
           </div>
 
-          {connected && quota?.supported && quota.groups.length > 0 && (
-            <div className="modal-quota-box">
-              <div className="modal-quota-head">
-                <span>账号额度剩余（agy usage）</span>
-                {onRefreshQuota && (
+          {engineMode === 'openai_api' ? (
+            <>
+              <div className="field-group">
+                <label className="field-label">API 地址（OpenAI 兼容 Base URL）</label>
+                <input
+                  className="field-input tabular"
+                  placeholder="https://api.openai.com/v1"
+                  value={apiBaseUrl}
+                  onChange={(e) => setApiBaseUrl(e.target.value)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">API 密钥（仅保存在本机）</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="field-input tabular"
+                    type={showApiKey ? 'text' : 'password'}
+                    placeholder={
+                      status?.apiHasKey
+                        ? `已保存 (${status.apiKeyPreview || '****'})，留空保持不变`
+                        : 'sk-... 或服务商提供的 Bearer Key'
+                    }
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    style={{ flex: 1 }}
+                  />
                   <button
                     type="button"
-                    className="modal-quota-refresh"
-                    disabled={quotaRefreshing}
-                    onClick={onRefreshQuota}
+                    className="icon-btn"
+                    title={showApiKey ? '隐藏密钥' : '显示密钥'}
+                    onClick={() => setShowApiKey((v) => !v)}
                   >
-                    <RefreshCw size={11} className={quotaRefreshing ? 'spin' : ''} />
-                    {quotaRefreshing ? '刷新中…' : '刷新'}
+                    {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
                   </button>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">模型名称</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="field-input tabular"
+                    placeholder="例如 gpt-4o / deepseek-chat / step-5"
+                    value={apiModel}
+                    onChange={(e) => setApiModel(e.target.value)}
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={!backendOnline || probingModels}
+                    onClick={() => void handleProbeModels()}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    <RefreshCw size={12} className={probingModels ? 'spin' : ''} />
+                    {probingModels ? '探测中…' : '拉取模型'}
+                  </button>
+                </div>
+                {probedModels.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6 }}>
+                    {probedModels.slice(0, 12).map((mid) => (
+                      <button
+                        key={mid}
+                        type="button"
+                        onClick={() => setApiModel(mid)}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: 999,
+                          fontSize: 11.5,
+                          cursor: 'pointer',
+                          border:
+                            apiModel.trim() === mid
+                              ? '1px solid var(--accent)'
+                              : '1px solid var(--border-subtle)',
+                          background:
+                            apiModel.trim() === mid ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+                          color:
+                            apiModel.trim() === mid ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {mid}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {probeMsg && (
+                  <div
+                    style={{
+                      marginTop: 5,
+                      fontSize: 11.5,
+                      color: probeMsg.ok ? 'var(--ok)' : 'var(--danger)',
+                    }}
+                  >
+                    {probeMsg.text}
+                  </div>
                 )}
               </div>
-              {quota.groups.map((grp) => (
-                <div key={grp.name} className="modal-quota-group">
-                  <div className="modal-quota-group-title">
-                    <strong>{grp.name}</strong>
-                    {grp.description && (
-                      <span className="modal-quota-group-desc">
-                        {grp.description.replace(/^Models within this group:\s*/i, '')}
-                      </span>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="field-group">
+                  <label className="field-label">最大上下文（Tokens）</label>
+                  <input
+                    className="field-input tabular"
+                    type="number"
+                    min={4096}
+                    step={1024}
+                    value={apiMaxContext}
+                    onChange={(e) => setApiMaxContext(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">最大输出上下文（Tokens）</label>
+                  <input
+                    className="field-input tabular"
+                    type="number"
+                    min={256}
+                    step={256}
+                    value={apiMaxOutput}
+                    onChange={(e) => setApiMaxOutput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">出网代理（可选，直连请留空）</label>
+                <input
+                  className="field-input tabular"
+                  placeholder="留空则直连；需要代理时填 http://127.0.0.1:7897"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                />
+              </div>
+
+              <button
+                className="btn-primary"
+                disabled={
+                  !backendOnline ||
+                  applyingRuntime ||
+                  !apiBaseUrl.trim() ||
+                  !apiModel.trim() ||
+                  (!apiKey.trim() && !status?.apiHasKey)
+                }
+                onClick={() => void handleApplyRuntime()}
+                style={{ width: '100%' }}
+              >
+                {applyingRuntime
+                  ? '正在保存并检测 API 连接…'
+                  : activeEngine === 'openai_api'
+                    ? apiDirty
+                      ? '保存 API 配置'
+                      : '重新检测 API 连接'
+                    : '保存并切换到自定义 API 模式'}
+              </button>
+
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 9,
+                  alignItems: 'flex-start',
+                  fontSize: 11.5,
+                  lineHeight: 1.55,
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <ShieldCheck
+                  size={15}
+                  style={{ color: 'var(--ok)', flexShrink: 0, marginTop: 2 }}
+                />
+                <span>
+                  API 密钥仅加密或受限权限保存在本机配置中，不会随云同步上传；KP 暗仓工具与独立核心 NPC 隔离会话均在进程内原生运行。
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              {connected && activeEngine === 'acp' && quota?.supported && quota.groups.length > 0 && (
+                <div className="modal-quota-box">
+                  <div className="modal-quota-head">
+                    <span>账号额度剩余（agy usage）</span>
+                    {onRefreshQuota && (
+                      <button
+                        type="button"
+                        className="modal-quota-refresh"
+                        disabled={quotaRefreshing}
+                        onClick={onRefreshQuota}
+                      >
+                        <RefreshCw size={11} className={quotaRefreshing ? 'spin' : ''} />
+                        {quotaRefreshing ? '刷新中…' : '刷新'}
+                      </button>
                     )}
                   </div>
-                  <div className="modal-quota-buckets">
-                    {grp.buckets.map((b) => {
-                      const tone = quotaTone(b.remainingPercent)
-                      const resetLabel = formatResetCountdown(b.resetTime)
-                      return (
-                        <div key={b.id} className="modal-quota-bucket">
-                          <div className="modal-quota-bucket-row">
-                            <span className="modal-quota-bucket-name">
-                              {b.window === '5h'
-                                ? '5 小时额度'
-                                : b.window === 'weekly'
-                                  ? '每周额度'
-                                  : b.name || b.label}
-                            </span>
-                            <span className="modal-quota-bucket-meta tabular">
-                              {resetLabel && (
-                                <span className="modal-quota-reset">{resetLabel}</span>
-                              )}
-                              <strong className={`acp-quota-pct ${tone}`}>
-                                {b.remainingPercent}%
-                              </strong>
-                            </span>
-                          </div>
-                          <div className="acp-quota-track modal">
-                            <div
-                              className={`acp-quota-fill ${tone}`}
-                              style={{ width: `${Math.max(2, b.remainingPercent)}%` }}
-                            />
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
+                  {quota.groups.map((grp) => (
+                    <div key={grp.name} className="modal-quota-group">
+                      <div className="modal-quota-group-title">
+                        <strong>{grp.name}</strong>
+                        {grp.description && (
+                          <span className="modal-quota-group-desc">
+                            {grp.description.replace(/^Models within this group:\s*/i, '')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="modal-quota-buckets">
+                        {grp.buckets.map((b) => {
+                          const tone = quotaTone(b.remainingPercent)
+                          const resetLabel = formatResetCountdown(b.resetTime)
+                          return (
+                            <div key={b.id} className="modal-quota-bucket">
+                              <div className="modal-quota-bucket-row">
+                                <span className="modal-quota-bucket-name">
+                                  {b.window === '5h'
+                                    ? '5 小时额度'
+                                    : b.window === 'weekly'
+                                      ? '每周额度'
+                                      : b.name || b.label}
+                                </span>
+                                <span className="modal-quota-bucket-meta tabular">
+                                  {resetLabel && (
+                                    <span className="modal-quota-reset">{resetLabel}</span>
+                                  )}
+                                  <strong className={`acp-quota-pct ${tone}`}>
+                                    {b.remainingPercent}%
+                                  </strong>
+                                </span>
+                              </div>
+                              <div className="acp-quota-track modal">
+                                <div
+                                  className={`acp-quota-fill ${tone}`}
+                                  style={{ width: `${Math.max(2, b.remainingPercent)}%` }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <div className="field-group">
-              <label className="field-label">运行环境（账号隔离）</label>
-              <select
-                className="field-input"
-                value={acpTarget}
-                onChange={(e) => setAcpTarget(e.target.value as 'windows' | 'wsl')}
-              >
-                <option value="windows">本机 Windows（共主号）</option>
-                <option value="wsl">WSL2 隔离环境（独立登录）</option>
-              </select>
-            </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="field-group">
+                  <label className="field-label">运行环境（账号隔离）</label>
+                  <select
+                    className="field-input"
+                    value={acpTarget === 'native' ? 'windows' : acpTarget}
+                    onChange={(e) => setAcpTarget(e.target.value as 'windows' | 'wsl')}
+                  >
+                    <option value="windows">本机 Windows（共主号）</option>
+                    <option value="wsl">WSL2 隔离环境（独立登录）</option>
+                  </select>
+                </div>
 
-            <div className="field-group">
-              <label className="field-label">本机代理 (HTTP/HTTPS)</label>
-              <input
-                className="field-input tabular"
-                placeholder="http://127.0.0.1:7897"
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-              />
-            </div>
-          </div>
+                <div className="field-group">
+                  <label className="field-label">本机代理 (HTTP/HTTPS)</label>
+                  <input
+                    className="field-input tabular"
+                    placeholder="http://127.0.0.1:7897"
+                    value={proxyUrl}
+                    onChange={(e) => setProxyUrl(e.target.value)}
+                  />
+                </div>
+              </div>
 
-          {acpTarget === 'wsl' && (
-            <div className="field-group">
-              <label className="field-label">WSL 发行版名称</label>
-              <input
-                className="field-input tabular"
-                value={wslDistro}
-                onChange={(e) => setWslDistro(e.target.value)}
-              />
-            </div>
-          )}
+              {acpTarget === 'wsl' && (
+                <div className="field-group">
+                  <label className="field-label">WSL 发行版名称</label>
+                  <input
+                    className="field-input tabular"
+                    value={wslDistro}
+                    onChange={(e) => setWslDistro(e.target.value)}
+                  />
+                </div>
+              )}
 
-          {runtimeDirty && (
-            <button
-              className="btn-primary"
-              disabled={!backendOnline || applyingRuntime}
-              onClick={() => void handleApplyRuntime()}
-              style={{ width: '100%' }}
-            >
-              {applyingRuntime ? '正在切换并检测环境…' : '应用运行环境与代理配置'}
-            </button>
-          )}
+              {acpDirty && (
+                <button
+                  className="btn-primary"
+                  disabled={!backendOnline || applyingRuntime}
+                  onClick={() => void handleApplyRuntime()}
+                  style={{ width: '100%' }}
+                >
+                  {applyingRuntime
+                    ? '正在切换并检测环境…'
+                    : activeEngine !== 'acp'
+                      ? '切换回官方 ACP 模式'
+                      : '应用运行环境与代理配置'}
+                </button>
+              )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <div className="field-group">
-              <label className="field-label">KP 模型</label>
-              <select
-                className="field-input"
-                value={status?.currentModel || modelOptions[0]?.value || ''}
-                onChange={(e) => onUpdateConfig({ kpModel: e.target.value })}
-              >
-                {modelOptions.length > 0 ? (
-                  modelOptions.map((m) => (
-                    <option key={m.value} value={m.value}>
-                      {m.name}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="field-group">
+                  <label className="field-label">KP 模型</label>
+                  <select
+                    className="field-input"
+                    value={status?.currentModel || modelOptions[0]?.value || ''}
+                    onChange={(e) => onUpdateConfig({ kpModel: e.target.value })}
+                  >
+                    {modelOptions.length > 0 ? (
+                      modelOptions.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.name}
+                        </option>
+                      ))
+                    ) : (
+                      <option value="">Antigravity 默认模型</option>
+                    )}
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">KP 思考等级</label>
+                  <select
+                    className="field-input"
+                    value={status?.currentThoughtLevel || 'high'}
+                    onChange={(e) => onUpdateConfig({ kpThoughtLevel: e.target.value })}
+                  >
+                    {thoughtOptions.map((t) => (
+                      <option key={t.value} value={t.value}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">核心角色（Subagent）模型档位</label>
+                <select
+                  className="field-input"
+                  value={npcModelTier}
+                  onChange={(e) => onUpdateConfig({ npcModelTier: e.target.value })}
+                >
+                  {NPC_TIER_OPTS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.name}
                     </option>
-                  ))
-                ) : (
-                  <option value="">Antigravity 默认模型</option>
-                )}
-              </select>
-            </div>
+                  ))}
+                </select>
+              </div>
 
-            <div className="field-group">
-              <label className="field-label">KP 思考等级</label>
-              <select
-                className="field-input"
-                value={status?.currentThoughtLevel || 'high'}
-                onChange={(e) => onUpdateConfig({ kpThoughtLevel: e.target.value })}
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 9,
+                  alignItems: 'flex-start',
+                  fontSize: 11.5,
+                  lineHeight: 1.55,
+                  color: 'var(--text-muted)',
+                }}
               >
-                {thoughtOptions.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">核心角色（Subagent）模型档位</label>
-            <select
-              className="field-input"
-              value={npcModelTier}
-              onChange={(e) => onUpdateConfig({ npcModelTier: e.target.value })}
-            >
-              {NPC_TIER_OPTS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              gap: 9,
-              alignItems: 'flex-start',
-              fontSize: 11.5,
-              lineHeight: 1.55,
-              color: 'var(--text-muted)',
-            }}
-          >
-            <ShieldCheck
-              size={15}
-              style={{ color: 'var(--ok)', flexShrink: 0, marginTop: 2 }}
-            />
-            <span>
-              切到 WSL2 后请点击下方「ACP 登录」在新终端中登录第二个 Google 号，不会影响 Windows 反重力主号。
-            </span>
-          </div>
+                <ShieldCheck
+                  size={15}
+                  style={{ color: 'var(--ok)', flexShrink: 0, marginTop: 2 }}
+                />
+                <span>
+                  切到 WSL2 后请点击下方「ACP 登录」在新终端中登录第二个 Google 号，不会影响 Windows 反重力主号。
+                </span>
+              </div>
+            </>
+          )}
 
           <div
             style={{
@@ -365,10 +690,12 @@ export function AcpAuthModal({
           </div>
 
           <div className="modal-actions-row">
-            <button className="btn-ghost" onClick={onTriggerLogin} disabled={!backendOnline}>
-              <Terminal size={14} />
-              ACP 登录
-            </button>
+            {engineMode === 'acp' && (
+              <button className="btn-ghost" onClick={onTriggerLogin} disabled={!backendOnline}>
+                <Terminal size={14} />
+                ACP 登录
+              </button>
+            )}
             <button className="btn-ghost" onClick={onRefresh} disabled={!backendOnline}>
               <RefreshCw size={13} />
               刷新

@@ -3930,6 +3930,173 @@ def test_causal_depth_rotation_and_demanualized_depth_rules(tmp_path: Path):
     assert "prequel_causal_depth" in main_src
 
 
+def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypatch):
+    """Verify OpenAI-compatible API engine mode: runtime config persistence without leaking keys,
+    in-process MCP tool loop, isolated NPC tool scope, and /compact reset."""
+    import asyncio
+    import json
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from app.openai_engine import OpenAIApiSessionManager, mask_api_key, normalize_openai_base_url
+
+    assert normalize_openai_base_url("https://api.example.com/v1/chat/completions") == "https://api.example.com/v1"
+    assert normalize_openai_base_url("api.example.com/v1/") == "https://api.example.com/v1"
+    assert mask_api_key("sk-test-1234567890abcdef") == "sk-tes…cdef"
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    skill_md = project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp" / "SKILL.md"
+    skill_md.write_text("# Test CoC 7e Skill\n", encoding="utf-8")
+
+    cm = CampaignManager(project_root)
+    rt_path = cm.campaigns_root / "runtime_config.json"
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "RUNTIME_CONFIG_PATH", rt_path)
+    monkeypatch.setattr(app_main.acp_mgr, "engine_mode", "acp")
+    monkeypatch.setattr(app_main.acp_mgr.openai_engine, "_db_getter", lambda cid: cm.get_db(cid))
+
+    # Pre-seed remoteRelayEnabled to verify saving runtime config never clobbers it
+    app_main._save_runtime_config({"remoteRelayEnabled": "true", "acpTarget": "windows", "wslDistro": "Ubuntu-24.04", "proxyUrl": ""})
+
+    async def _fake_fetch_models(*args, **kwargs):
+        return [{"modelId": "mock-model-1", "name": "mock-model-1"}]
+
+    monkeypatch.setattr(app_main.acp_mgr.openai_engine, "fetch_models", _fake_fetch_models)
+
+    with TestClient(app_main.app) as client:
+        r = client.post(
+            "/api/auth/runtime",
+            json={
+                "acpTarget": "windows",
+                "wslDistro": "Ubuntu-24.04",
+                "proxyUrl": "",
+                "engineMode": "openai_api",
+                "apiBaseUrl": "https://api.example.com/v1",
+                "apiKey": "sk-dummy-secret-999999",
+                "apiModel": "mock-model-1",
+                "apiMaxContext": 65536,
+                "apiMaxOutput": 4096,
+            },
+        )
+        assert r.status_code == 200
+        st = r.json()
+        assert st["engineMode"] == "openai_api"
+        assert st["connected"] is True
+        assert st["apiHasKey"] is True
+        assert "sk-dummy-secret-999999" not in json.dumps(st)
+        assert st["apiMaxContext"] == 65536
+        assert st["apiMaxOutput"] == 4096
+
+        # Updating model without re-sending apiKey preserves saved key and remoteRelayEnabled
+        r2 = client.post(
+            "/api/auth/runtime",
+            json={
+                "acpTarget": "windows",
+                "wslDistro": "Ubuntu-24.04",
+                "proxyUrl": "",
+                "engineMode": "openai_api",
+                "apiBaseUrl": "https://api.example.com/v1",
+                "apiModel": "mock-model-2",
+                "apiMaxContext": 131072,
+                "apiMaxOutput": 8192,
+            },
+        )
+        assert r2.status_code == 200
+        saved = app_main._load_runtime_config()
+        assert saved["remoteRelayEnabled"] == "true"
+        assert saved["apiKey"] == "sk-dummy-secret-999999"
+        assert saved["apiModel"] == "mock-model-2"
+
+        # Quota returns supported=False cleanly in API mode
+        rq = client.get("/api/auth/quota")
+        assert rq.status_code == 200
+        assert rq.json()["supported"] is False
+
+    # Now test in-process MCP tool loop + workspace file reading + NPC tool isolation + /compact
+    meta = cm.create_campaign(preference="API引擎单测")
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+    engine = OpenAIApiSessionManager(
+        history_file=cm.history_file,
+        bridge_url="http://127.0.0.1:8765/internal/mcp-event",
+        base_url="https://api.example.com/v1",
+        api_key="sk-dummy-secret-999999",
+        model="mock-model-1",
+        max_context_tokens=65536,
+        max_output_tokens=4096,
+        db_getter=lambda c: cm.get_db(c),
+    )
+
+    step = {"i": 0}
+    seen_tools_by_role: dict[str, list[str]] = {}
+
+    async def _fake_stream(handle, tools, *, suppress_stream, timeout):
+        names = [(t.get("function") or {}).get("name") for t in (tools or [])]
+        seen_tools_by_role[handle.role_kind] = names
+        if handle.role_kind == "kp":
+            step["i"] += 1
+            if step["i"] == 1:
+                return (
+                    "",
+                    "internal thought",
+                    [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "update_campaign_meta",
+                                "arguments": json.dumps({"title": "测试雨夜", "weather": "小雨"}, ensure_ascii=False),
+                            },
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "read_workspace_file",
+                                "arguments": json.dumps({"path": ".agents/skills/coc7-kp/SKILL.md"}),
+                            },
+                        },
+                    ],
+                    {"prompt_tokens": 500, "completion_tokens": 40, "total_tokens": 540},
+                )
+            return ("雨点敲在窗玻璃上。", "", [], {"prompt_tokens": 620, "completion_tokens": 20, "total_tokens": 640})
+        return ("「我只是路过的。」", "", [], {"prompt_tokens": 200, "completion_tokens": 15, "total_tokens": 215})
+
+    monkeypatch.setattr(engine, "_stream_completion", _fake_stream)
+
+    events: list[tuple[str, dict]] = []
+
+    async def _cb(ev_t: str, payload: dict):
+        events.append((ev_t, payload))
+
+    async def _run_all():
+        kp_h = await engine.ensure_session(cid, cdir, _cb)
+        out = await engine.send_prompt(kp_h, "开始测试")
+        assert "雨点敲在窗玻璃上" in out
+        assert kp_h.context_used == 640
+        assert cm.get_db(cid).get_meta()["title"] == "测试雨夜"
+        assert "update_campaign_meta" in seen_tools_by_role["kp"]
+        assert "read_workspace_file" in seen_tools_by_role["kp"]
+
+        # Verify /compact resets history cleanly
+        comp = await engine.send_prompt(kp_h, "/compact", suppress_stream=True)
+        assert comp == "压缩完成"
+        assert len(kp_h.messages) == 1 and kp_h.messages[0]["role"] == "system"
+
+        # Verify Core NPC session is strictly isolated to coc7-npc-memory tools only
+        cm.get_db(cid).upsert_core_npc(npc_id="npc_a", name="老张", role="守门人")
+        npc_h, sid, is_fresh = await engine.ensure_npc_session(cid, cdir, "npc_a")
+        assert is_fresh is True
+        reply, used = await engine.prompt_npc_session(npc_h, sid, "你好")
+        assert "路过" in reply and used == 215
+        assert "save_my_memory" in seen_tools_by_role["npc"]
+        assert "update_kp_memo" not in seen_tools_by_role["npc"]
+        assert "read_workspace_file" not in seen_tools_by_role["npc"]
+
+    asyncio.run(_run_all())
+
+
+
 
 
 

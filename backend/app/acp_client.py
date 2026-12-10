@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .mcp_http import get_last_tools_list_at
+from .openai_engine import OpenAIApiSessionManager, OpenAISessionHandle, mask_api_key
 from .stealth_filter import focus_label_for_tool, is_stealth_tool
 
 
@@ -392,6 +393,14 @@ class AcpSessionManager:
         proxy_url: str = "",
         wsl_python_exe: str = "/root/.coc-trpg-venv/bin/python",
         use_http_mcp: bool = True,
+        engine_mode: str = "acp",
+        api_base_url: str = "",
+        api_key: str = "",
+        api_model: str = "",
+        api_max_context: int = 128_000,
+        api_max_output: int = 8192,
+        db_getter: Callable[[str], Any] | None = None,
+        ruleset_mgr_getter: Callable[[], Any] | None = None,
     ) -> None:
         self.python_exe = str(Path(python_exe).resolve())
         self.mcp_server_script = str(Path(mcp_server_script).resolve())
@@ -403,6 +412,19 @@ class AcpSessionManager:
         self.proxy_url = proxy_url or detect_default_proxy()
         self.wsl_python_exe = wsl_python_exe
         self.use_http_mcp = use_http_mcp
+        self.engine_mode = "openai_api" if engine_mode == "openai_api" else "acp"
+        self.openai_engine = OpenAIApiSessionManager(
+            history_file=Path(history_file),
+            bridge_url=bridge_url,
+            base_url=api_base_url,
+            api_key=api_key,
+            model=api_model,
+            max_context_tokens=api_max_context,
+            max_output_tokens=api_max_output,
+            proxy_url=self.proxy_url,
+            db_getter=db_getter,
+            ruleset_mgr_getter=ruleset_mgr_getter,
+        )
         self.sessions: dict[str, AcpSessionHandle] = {}
         self.map_sessions: dict[str, AcpSessionHandle] = {}
         self.npc_hosts: dict[str, AcpSessionHandle] = {}
@@ -470,21 +492,49 @@ class AcpSessionManager:
                     pass
 
     async def reset_campaign_session(self, campaign_id: str) -> None:
-        """Drop and terminate the active KP ACP subprocess for a campaign (e.g. after undo)."""
+        """Drop and terminate the active KP session for a campaign (e.g. after undo)."""
+        await self.openai_engine.reset_campaign_session(campaign_id)
         handle = self.sessions.pop(campaign_id, None)
         if not handle:
             return
         await self._shutdown_handle(handle)
 
-    async def set_runtime(self, acp_target: str, wsl_distro: str, proxy_url: str) -> None:
+    async def set_runtime(
+        self,
+        acp_target: str,
+        wsl_distro: str,
+        proxy_url: str,
+        *,
+        engine_mode: str | None = None,
+        api_base_url: str | None = None,
+        api_key: str | None = None,
+        api_model: str | None = None,
+        api_max_context: int | None = None,
+        api_max_output: int | None = None,
+    ) -> None:
+        next_mode = (
+            "openai_api"
+            if (engine_mode if engine_mode is not None else self.engine_mode) == "openai_api"
+            else "acp"
+        )
         changed = (
             acp_target != self.acp_target
             or wsl_distro != self.wsl_distro
             or proxy_url != self.proxy_url
+            or next_mode != self.engine_mode
         )
         self.acp_target = acp_target
         self.wsl_distro = wsl_distro
         self.proxy_url = proxy_url
+        self.engine_mode = next_mode
+        self.openai_engine.configure(
+            base_url=api_base_url,
+            api_key=api_key,
+            model=api_model,
+            max_context_tokens=api_max_context,
+            max_output_tokens=api_max_output,
+            proxy_url=proxy_url,
+        )
         self._cached_init_info = None
         self._cached_quota = None
         self._cached_quota_at = 0.0
@@ -497,6 +547,8 @@ class AcpSessionManager:
         ttl_seconds: float = 60.0,
     ) -> dict[str, Any]:
         """Query official `agy usage --json` with caching; gracefully returns supported=False if unavailable."""
+        if self.engine_mode == "openai_api":
+            return {"supported": False, "groups": [], "fetchedAt": int(time.time())}
         now = time.time()
         if (
             not force
@@ -674,7 +726,24 @@ class AcpSessionManager:
         mcp_servers = [{"name": "coc7-npc-memory", "command": self.python_exe, "args": args, "env": []}]
         return cwd, mcp_servers
 
+    def _api_status_fields(self) -> dict[str, Any]:
+        return {
+            "engineMode": self.engine_mode,
+            "apiBaseUrl": self.openai_engine.base_url,
+            "apiModel": self.openai_engine.model,
+            "apiMaxContext": self.openai_engine.max_context_tokens,
+            "apiMaxOutput": self.openai_engine.max_output_tokens,
+            "apiHasKey": bool(self.openai_engine.api_key),
+            "apiKeyPreview": mask_api_key(self.openai_engine.api_key),
+        }
+
     async def probe_status(self) -> dict[str, Any]:
+        if self.engine_mode == "openai_api":
+            res = await self.openai_engine.probe_status()
+            res["acpTarget"] = self.acp_target
+            res["wslDistro"] = self.wsl_distro
+            return res
+
         try:
             cmd, env, binary_label = build_acp_spawn_cmd(
                 acp_target=self.acp_target,
@@ -693,6 +762,7 @@ class AcpSessionManager:
                 "version": None,
                 "authMethods": [],
                 "error": str(exc),
+                **self._api_status_fields(),
             }
 
         version = get_agy_version(binary_label, self.acp_target, self.wsl_distro)
@@ -705,6 +775,7 @@ class AcpSessionManager:
                 "binary": binary_label,
                 "version": version,
                 **self._cached_init_info,
+                **self._api_status_fields(),
             }
 
         proc = await asyncio.create_subprocess_exec(
@@ -812,6 +883,7 @@ class AcpSessionManager:
                 "binary": binary_label,
                 "version": version,
                 **info,
+                **self._api_status_fields(),
             }
         finally:
             proc.terminate()
@@ -826,7 +898,14 @@ class AcpSessionManager:
         campaign_dir: Path,
         event_cb: EventCallback,
         saved_session_id: str | None = None,
-    ) -> AcpSessionHandle:
+    ) -> Any:
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.ensure_session(
+                campaign_id=campaign_id,
+                campaign_dir=campaign_dir,
+                event_cb=event_cb,
+                saved_session_id=saved_session_id,
+            )
         existing = self.sessions.get(campaign_id)
         if existing and existing.proc.returncode is None:
             existing.event_cb = event_cb
@@ -919,12 +998,18 @@ class AcpSessionManager:
         campaign_id: str,
         campaign_dir: Path,
         event_cb: EventCallback,
-    ) -> AcpSessionHandle:
-        """Dedicated spoiler-proof ACP session for sidebar explored-area map chat.
+    ) -> Any:
+        """Dedicated spoiler-proof session for sidebar explored-area map chat.
 
         Mounts NO dark-vault MCP servers so it can only ever see public explored scenes
         passed to it and never contaminates the main KP conversation.
         """
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.ensure_map_session(
+                campaign_id=campaign_id,
+                campaign_dir=campaign_dir,
+                event_cb=event_cb,
+            )
         existing = self.map_sessions.get(campaign_id)
         if existing and existing.proc.returncode is None:
             existing.event_cb = event_cb
@@ -994,10 +1079,12 @@ class AcpSessionManager:
 
     async def send_map_prompt(
         self,
-        handle: AcpSessionHandle,
+        handle: Any,
         prompt_text: str,
         timeout: float = 180,
     ) -> str:
+        if isinstance(handle, OpenAISessionHandle):
+            return await self.openai_engine.send_map_prompt(handle, prompt_text, timeout=timeout)
         async with handle.lock:
             handle.stream_buffer = []
             handle.turn_active = True
@@ -1022,8 +1109,16 @@ class AcpSessionManager:
         model_id: str = "",
         thought_level: str = "high",
         role_label: str = "keeper-desk-novel",
-    ) -> AcpSessionHandle:
-        """Spawn a standalone, zero-MCP ACP writer session that never contaminates KP state."""
+    ) -> Any:
+        """Spawn a standalone, zero-MCP writer session that never contaminates KP state."""
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.create_disposable_session(
+                campaign_id=campaign_id,
+                campaign_dir=campaign_dir,
+                model_id=model_id,
+                thought_level=thought_level,
+                role_label=role_label,
+            )
         cmd, env, _ = build_acp_spawn_cmd(
             acp_target=self.acp_target,
             wsl_distro=self.wsl_distro,
@@ -1102,10 +1197,12 @@ class AcpSessionManager:
 
     async def prompt_disposable_session(
         self,
-        handle: AcpSessionHandle,
+        handle: Any,
         prompt_text: str,
         timeout: float = 300,
     ) -> str:
+        if isinstance(handle, OpenAISessionHandle):
+            return await self.openai_engine.prompt_disposable_session(handle, prompt_text, timeout=timeout)
         async with handle.lock:
             handle.stream_buffer = []
             handle.turn_active = True
@@ -1124,8 +1221,11 @@ class AcpSessionManager:
             finally:
                 handle.turn_active = False
 
-    async def close_disposable_session(self, handle: AcpSessionHandle | None) -> None:
+    async def close_disposable_session(self, handle: Any) -> None:
         if not handle:
+            return
+        if isinstance(handle, OpenAISessionHandle):
+            await self.openai_engine.close_disposable_session(handle)
             return
         if handle.reader_task:
             handle.reader_task.cancel()
@@ -1137,7 +1237,8 @@ class AcpSessionManager:
                 handle.proc.kill()
 
     async def reset_npc_session(self, campaign_id: str, npc_id: str) -> None:
-        """Drop a single cached NPC ACP session id so the next consult starts a fresh clean session."""
+        """Drop a single cached NPC session id so the next consult starts a fresh clean session."""
+        await self.openai_engine.reset_npc_session(campaign_id, npc_id)
         host = self.npc_hosts.get(campaign_id)
         if host:
             host.npc_sessions.pop(npc_id, None)
@@ -1148,11 +1249,18 @@ class AcpSessionManager:
         campaign_dir: Path,
         npc_id: str,
         saved_session_id: str | None = None,
-    ) -> tuple[AcpSessionHandle, str, bool]:
-        """Ensure an isolated ACP session for `npc_id` hosted on a single shared NPC `agy acp` process.
+    ) -> tuple[Any, str, bool]:
+        """Ensure an isolated session for `npc_id`.
 
         Returns `(host_handle, npc_session_id, is_fresh_session)`.
         """
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.ensure_npc_session(
+                campaign_id=campaign_id,
+                campaign_dir=campaign_dir,
+                npc_id=npc_id,
+                saved_session_id=saved_session_id,
+            )
         host = self.npc_hosts.get(campaign_id)
         if not host or host.proc.returncode is not None:
             cmd, env, _ = build_acp_spawn_cmd(
@@ -1240,12 +1348,14 @@ class AcpSessionManager:
 
     async def prompt_npc_session(
         self,
-        host: AcpSessionHandle,
+        host: Any,
         session_id: str,
         prompt_text: str,
         timeout: float = 180,
     ) -> tuple[str, int]:
-        """Send a prompt to a specific isolated NPC session on the shared NPC host."""
+        """Send a prompt to a specific isolated NPC session."""
+        if isinstance(host, OpenAISessionHandle):
+            return await self.openai_engine.prompt_npc_session(host, session_id, prompt_text, timeout=timeout)
         async with host.lock:
             host.session_id = session_id
             host.stream_buffer = []
@@ -1265,6 +1375,8 @@ class AcpSessionManager:
             return reply, used
 
     async def set_model(self, campaign_id: str, model_id: str) -> dict[str, Any]:
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.set_model(campaign_id, model_id)
         handle = self.sessions.get(campaign_id)
         if not handle or handle.proc.returncode is not None:
             raise RuntimeError("当前跑团尚未建立活跃 ACP 会话")
@@ -1280,6 +1392,8 @@ class AcpSessionManager:
     async def set_config_option(
         self, campaign_id: str, config_id: str, value: str
     ) -> dict[str, Any]:
+        if self.engine_mode == "openai_api":
+            return await self.openai_engine.set_config_option(campaign_id, config_id, value)
         handle = self.sessions.get(campaign_id)
         if not handle or handle.proc.returncode is not None:
             raise RuntimeError("当前跑团尚未建立活跃 ACP 会话")
@@ -1298,11 +1412,18 @@ class AcpSessionManager:
 
     async def send_prompt(
         self,
-        handle: AcpSessionHandle,
+        handle: Any,
         prompt_text: str,
         suppress_stream: bool = False,
         timeout: float = 600,
     ) -> str:
+        if isinstance(handle, OpenAISessionHandle):
+            return await self.openai_engine.send_prompt(
+                handle,
+                prompt_text,
+                suppress_stream=suppress_stream,
+                timeout=timeout,
+            )
         async with handle.lock:
             handle.stream_buffer = []
             handle.last_rejected_tool = None
@@ -1351,6 +1472,7 @@ class AcpSessionManager:
                     await handle.event_cb("focus", {"text": None})
 
     async def close_session(self, campaign_id: str) -> None:
+        await self.openai_engine.close_session(campaign_id)
         for store in (self.sessions, self.map_sessions, self.npc_hosts):
             handle = store.pop(campaign_id, None)
             if not handle:
@@ -1358,6 +1480,7 @@ class AcpSessionManager:
             await self._shutdown_handle(handle)
 
     async def close_all(self) -> None:
+        await self.openai_engine.close_all()
         all_ids = (
             set(self.sessions.keys())
             | set(self.map_sessions.keys())

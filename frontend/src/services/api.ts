@@ -23,9 +23,16 @@ export interface SelectOption {
 export interface AcpAuthStatus {
   installed: boolean
   connected: boolean
-  acpTarget?: 'windows' | 'wsl'
+  engineMode?: 'acp' | 'openai_api'
+  acpTarget?: 'windows' | 'wsl' | 'native'
   wslDistro?: string
   proxyUrl?: string
+  apiBaseUrl?: string
+  apiModel?: string
+  apiMaxContext?: number
+  apiMaxOutput?: number
+  apiHasKey?: boolean
+  apiKeyPreview?: string
   binary: string | null
   version: string | null
   availableModels: Array<{ modelId: string; name: string }>
@@ -37,6 +44,19 @@ export interface AcpAuthStatus {
   subscriptionTier?: string | null
   subscriptionTierId?: string | null
   error?: string
+}
+
+export interface RuntimeConfigPayload {
+  acpTarget: 'windows' | 'wsl' | 'native'
+  wslDistro: string
+  proxyUrl: string
+  engineMode?: 'acp' | 'openai_api'
+  apiBaseUrl?: string
+  apiKey?: string
+  clearApiKey?: boolean
+  apiModel?: string
+  apiMaxContext?: number
+  apiMaxOutput?: number
 }
 
 export interface AcpQuotaBucket {
@@ -334,15 +354,20 @@ export const api = {
     apiJson<{ launched: boolean; message: string }>('/api/auth/login', {
       method: 'POST',
     }),
-  updateRuntimeConfig: (cfg: {
-    acpTarget: 'windows' | 'wsl'
-    wslDistro: string
-    proxyUrl: string
-  }) =>
+  updateRuntimeConfig: (cfg: RuntimeConfigPayload) =>
     apiJson<AcpAuthStatus>('/api/auth/runtime', {
       method: 'POST',
       body: JSON.stringify(cfg),
     }),
+
+  probeApiModels: (cfg: { apiBaseUrl: string; apiKey?: string; proxyUrl?: string }) =>
+    apiJson<{ ok: boolean; models: Array<{ modelId: string; name: string }> }>(
+      '/api/auth/api-models',
+      {
+        method: 'POST',
+        body: JSON.stringify(cfg),
+      }
+    ),
 
   listCampaigns: () => apiJson<{ campaigns: CampaignSummary[] }>('/api/campaigns'),
   createCampaign: (

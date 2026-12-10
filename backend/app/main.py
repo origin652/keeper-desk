@@ -107,28 +107,46 @@ ruleset_mgr = RulesetManager(
 RUNTIME_CONFIG_PATH = campaign_mgr.campaigns_root / "runtime_config.json"
 
 
-def _load_runtime_config() -> dict[str, str]:
+def _load_runtime_config() -> dict[str, Any]:
     default_target = "windows" if platform.system() == "Windows" else "native"
-    defaults = {
+    defaults: dict[str, Any] = {
         "acpTarget": default_target,
         "wslDistro": "Ubuntu-24.04",
         "proxyUrl": detect_default_proxy(),
         "remoteRelayEnabled": "false",
+        "engineMode": "acp",
+        "apiBaseUrl": "",
+        "apiKey": "",
+        "apiModel": "",
+        "apiMaxContext": 128000,
+        "apiMaxOutput": 8192,
     }
     if RUNTIME_CONFIG_PATH.exists():
         try:
             saved = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
-            for k in defaults:
-                if isinstance(saved.get(k), str):
-                    defaults[k] = saved[k]
+            if isinstance(saved, dict):
+                for k in ("acpTarget", "wslDistro", "proxyUrl", "remoteRelayEnabled", "engineMode", "apiBaseUrl", "apiKey", "apiModel"):
+                    if isinstance(saved.get(k), str):
+                        defaults[k] = saved[k]
+                for k in ("apiMaxContext", "apiMaxOutput"):
+                    if saved.get(k) is not None:
+                        try:
+                            defaults[k] = int(saved[k])
+                        except Exception:
+                            pass
         except Exception:
             pass
     return defaults
 
 
-def _save_runtime_config(cfg: dict[str, str]) -> dict[str, str]:
+def _save_runtime_config(cfg: dict[str, Any]) -> dict[str, Any]:
     RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     RUNTIME_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        if os.name != "nt":
+            os.chmod(RUNTIME_CONFIG_PATH, 0o600)
+    except Exception:
+        pass
     return cfg
 
 
@@ -138,9 +156,17 @@ acp_mgr = AcpSessionManager(
     mcp_server_script=_BACKEND_ROOT / "mcp_server" / "server.py",
     history_file=campaign_mgr.history_file,
     bridge_url=BRIDGE_EVENT_URL,
-    acp_target=_runtime_cfg["acpTarget"],
-    wsl_distro=_runtime_cfg["wslDistro"],
-    proxy_url=_runtime_cfg["proxyUrl"],
+    acp_target=str(_runtime_cfg["acpTarget"]),
+    wsl_distro=str(_runtime_cfg["wslDistro"]),
+    proxy_url=str(_runtime_cfg["proxyUrl"]),
+    engine_mode=str(_runtime_cfg.get("engineMode") or "acp"),
+    api_base_url=str(_runtime_cfg.get("apiBaseUrl") or ""),
+    api_key=str(_runtime_cfg.get("apiKey") or ""),
+    api_model=str(_runtime_cfg.get("apiModel") or ""),
+    api_max_context=int(_runtime_cfg.get("apiMaxContext") or 128000),
+    api_max_output=int(_runtime_cfg.get("apiMaxOutput") or 8192),
+    db_getter=lambda cid: campaign_mgr.get_db(cid),
+    ruleset_mgr_getter=lambda: ruleset_mgr,
 )
 
 
@@ -1481,8 +1507,12 @@ async def _run_kp_turn(
                 pass
 
     # Auto-trigger lossless CoC compaction in background if soft threshold reached
+    effective_soft_compact = min(
+        SOFT_COMPACT_THRESHOLD_TOKENS,
+        max(16_000, int((getattr(handle, "context_size", 1_048_576) or 128_000) * 0.72)),
+    )
     if (
-        handle.context_used >= SOFT_COMPACT_THRESHOLD_TOKENS
+        handle.context_used >= effective_soft_compact
         and campaign_id not in _compact_inflight
     ):
         asyncio.create_task(_run_lossless_compaction(campaign_id, reason="auto"))
@@ -1728,20 +1758,105 @@ async def trigger_login():
 
 
 class RuntimeConfigReq(BaseModel):
-    acpTarget: str = "windows"  # 'windows' | 'wsl'
+    acpTarget: str = "windows"  # 'windows' | 'wsl' | 'native'
     wslDistro: str = "Ubuntu-24.04"
     proxyUrl: str = ""
+    engineMode: str | None = None  # 'acp' | 'openai_api'
+    apiBaseUrl: str | None = None
+    apiKey: str | None = None  # None or empty keeps existing key unless clearApiKey=True
+    clearApiKey: bool = False
+    apiModel: str | None = None
+    apiMaxContext: int | None = None
+    apiMaxOutput: int | None = None
+
+
+class ApiModelsProbeReq(BaseModel):
+    apiBaseUrl: str = ""
+    apiKey: str = ""
+    proxyUrl: str | None = None
 
 
 @app.post("/api/auth/runtime")
 async def update_runtime_config(req: RuntimeConfigReq):
-    target = "wsl" if req.acpTarget == "wsl" else "windows"
-    distro = req.wslDistro.strip() or "Ubuntu-24.04"
+    existing = _load_runtime_config()
+    target = req.acpTarget if req.acpTarget in ("wsl", "windows", "native") else str(existing.get("acpTarget") or "windows")
+    distro = req.wslDistro.strip() or str(existing.get("wslDistro") or "Ubuntu-24.04")
     proxy = req.proxyUrl.strip()
-    _save_runtime_config({"acpTarget": target, "wslDistro": distro, "proxyUrl": proxy})
-    await acp_mgr.set_runtime(target, distro, proxy)
+    engine_mode = (
+        "openai_api"
+        if (req.engineMode if req.engineMode is not None else str(existing.get("engineMode") or "acp")) == "openai_api"
+        else "acp"
+    )
+    api_base_url = (
+        req.apiBaseUrl.strip()
+        if req.apiBaseUrl is not None
+        else str(existing.get("apiBaseUrl") or "")
+    )
+    if req.clearApiKey:
+        api_key = ""
+    elif req.apiKey is not None and req.apiKey.strip():
+        api_key = req.apiKey.strip()
+    else:
+        api_key = str(existing.get("apiKey") or "")
+    api_model = (
+        req.apiModel.strip()
+        if req.apiModel is not None
+        else str(existing.get("apiModel") or "")
+    )
+    api_max_context = max(
+        4096,
+        int(req.apiMaxContext if req.apiMaxContext is not None else (existing.get("apiMaxContext") or 128000)),
+    )
+    api_max_output = max(
+        256,
+        int(req.apiMaxOutput if req.apiMaxOutput is not None else (existing.get("apiMaxOutput") or 8192)),
+    )
+
+    merged = dict(existing)
+    merged.update(
+        {
+            "acpTarget": target,
+            "wslDistro": distro,
+            "proxyUrl": proxy,
+            "engineMode": engine_mode,
+            "apiBaseUrl": api_base_url,
+            "apiKey": api_key,
+            "apiModel": api_model,
+            "apiMaxContext": api_max_context,
+            "apiMaxOutput": api_max_output,
+        }
+    )
+    _save_runtime_config(merged)
+    await acp_mgr.set_runtime(
+        target,
+        distro,
+        proxy,
+        engine_mode=engine_mode,
+        api_base_url=api_base_url,
+        api_key=api_key,
+        api_model=api_model,
+        api_max_context=api_max_context,
+        api_max_output=api_max_output,
+    )
     status = await acp_mgr.probe_status()
     return status
+
+
+@app.post("/api/auth/api-models")
+async def probe_openai_api_models(req: ApiModelsProbeReq):
+    existing = _load_runtime_config()
+    base_url = req.apiBaseUrl.strip() or str(existing.get("apiBaseUrl") or "")
+    api_key = req.apiKey.strip() or str(existing.get("apiKey") or "")
+    proxy = req.proxyUrl.strip() if req.proxyUrl is not None else str(existing.get("proxyUrl") or "")
+    try:
+        models = await acp_mgr.openai_engine.fetch_models(
+            base_url=base_url,
+            api_key=api_key,
+            proxy_url=proxy,
+        )
+        return {"ok": True, "models": models}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"拉取模型列表失败：{exc}")
 
 
 # =========================================================================

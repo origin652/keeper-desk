@@ -3605,18 +3605,26 @@ export function App() {
           try {
             const st = await api.updateRuntimeConfig(cfg)
             setAcpStatus(st)
-            if (st.connected) {
+            if (st.connected && st.engineMode !== 'openai_api') {
               void refreshQuota(true)
             } else {
               setQuota(null)
             }
-            showToast(
-              st.connected
-                ? `已切换至 ${cfg.acpTarget === 'wsl' ? `WSL (${cfg.wslDistro})` : '本机 Windows'}`
-                : `已切换环境（${st.error || '请点击 ACP 登录'}）`
-            )
+            if (cfg.engineMode === 'openai_api') {
+              showToast(
+                st.connected
+                  ? `已切换至自定义 API（${st.apiModel || cfg.apiModel}）`
+                  : `API 配置已保存（${st.error || '请检查地址或密钥'}）`
+              )
+            } else {
+              showToast(
+                st.connected
+                  ? `已切换至 ${cfg.acpTarget === 'wsl' ? `WSL (${cfg.wslDistro})` : '本机 ACP'}`
+                  : `已切换环境（${st.error || '请点击 ACP 登录'}）`
+              )
+            }
           } catch (err) {
-            showToast(`切换环境失败：${String(err)}`)
+            showToast(`保存引擎配置失败：${String(err)}`)
           }
         }}
       />

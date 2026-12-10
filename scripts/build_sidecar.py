@@ -227,6 +227,8 @@ def build_sidecar(
             "--hidden-import",
             "app.relay_client",
             "--hidden-import",
+            "app.openai_engine",
+            "--hidden-import",
             "websockets",
             "--hidden-import",
             "pypdf",

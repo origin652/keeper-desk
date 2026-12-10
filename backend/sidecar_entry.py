@@ -107,6 +107,39 @@ def _apply_headless_bootstrap(
     if proxy_url is not None:
         runtime_cfg["proxyUrl"] = proxy_url.strip()
         app_main.acp_mgr.proxy_url = runtime_cfg["proxyUrl"]
+        app_main.acp_mgr.openai_engine.proxy_url = runtime_cfg["proxyUrl"]
+        runtime_dirty = True
+
+    env_engine = os.environ.get("KEEPER_DESK_ENGINE_MODE", "").strip().lower()
+    env_api_url = os.environ.get("KEEPER_DESK_API_BASE_URL", "").strip()
+    env_api_key = os.environ.get("KEEPER_DESK_API_KEY", "").strip()
+    env_api_model = os.environ.get("KEEPER_DESK_API_MODEL", "").strip()
+    env_api_ctx = os.environ.get("KEEPER_DESK_API_MAX_CONTEXT", "").strip()
+    env_api_out = os.environ.get("KEEPER_DESK_API_MAX_OUTPUT", "").strip()
+    if any((env_engine, env_api_url, env_api_key, env_api_model, env_api_ctx, env_api_out)):
+        if env_engine in ("acp", "openai_api"):
+            runtime_cfg["engineMode"] = env_engine
+        elif env_api_url and env_api_key and env_api_model:
+            runtime_cfg["engineMode"] = "openai_api"
+        if env_api_url:
+            runtime_cfg["apiBaseUrl"] = env_api_url
+        if env_api_key:
+            runtime_cfg["apiKey"] = env_api_key
+        if env_api_model:
+            runtime_cfg["apiModel"] = env_api_model
+        if env_api_ctx.isdigit():
+            runtime_cfg["apiMaxContext"] = max(4096, int(env_api_ctx))
+        if env_api_out.isdigit():
+            runtime_cfg["apiMaxOutput"] = max(256, int(env_api_out))
+        app_main.acp_mgr.engine_mode = str(runtime_cfg.get("engineMode") or "acp")
+        app_main.acp_mgr.openai_engine.configure(
+            base_url=str(runtime_cfg.get("apiBaseUrl") or ""),
+            api_key=str(runtime_cfg.get("apiKey") or ""),
+            model=str(runtime_cfg.get("apiModel") or ""),
+            max_context_tokens=int(runtime_cfg.get("apiMaxContext") or 128000),
+            max_output_tokens=int(runtime_cfg.get("apiMaxOutput") or 8192),
+            proxy_url=str(runtime_cfg.get("proxyUrl") or ""),
+        )
         runtime_dirty = True
 
     paired_worker = ""

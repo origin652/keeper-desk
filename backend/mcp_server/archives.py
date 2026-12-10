@@ -1867,6 +1867,9 @@ def read_structured_history(
             [r["antagonistPattern"] for r in recent if r.get("antagonistPattern")]
         ),
         "recent_time_gap_tiers": [str(r.get("timeGapTier") or "").strip() for r in recent if r.get("timeGapTier")],
+        "recent_causal_depth_tiers": [
+            str(r.get("causalDepthTier") or "").strip() for r in recent if r.get("causalDepthTier")
+        ],
         "used_spark_titles": _dedup_keep_order([t for r in records for t in (r.get("sparkTitles") or []) if t]),
     }
 
@@ -1933,6 +1936,7 @@ def append_structured_history(
     opening_hook: str = "",
     antagonist_pattern: str = "",
     time_gap_tier: str = "",
+    causal_depth_tier: str = "",
 ) -> dict[str, Any]:
     history_file.parent.mkdir(parents=True, exist_ok=True)
     clean_line = summary_line.strip().replace("\n", " ")
@@ -1961,6 +1965,7 @@ def append_structured_history(
         "openingHook": opening_hook.strip(),
         "antagonistPattern": antagonist_pattern.strip(),
         "timeGapTier": time_gap_tier.strip(),
+        "causalDepthTier": causal_depth_tier.strip(),
         "sparkTitles": [str(t).strip() for t in (spark_titles or []) if str(t).strip()],
     }
     records.append(entry)
@@ -2041,6 +2046,74 @@ def sample_prequel_time_gap(
             f"请先完成前传起因推演，再将时间线客观推进约 {weeks} 周并补做一拍沉淀结算"
             "（当年风波已看似平息或被掩盖成旧事，当事方各安其位，直至迟来的次生异常、外围线索或委托把调查员引向此处），"
             "最终以沉淀后的时间点与世界现状作为 `kp_memo` 和 `update_campaign_meta` 的正式开局。"
+        ),
+    }
+
+
+def sample_causal_depth(
+    history_file: Path,
+    campaign_scope: str = "standard",
+    exclude_campaign_id: str = "",
+) -> dict[str, Any]:
+    """Randomly sample the temporal causal depth of an original campaign, avoiding
+    repeating the immediately previous campaign's tier (short campaigns omit multi-generational depth)."""
+    hist = read_structured_history(
+        history_file,
+        max_recent=4,
+        exclude_campaign_id=exclude_campaign_id,
+        compact=False,
+    )
+    recent_tiers = hist.get("avoid_dimensions", {}).get("recent_causal_depth_tiers") or []
+    last_tier = str(recent_tiers[-1]).strip() if recent_tiers else ""
+
+    if str(campaign_scope or "standard").strip().lower() == "short":
+        specs = [
+            ("recent_intrusion", 0.55),
+            ("mid_term_debt", 0.45),
+        ]
+    else:
+        specs = [
+            ("recent_intrusion", 0.30),
+            ("mid_term_debt", 0.35),
+            ("deep_history", 0.35),
+        ]
+    eligible = [(t, w) for t, w in specs if t != last_tier] or specs
+    tiers = [t for t, _ in eligible]
+    weights = [w for _, w in eligible]
+    chosen = random.choices(tiers, weights=weights, k=1)[0]
+
+    pref_override = "（若玩家开局偏好已明确指定时间尺度，以玩家偏好优先；否则严格按本档纵深构思。）"
+
+    if chosen == "recent_intrusion":
+        return {
+            "tier": "recent_intrusion",
+            "label": "近期突发 / 无陈年旧账",
+            "instruction": (
+                "本局因果纵深为【近期突发 · 无陈年旧账】："
+                "异常或危机的源头系近期（数日至数周内）才新近闯入、诞生或触发，舞台与人物此前维持着真正普通的日常；"
+                "请把张力聚焦在各方面对全新未知变局时的仓促应对、误判、试探与利益争夺，不必强行编造跨代陈年秘史。"
+                f"{pref_override}"
+            ),
+        }
+    if chosen == "mid_term_debt":
+        return {
+            "tier": "mid_term_debt",
+            "label": "数月至数年 · 中期旧账",
+            "instruction": (
+                "本局因果纵深为【数月至数年 · 中期旧账】："
+                "近期导火索背后牵连着同辈人亲历期内埋下的未了旧账、隐蔽举动或旧日变故，部分核心人物亲身卷入或长期背负其客观余波；"
+                "前传只推演近期导火索，中期旧账留作隐含线索，交由调查员通过记录断层、旧物痕迹与证词出入逐步倒推拼合。"
+                f"{pref_override}"
+            ),
+        }
+    return {
+        "tier": "deep_history",
+        "label": "跨代 / 地方陈年暗层",
+        "instruction": (
+            "本局因果纵深为【跨代 / 地方陈年暗层】："
+            "近期导火索撬动了一层存在数十年乃至更久的结构性隐秘沿革或被日常掩埋的旧暗层，舞台环境、设施或地方习俗中早已留有陈旧痕迹；"
+            "前传只推演近期导火索与善后，历史暗层不在开局明说，待调查员顺着年代差、旧档断层或老人口风往深处掘进时逐步揭开，使前半场的人物处境在更长的时间尺度下呈现新的重量。"
+            f"{pref_override}"
         ),
     }
 

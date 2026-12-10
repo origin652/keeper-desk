@@ -3873,6 +3873,64 @@ def test_poisoned_400_session_auto_heal_in_kp_turn_and_compaction(tmp_path: Path
     assert "read_kp_memo" in prompts_seen[-1][1]
 
 
+def test_causal_depth_rotation_and_demanualized_depth_rules(tmp_path: Path):
+    """Verify randomized causal-depth rotation (scope-aware + non-repeating), history persistence,
+    NPC memory stratification, and de-manualized second-order truth rules."""
+    from mcp_server.archives import (
+        append_structured_history,
+        read_structured_history,
+        sample_causal_depth,
+    )
+    from mcp_server import server as mcp_srv
+
+    hfile = tmp_path / "campaigns" / "history.txt"
+    append_structured_history(
+        hfile,
+        summary_line="旧局：地方陈年暗层",
+        region="欧洲",
+        decade="1920s",
+        causal_depth_tier="deep_history",
+        campaign_id="camp-prev",
+    )
+
+    hist = read_structured_history(hfile, compact=False)
+    assert hist["avoid_dimensions"]["recent_causal_depth_tiers"] == ["deep_history"]
+
+    # 1. Standard/long campaigns must never repeat the immediately previous tier
+    for _ in range(30):
+        picked = sample_causal_depth(hfile, campaign_scope="standard")
+        assert picked["tier"] in ("recent_intrusion", "mid_term_debt")
+        assert "若玩家开局偏好已明确指定时间尺度" in picked["instruction"]
+
+    # 2. Short campaigns must never draw deep_history
+    append_structured_history(
+        hfile,
+        summary_line="短局：近期突发",
+        causal_depth_tier="recent_intrusion",
+        campaign_id="camp-prev-2",
+    )
+    for _ in range(30):
+        picked_short = sample_causal_depth(hfile, campaign_scope="short")
+        assert picked_short["tier"] == "mid_term_debt"
+
+    # 3. Verify prequel_setup.md, register_core_npc docstring, and main.py spark linkage
+    root = Path(__file__).resolve().parents[1]
+    prequel_md = (
+        root / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp" / "references" / "prequel_setup.md"
+    ).read_text(encoding="utf-8")
+    assert "去说明书化" in prequel_md
+    assert "二阶隐藏边界" in prequel_md
+    assert "不预设唯一标准通关流程" in prequel_md
+    assert "三档守口边界" in prequel_md
+    assert "三档守口边界" in (mcp_srv.register_core_npc.__doc__ or "")
+
+    main_src = (root / "app" / "main.py").read_text(encoding="utf-8")
+    assert "去说明书化与二阶真相" in main_src
+    assert "sample_causal_depth" in main_src
+    assert "prequel_causal_depth" in main_src
+
+
+
 
 
 

@@ -64,6 +64,7 @@ from mcp_server.archives import (
     resolve_archive_proxy,
     sample_cnmods_coc_module_live,
     sample_free_coc_module_live,
+    sample_causal_depth,
     sample_prequel_time_gap,
     sample_random_entropy_seeds,
     sample_scifi_sparks_live,
@@ -2609,13 +2610,14 @@ async def _run_prequel_background(
                     f"  - **先定核、再反推全局**：请将下方盲盒作为本局构思的**第一起点**，{spark_merge_rule}（多抽仅用于扩大挑选面，严禁硬塞多篇）；\n"
                     "  - **严守「剥壳不剥核」原则**：\n"
                     "    * **剥壳**：彻底剥去原故事的地球人名、现代收容/机构组织、未来科技或太空皮肤，绝不照搬表层外壳；\n"
-                    "    * **不剥核**：**必须深度保留并完整转译所选种子最核心的反直觉法则、关键反转、因果/认知悖论或两难困境结构**，让它真正成为本局不可归约的超自然骨架与破案关键机制，再围绕该核心机制逆向搭建最贴合所选世界观的舞台、人物关系与人间张力（绝不沦为无关紧要的背景点缀；仅当全部种子均实在不契合时才可全部舍弃、独立构思）。\n"
+                    "    * **不剥核**：**必须深度保留并完整转译所选种子最核心的反直觉法则、关键反转、因果/认知悖论或两难困境结构**，让它真正成为本局不可归约的超自然骨架与破案关键机制，再围绕该核心机制逆向搭建最贴合所选世界观的舞台、人物关系与人间张力（绝不沦为无关紧要的背景点缀；仅当全部种子均实在不契合时才可全部舍弃、独立构思）；\n"
+                    "    * **去说明书化与二阶真相**：严禁让任何单个 NPC 或单份笔记直接掌握这套法则的全貌；局中各方各自只握有残缺经验或偏差归因，把种子最核心的深层反转或隐藏代价留作须经实测/交锋方能撞破的「二阶真相」。\n"
                     f"【本次预抽奇思盲盒种子】\n{formatted_sparks}"
                 )
             else:
                 spark_clause = (
                     f"玩家已开启【奇思脑洞盲盒】：请优先调用 `sample_scifi_sparks(count=6, topic_hint=...)`（`count` 1~6 由你决定，后端已按局单池抽取并统一去壳整理，**本局仅可调用 1 次**）。"
-                    f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局；{spark_merge_rule}，严守「剥壳不剥核」——彻底剥去原故事外壳、组织名称与人名，同时深度保留并完整转译所选种子最核心的反直觉法则、关键反转或困境结构，再围绕它逆向搭建舞台与人间张力（若均不契合可直接全部舍弃）。"
+                    f"多抽仅用于扩大挑选面，严禁把多篇强行全塞进同一局；{spark_merge_rule}，严守「剥壳不剥核」——彻底剥去原故事外壳、组织名称与人名，同时深度保留并完整转译所选种子最核心的反直觉法则、关键反转或困境结构，再围绕它逆向搭建舞台与人间张力（且严守去说明书化：无任何单个角色或残本握有机制全貌，核心反转留作玩家实测/交锋撞破的二阶真相；若均不契合可直接全部舍弃）。"
                 )
         elif origin == "original" and not skip_session1:
             proxy_seed = resolve_archive_proxy(campaign_mgr.history_file)
@@ -2688,6 +2690,7 @@ async def _run_prequel_background(
             )
         else:
             time_gap_line = ""
+            causal_depth_line = ""
             if not skip_session1:
                 saved_gap = db.get_kv("prequel_time_gap")
                 if isinstance(saved_gap, dict) and saved_gap.get("instruction"):
@@ -2699,6 +2702,18 @@ async def _run_prequel_background(
                     )
                     db.set_kv("prequel_time_gap", time_gap_info)
                 time_gap_line = f"- {time_gap_info['instruction']}\n"
+
+                saved_depth = db.get_kv("prequel_causal_depth")
+                if isinstance(saved_depth, dict) and saved_depth.get("instruction"):
+                    causal_depth_info = saved_depth
+                else:
+                    causal_depth_info = sample_causal_depth(
+                        campaign_mgr.history_file,
+                        campaign_scope=scope,
+                        exclude_campaign_id=campaign_id,
+                    )
+                    db.set_kv("prequel_causal_depth", causal_depth_info)
+                causal_depth_line = f"- {causal_depth_info['instruction']}\n"
 
             step2_core_line = (
                 "2. **先定核、再反推全局**：请先从上方系统预抽的奇思盲盒种子中择定最具独特机制与反转的 1 枚（长团仅天然互补时可合 2），"
@@ -2717,6 +2732,7 @@ async def _run_prequel_background(
                 f"{directive_line}"
                 f"- {scope_clause}\n"
                 f"{time_gap_line}"
+                f"{causal_depth_line}"
                 f"- {real_clause}\n"
                 f"- {spark_clause}\n"
                 "请按以下流程静默完成前传准备并落盘：\n"
@@ -5379,7 +5395,7 @@ async def internal_npc_consult(req: NpcConsultReq):
                 "- **干净自然口语，拒绝陈旧古腔与公文汇报**：除明确的古代/古典背景外，一律使用现代日常生活里的自然口语（如同自然流畅的影视中文字幕口语），拒绝文绉绉或过时的旧白话词句；也不把所有线索打包成工整的战报通稿，按活人真实说话的零碎感与个人偏重自然表达；\n"
                 "- 展现真实主观能动性（但守住人物分寸）：你不是被动受审的答录机，也不是等调查员发号施令的跟班。带着你的职业判断、职权范围与个人日程在场——遇局势受挫、新状况或分内事务时，可主动提专业思路、反问试探、顺手办妥自己职权内的杂务；若调查员的做法触及你的底线、利益冲突或你另有紧迫要事，也可直言反对、提议分头，甚至在情势紧迫或确信自身判断时按自己的主意先行一步（是否配合或反驳完全根植于你真实的性格、利害与信任度，切忌为冲突而无端唱反调或刻意叛逆）；\n"
                 "- 个人行动倒计时（闹钟）：当你定下明确的时间表、等待底线或分头约定（例如“若 45 分钟后没眉目我就先去某处”或“一小时后查完回旅店汇合”）时，可调用 `set_my_alarm(after_minutes, intention, urgency)` 挂上倒计时（克制使用，仅在真有明确计划时设定；计划作废时用 `cancel_my_alarm` 取消）；\n"
-                "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的防备与脾气只放出一截信息；\n"
+                "- **严格守住自己的三档边界（仅当你确有隐瞒时）**：对照你记忆里「公开可聊 / 有所顾忌 / 非铁证拆穿绝口不提的底牌」的界限——若你本就直爽无愧则自然坦诚；若你确有隐瞒或私心，即便对方套话、施压或常规交涉成功，也只按你的防备松口一点边角或顾忌，未见无法抵赖的铁证或当面拆穿前绝不主动把底牌与完整内幕全盘托出；\n"
                 "- 已经说过的提醒或未发生变化的静态姿势不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
                 "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
                 f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
@@ -5417,7 +5433,7 @@ async def internal_npc_consult(req: NpcConsultReq):
                 f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）\n"
                 "请跳过编号报告与陈旧古腔，用自然流畅的日常口语**直接写出你要说出口的第一人称原声台词**（用「」括起，守秘人会尽量原样呈给调查员），再附一句此刻的真实内心盘算或动作："
                 "充分展现你鲜明的性格脾气、情绪起伏与个人视角（不必强装冷静克制，也不必一口气把所有情况工整打包播报）；"
-                "若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
+                "若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若记忆里标注了不愿轻提的顾忌或绝不主动吐露的底牌，未见无法抵赖的铁证前严守防线不主动交底；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
             )
         return "\n\n".join(parts)
 

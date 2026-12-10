@@ -1598,6 +1598,7 @@ def register_core_npc(
 
     参数 `voice_profile`（极重要）：写清该角色的**鲜明性格底色、情绪表达方式、说话节奏与习惯措辞**（切忌全员写成同一种“冷静克制务实人”，核心角色之间必须拉开性格反差），
     并**务必附带 2 句该角色日常会直接说出口的原声短台词示例**（用自然日常口语写，作为后续直声演出的语感锚点）。
+    参数 `initial_memory_md`：用第一人称写清该角色的背景认知与立场；**若该角色确有隐瞒或私心，请在其中显式划清三档守口边界——「公开可聊的见闻」「熟络或承压后才肯露一二的顾忌」「未遇无法抵赖的铁证或当面拆穿前绝口不提的底牌」**（清白直爽的角色无需强行编造隐瞒层级）。
     登记后，该角色拥有由后端独立托管的隔离会话与专属自存记忆库，后续直接调用 `consult_core_npc` 即可交互，KP 无需再代管其记忆。
     """
     npc = _db().upsert_core_npc(
@@ -2375,6 +2376,8 @@ def append_play_history(
         merged_sparks.append(mod_key)
     gap_kv = _db().get_kv("prequel_time_gap")
     time_gap_tier = str(gap_kv.get("tier") or "").strip() if isinstance(gap_kv, dict) else ""
+    depth_kv = _db().get_kv("prequel_causal_depth")
+    causal_depth_tier = str(depth_kv.get("tier") or "").strip() if isinstance(depth_kv, dict) else ""
     return append_structured_history(
         _hfile(),
         summary_line=summary_line,
@@ -2386,6 +2389,7 @@ def append_play_history(
         opening_hook=opening_hook,
         antagonist_pattern=antagonist_pattern,
         time_gap_tier=time_gap_tier,
+        causal_depth_tier=causal_depth_tier,
         spark_titles=merged_sparks,
         campaign_id=_cdir().name,
     )

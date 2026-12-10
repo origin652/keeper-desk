@@ -2302,7 +2302,7 @@ export function App() {
     if (!ignored && target) {
       if (
         target.closest(
-          '.modal-backdrop, .selection-popover, .map-canvas-viewport, .map-canvas, .map-board, input, textarea, select, [contenteditable="true"]'
+          '.modal-backdrop, .selection-popover, .map-sketch-stage, .map-sketch-svg, .map-board-root, .sketch-lightbox, .map-canvas-viewport, .map-canvas, .map-board, input, textarea, select, [contenteditable="true"]'
         )
       ) {
         ignored = true

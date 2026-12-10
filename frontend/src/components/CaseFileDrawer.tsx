@@ -363,6 +363,35 @@ export function CaseFileDrawer({
   const [zoomedSketch, setZoomedSketch] = useState<{ title: string; svg: string } | null>(
     null
   )
+  const [sketchZoom, setSketchZoom] = useState(1)
+  const [sketchPan, setSketchPan] = useState({ x: 0, y: 0 })
+  const sketchZoomRef = useRef(1)
+  const sketchPanRef = useRef({ x: 0, y: 0 })
+  const sketchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const sketchPanStartRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const sketchPinchRef = useRef<{
+    startDist: number
+    startZoom: number
+    startMidX: number
+    startMidY: number
+    origPanX: number
+    origPanY: number
+  } | null>(null)
+
+  const updateSketchTransform = (nextZoom: number, nextPan: { x: number; y: number }) => {
+    const z = Math.max(0.5, Math.min(4.0, Number(nextZoom.toFixed(3))))
+    sketchZoomRef.current = z
+    sketchPanRef.current = nextPan
+    setSketchZoom(z)
+    setSketchPan(nextPan)
+  }
+
+  useEffect(() => {
+    sketchPointersRef.current.clear()
+    sketchPanStartRef.current = null
+    sketchPinchRef.current = null
+    updateSketchTransform(1, { x: 0, y: 0 })
+  }, [zoomedSketch])
   const [drawerWidth, setDrawerWidth] = useState<number | null>(() => {
     try {
       const saved = Number(window.localStorage.getItem('keeper-desk-drawer-width'))
@@ -2116,18 +2145,141 @@ export function CaseFileDrawer({
           >
             <div className="sketch-lightbox-head">
               <strong>{zoomedSketch.title}</strong>
-              <button
-                className="icon-btn"
-                onClick={() => setZoomedSketch(null)}
-                title="关闭预览"
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="map-zoom-step-btn"
+                  onClick={() => updateSketchTransform(sketchZoomRef.current * 0.8, sketchPanRef.current)}
+                  title="缩小"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="map-zoom-reset"
+                  style={{ position: 'static' }}
+                  onClick={() => updateSketchTransform(1, { x: 0, y: 0 })}
+                  title="重置缩放"
+                >
+                  {Math.round(sketchZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="map-zoom-step-btn"
+                  onClick={() => updateSketchTransform(sketchZoomRef.current * 1.25, sketchPanRef.current)}
+                  title="放大"
+                >
+                  +
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={() => setZoomedSketch(null)}
+                  title="关闭预览"
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
             <div
-              className="archival-paper sketch-lightbox-body"
-              dangerouslySetInnerHTML={{ __html: zoomedSketch.svg }}
-            />
+              className="archival-paper sketch-lightbox-body sketch-lightbox-pannable"
+              onWheel={(ev) => {
+                ev.preventDefault()
+                const factor = ev.deltaY < 0 ? 1.15 : 0.87
+                updateSketchTransform(sketchZoomRef.current * factor, sketchPanRef.current)
+              }}
+              onPointerDown={(ev) => {
+                sketchPointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+                try {
+                  ev.currentTarget.setPointerCapture(ev.pointerId)
+                } catch {
+                  // ignore
+                }
+                if (sketchPointersRef.current.size >= 2) {
+                  const pts = Array.from(sketchPointersRef.current.values())
+                  sketchPanStartRef.current = null
+                  sketchPinchRef.current = {
+                    startDist: Math.max(8, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+                    startZoom: sketchZoomRef.current,
+                    startMidX: (pts[0].x + pts[1].x) / 2,
+                    startMidY: (pts[0].y + pts[1].y) / 2,
+                    origPanX: sketchPanRef.current.x,
+                    origPanY: sketchPanRef.current.y,
+                  }
+                } else {
+                  sketchPanStartRef.current = {
+                    startX: ev.clientX,
+                    startY: ev.clientY,
+                    origX: sketchPanRef.current.x,
+                    origY: sketchPanRef.current.y,
+                  }
+                }
+              }}
+              onPointerMove={(ev) => {
+                if (sketchPointersRef.current.has(ev.pointerId)) {
+                  sketchPointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+                }
+                if (sketchPinchRef.current && sketchPointersRef.current.size >= 2) {
+                  const pts = Array.from(sketchPointersRef.current.values())
+                  const currDist = Math.max(8, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+                  const midX = (pts[0].x + pts[1].x) / 2
+                  const midY = (pts[0].y + pts[1].y) / 2
+                  const p = sketchPinchRef.current
+                  const nextZ = Math.max(0.5, Math.min(4.0, p.startZoom * (currDist / p.startDist)))
+                  const r = ev.currentTarget.getBoundingClientRect()
+                  const cx = p.startMidX - (r.left + r.width / 2)
+                  const cy = p.startMidY - (r.top + r.height / 2)
+                  const ratio = nextZ / p.startZoom
+                  updateSketchTransform(nextZ, {
+                    x: p.origPanX * ratio + (midX - p.startMidX) + cx * (1 - ratio),
+                    y: p.origPanY * ratio + (midY - p.startMidY) + cy * (1 - ratio),
+                  })
+                } else if (sketchPanStartRef.current) {
+                  const ps = sketchPanStartRef.current
+                  updateSketchTransform(sketchZoomRef.current, {
+                    x: ps.origX + (ev.clientX - ps.startX),
+                    y: ps.origY + (ev.clientY - ps.startY),
+                  })
+                }
+              }}
+              onPointerUp={(ev) => {
+                sketchPointersRef.current.delete(ev.pointerId)
+                try {
+                  if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+                    ev.currentTarget.releasePointerCapture(ev.pointerId)
+                  }
+                } catch {
+                  // ignore
+                }
+                if (sketchPointersRef.current.size < 2) {
+                  sketchPinchRef.current = null
+                  const rem = Array.from(sketchPointersRef.current.values())[0]
+                  sketchPanStartRef.current = rem
+                    ? {
+                        startX: rem.x,
+                        startY: rem.y,
+                        origX: sketchPanRef.current.x,
+                        origY: sketchPanRef.current.y,
+                      }
+                    : null
+                }
+              }}
+              onPointerCancel={(ev) => {
+                sketchPointersRef.current.delete(ev.pointerId)
+                if (sketchPointersRef.current.size < 2) {
+                  sketchPinchRef.current = null
+                  sketchPanStartRef.current = null
+                }
+              }}
+            >
+              <div
+                className="sketch-lightbox-canvas"
+                style={{
+                  transform: `translate(${sketchPan.x}px, ${sketchPan.y}px) scale(${sketchZoom})`,
+                  transformOrigin: 'center center',
+                }}
+                dangerouslySetInnerHTML={{ __html: zoomedSketch.svg }}
+              />
+            </div>
           </div>
         </div>
       )}

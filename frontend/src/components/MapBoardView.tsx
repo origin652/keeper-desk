@@ -214,9 +214,19 @@ export function MapBoardView({
   const [selectedId, setSelectedId] = useState<string>('')
   const [fullscreenOpen, setFullscreenOpen] = useState(false)
 
-  // Pan & Zoom
+  // Pan & Zoom (refs stay synchronously updated for multi-touch pinch transitions)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
+  const zoomRef = useRef(1)
+  const panRef = useRef({ x: 0, y: 0 })
+
+  const updateViewport = (nextZoom: number, nextPan: { x: number; y: number }) => {
+    const clampedZ = Math.max(0.25, Math.min(3.0, Number(nextZoom.toFixed(3))))
+    zoomRef.current = clampedZ
+    panRef.current = nextPan
+    setZoom(clampedZ)
+    setPan(nextPan)
+  }
 
   // Local drag positions for smooth 60fps dragging
   const [dragPos, setDragPos] = useState<Record<string, { x: number; y: number }>>({})
@@ -230,6 +240,13 @@ export function MapBoardView({
     lastPos?: { x: number; y: number }
   } | null>(null)
   const panningRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const pinchRef = useRef<{
+    startDist: number
+    startZoom: number
+    worldMidX: number
+    worldMidY: number
+  } | null>(null)
 
   // Targeted supplement input (NO 1-click full generate!)
   const [supplementText, setSupplementText] = useState('')
@@ -274,6 +291,14 @@ export function MapBoardView({
       setSelectedId('')
     }
   }, [activeBuilding, activeFloor, board.nodes, board.currentLocationId, selectedId])
+
+  // Clear stale pointers if switching modal/building mid-gesture
+  useEffect(() => {
+    activePointersRef.current.clear()
+    pinchRef.current = null
+    panningRef.current = null
+    draggingNodeRef.current = null
+  }, [fullscreenOpen, activeBuildingId])
 
   // Clear local building drill if that building no longer exists (e.g., campaign switch)
   useEffect(() => {
@@ -348,8 +373,7 @@ export function MapBoardView({
   const fitViewportToPositions = (positions: Record<string, { x: number; y: number }>) => {
     const pts = Object.values(positions)
     if (pts.length === 0) {
-      setZoom(1)
-      setPan({ x: 0, y: 0 })
+      updateViewport(1, { x: 0, y: 0 })
       return
     }
     const minX = Math.min(...pts.map((p) => p.x)) - 95
@@ -361,8 +385,7 @@ export function MapBoardView({
     const nextZoom = Math.max(0.32, Math.min(1.05, Math.min(780 / spanX, 480 / spanY)))
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
-    setZoom(Number(nextZoom.toFixed(3)))
-    setPan({
+    updateViewport(nextZoom, {
       x: Math.round((410 - cx) * nextZoom),
       y: Math.round((260 - cy) * nextZoom),
     })
@@ -398,8 +421,7 @@ export function MapBoardView({
       b.floors.find((f) => f.rooms.some((r) => r.id === board.currentRoomId || r.status === 'current')) ??
       b.floors[0]
     setActiveFloorKey(defFloor.floor)
-    setZoom(1)
-    setPan({ x: 0, y: 0 })
+    updateViewport(1, { x: 0, y: 0 })
   }
 
   const handleSupplementSubmit = async () => {
@@ -417,36 +439,105 @@ export function MapBoardView({
   }
 
   const renderCanvas = (isModal: boolean) => {
-    const svgRef = { current: null as SVGSVGElement | null }
+    // Exact client -> SVG viewBox (820x520, preserveAspectRatio="xMidYMid meet") projection
+    const clientToViewBox = (el: SVGSVGElement, cx: number, cy: number) => {
+      const r = el.getBoundingClientRect()
+      const scale = Math.max(0.0001, Math.min(r.width / 820, r.height / 520))
+      const offX = (r.width - 820 * scale) / 2
+      const offY = (r.height - 520 * scale) / 2
+      return {
+        x: (cx - r.left - offX) / scale,
+        y: (cy - r.top - offY) / scale,
+        scale,
+      }
+    }
 
     const clientToSvg = (el: SVGSVGElement, cx: number, cy: number) => {
-      const r = el.getBoundingClientRect()
-      const sx = ((cx - r.left) / r.width) * 820
-      const sy = ((cy - r.top) / r.height) * 520
+      const vb = clientToViewBox(el, cx, cy)
+      const curZ = zoomRef.current
+      const curP = panRef.current
       return {
-        x: (sx - 410 - pan.x) / zoom + 410,
-        y: (sy - 260 - pan.y) / zoom + 260,
+        x: (vb.x - 410 - curP.x) / curZ + 410,
+        y: (vb.y - 260 - curP.y) / curZ + 260,
       }
+    }
+
+    const beginPinchIfTwoPointers = (svgEl: SVGSVGElement) => {
+      if (activePointersRef.current.size < 2) return false
+      const pts = Array.from(activePointersRef.current.values())
+      const p1 = pts[0]
+      const p2 = pts[1]
+      const dist = Math.max(8, Math.hypot(p2.x - p1.x, p2.y - p1.y))
+      const midVb = clientToViewBox(svgEl, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2)
+      const curZ = zoomRef.current
+      const curP = panRef.current
+      // Cancel any in-flight node drag or single-finger pan cleanly
+      draggingNodeRef.current = null
+      panningRef.current = null
+      pinchRef.current = {
+        startDist: dist,
+        startZoom: curZ,
+        worldMidX: (midVb.x - 410 - curP.x) / curZ + 410,
+        worldMidY: (midVb.y - 260 - curP.y) / curZ + 260,
+      }
+      return true
     }
 
     const onWheel = (ev: React.WheelEvent<SVGSVGElement>) => {
       ev.preventDefault()
-      const delta = ev.deltaY < 0 ? 1.12 : 0.89
-      setZoom((z) => Math.max(0.25, Math.min(2.4, Number((z * delta).toFixed(3)))))
+      const factor = ev.deltaY < 0 ? 1.12 : 0.89
+      const curZ = zoomRef.current
+      const curP = panRef.current
+      const nextZ = Math.max(0.25, Math.min(3.0, Number((curZ * factor).toFixed(3))))
+      const vb = clientToViewBox(ev.currentTarget, ev.clientX, ev.clientY)
+      const wx = (vb.x - 410 - curP.x) / curZ + 410
+      const wy = (vb.y - 260 - curP.y) / curZ + 260
+      updateViewport(nextZ, {
+        x: vb.x - 410 - (wx - 410) * nextZ,
+        y: vb.y - 260 - (wy - 260) * nextZ,
+      })
     }
 
     const onBgPointerDown = (ev: React.PointerEvent<SVGSVGElement>) => {
+      activePointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+      try {
+        ev.currentTarget.setPointerCapture(ev.pointerId)
+      } catch {
+        // ignore
+      }
+      if (beginPinchIfTwoPointers(ev.currentTarget)) return
       if ((ev.target as HTMLElement).closest?.('[data-map-node]')) return
       panningRef.current = {
         startX: ev.clientX,
         startY: ev.clientY,
-        origX: pan.x,
-        origY: pan.y,
+        origX: panRef.current.x,
+        origY: panRef.current.y,
       }
-      ev.currentTarget.setPointerCapture(ev.pointerId)
     }
 
     const onSvgPointerMove = (ev: React.PointerEvent<SVGSVGElement>) => {
+      if (activePointersRef.current.has(ev.pointerId)) {
+        activePointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+      }
+
+      if (pinchRef.current && activePointersRef.current.size >= 2) {
+        const pts = Array.from(activePointersRef.current.values())
+        const p1 = pts[0]
+        const p2 = pts[1]
+        const currDist = Math.max(8, Math.hypot(p2.x - p1.x, p2.y - p1.y))
+        const pinch = pinchRef.current
+        const nextZ = Math.max(
+          0.25,
+          Math.min(3.0, Number((pinch.startZoom * (currDist / pinch.startDist)).toFixed(3)))
+        )
+        const midVb = clientToViewBox(ev.currentTarget, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2)
+        updateViewport(nextZ, {
+          x: midVb.x - 410 - (pinch.worldMidX - 410) * nextZ,
+          y: midVb.y - 260 - (pinch.worldMidY - 260) * nextZ,
+        })
+        return
+      }
+
       const drag = draggingNodeRef.current
       if (drag && !activeBuilding) {
         if (!drag.moved) {
@@ -464,24 +555,46 @@ export function MapBoardView({
       } else if (panningRef.current) {
         const panState = panningRef.current
         const r = ev.currentTarget.getBoundingClientRect()
-        const scaleX = 820 / Math.max(1, r.width)
-        const scaleY = 520 / Math.max(1, r.height)
-        setPan({
-          x: panState.origX + (ev.clientX - panState.startX) * scaleX,
-          y: panState.origY + (ev.clientY - panState.startY) * scaleY,
+        const vbScale = Math.max(0.0001, Math.min(r.width / 820, r.height / 520))
+        updateViewport(zoomRef.current, {
+          x: panState.origX + (ev.clientX - panState.startX) / vbScale,
+          y: panState.origY + (ev.clientY - panState.startY) / vbScale,
         })
       }
     }
 
     const onSvgPointerUp = (ev: React.PointerEvent<SVGSVGElement>) => {
+      activePointersRef.current.delete(ev.pointerId)
+      try {
+        if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+          ev.currentTarget.releasePointerCapture(ev.pointerId)
+        }
+      } catch {
+        // ignore
+      }
+
+      if (pinchRef.current) {
+        if (activePointersRef.current.size < 2) {
+          pinchRef.current = null
+          // Smoothly continue panning with the remaining finger without jumping
+          const remaining = Array.from(activePointersRef.current.values())[0]
+          if (remaining) {
+            panningRef.current = {
+              startX: remaining.x,
+              startY: remaining.y,
+              origX: panRef.current.x,
+              origY: panRef.current.y,
+            }
+          } else {
+            panningRef.current = null
+          }
+        }
+        return
+      }
+
       const drag = draggingNodeRef.current
       if (drag) {
         draggingNodeRef.current = null
-        try {
-          ev.currentTarget.releasePointerCapture(ev.pointerId)
-        } catch {
-          // ignore
-        }
         if (drag.moved && drag.lastPos) {
           const finalPos = drag.lastPos
           const targetId = drag.id
@@ -491,14 +604,21 @@ export function MapBoardView({
           onSaveMapBoard({ ...board, nodes: nextNodes })
         }
       }
-      if (panningRef.current) {
+      if (panningRef.current && activePointersRef.current.size === 0) {
         panningRef.current = null
-        try {
-          ev.currentTarget.releasePointerCapture(ev.pointerId)
-        } catch {
-          // ignore
-        }
       }
+    }
+
+    const stepZoomBy = (factor: number) => {
+      const curZ = zoomRef.current
+      const curP = panRef.current
+      const nextZ = Math.max(0.25, Math.min(3.0, Number((curZ * factor).toFixed(3))))
+      // Scale pan proportionally around viewport center (410, 260)
+      const ratio = nextZ / curZ
+      updateViewport(nextZ, {
+        x: curP.x * ratio,
+        y: curP.y * ratio,
+      })
     }
 
     // Empty state
@@ -561,15 +681,13 @@ export function MapBoardView({
     return (
       <div className={`map-sketch-stage ${isModal ? 'modal' : ''}`} style={bgStyle}>
         <svg
-          ref={(el) => {
-            svgRef.current = el
-          }}
           viewBox="0 0 820 520"
           className="map-sketch-svg"
           onWheel={onWheel}
           onPointerDown={onBgPointerDown}
           onPointerMove={onSvgPointerMove}
           onPointerUp={onSvgPointerUp}
+          onPointerCancel={onSvgPointerUp}
         >
           <g transform={transformStr}>
             {!activeBuilding ? (
@@ -649,9 +767,16 @@ export function MapBoardView({
                       style={{ cursor: 'grab' }}
                       onPointerDown={(ev) => {
                         ev.stopPropagation()
-                        setSelectedId(n.id)
                         const svgEl = ev.currentTarget.ownerSVGElement
                         if (!svgEl) return
+                        activePointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
+                        try {
+                          svgEl.setPointerCapture(ev.pointerId)
+                        } catch {
+                          // ignore
+                        }
+                        if (beginPinchIfTwoPointers(svgEl)) return
+                        setSelectedId(n.id)
                         const pt = clientToSvg(svgEl, ev.clientX, ev.clientY)
                         draggingNodeRef.current = {
                           id: n.id,
@@ -661,7 +786,6 @@ export function MapBoardView({
                           startClientY: ev.clientY,
                           moved: false,
                         }
-                        svgEl.setPointerCapture(ev.pointerId)
                       }}
                       onDoubleClick={(ev) => {
                         ev.stopPropagation()
@@ -874,22 +998,41 @@ export function MapBoardView({
           <div className="map-compass-s">S</div>
         </div>
 
-        {/* Zoom / Fit Viewport Pill */}
-        <button
-          type="button"
-          className="map-zoom-reset"
-          onClick={() => {
-            if (!activeBuilding) {
-              fitViewportToPositions(effectivePos)
-            } else {
-              setZoom(1)
-              setPan({ x: 0, y: 0 })
-            }
-          }}
-          title="缩放居中以完整显示全部地点（滚轮缩放 · 拖动空白处平移）"
-        >
-          {Math.round(zoom * 100)}% · 适配视野
-        </button>
+        {/* Zoom Controls & Fit Viewport Pill */}
+        <div className="map-zoom-controls">
+          <button
+            type="button"
+            className="map-zoom-step-btn"
+            onClick={() => stepZoomBy(0.82)}
+            title="缩小地图"
+            aria-label="缩小地图"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="map-zoom-reset"
+            onClick={() => {
+              if (!activeBuilding) {
+                fitViewportToPositions(effectivePos)
+              } else {
+                updateViewport(1, { x: 0, y: 0 })
+              }
+            }}
+            title="缩放居中以完整显示全部地点（支持双指捏合缩放 · 单指拖动平移）"
+          >
+            {Math.round(zoom * 100)}% · 适配
+          </button>
+          <button
+            type="button"
+            className="map-zoom-step-btn"
+            onClick={() => stepZoomBy(1.22)}
+            title="放大地图"
+            aria-label="放大地图"
+          >
+            +
+          </button>
+        </div>
       </div>
     )
   }
@@ -1009,8 +1152,7 @@ export function MapBoardView({
           onClick={() => {
             setActiveBuildingId(null)
             setActiveFloorKey('')
-            setZoom(1)
-            setPan({ x: 0, y: 0 })
+            updateViewport(1, { x: 0, y: 0 })
           }}
         >
           区域总览
@@ -1027,8 +1169,7 @@ export function MapBoardView({
                   className={`map-floor-chip ${activeFloor?.floor === fl.floor ? 'active' : ''}`}
                   onClick={() => {
                     setActiveFloorKey(fl.floor)
-                    setZoom(1)
-                    setPan({ x: 0, y: 0 })
+                    updateViewport(1, { x: 0, y: 0 })
                   }}
                 >
                   {fl.floor}

@@ -4100,7 +4100,9 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert "read_workspace_file" in seen_tools_by_role["kp"]
         assert any(t == "usage_update" and p.get("used") == 640 for t, p in events)
         assert events[-1] == ("focus", {"text": None})
-        assert "自然小说笔法" in kp_h.messages[0]["content"]
+        assert "交代清楚事实与因果" in kp_h.messages[0]["content"]
+        assert "stage_direction" in kp_h.messages[0]["content"]
+        assert "initial_presence" in kp_h.messages[0]["content"]
         assert "【守口边界】" in kp_h.messages[0]["content"]
 
         # Silent background turn (suppress_stream=True, e.g. prequel or handout audit) must emit prequel_tool

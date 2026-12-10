@@ -240,6 +240,39 @@ export function InlineDiceCard({
     }, 36)
   }
 
+  const noPushSkills = rulesetManifest?.mechanics?.noPushSkills ?? []
+  const pushBlockedByRuleset = noPushSkills.includes(effectiveSkillName)
+
+  const computeAvailableUpgradeModifiers = (rolledVal: number | null) => {
+    if (
+      rolledVal === null ||
+      (request.kind !== 'skill' && request.kind !== 'push_confirm')
+    ) {
+      return []
+    }
+    const rawOut = rawSuccessLevel(rolledVal, effectiveSkillValue)
+    return (rulesetManifest?.mechanics?.rollModifiers ?? [])
+      .map((m) => {
+        if (
+          m.trigger !== 'after_roll' ||
+          m.effect !== 'upgrade_success_level' ||
+          !isRollModifierAvailable(m, investigator, effectiveSkillName)
+        ) {
+          return null
+        }
+        const maxOut = (m.maxOutcome as RollOutcome | undefined) ?? 'extreme'
+        const upgraded = upgradeSuccessOutcome(rawOut, maxOut)
+        if (!upgraded || !isSuccessOutcome(upgraded, request.difficulty)) {
+          return null
+        }
+        return { mod: m, upgraded }
+      })
+      .filter(
+        (item): item is { mod: NonNullable<typeof item>['mod']; upgraded: RollOutcome } =>
+          item !== null
+      )
+  }
+
   const triggerRoll = async () => {
     if (rolling) return
     setRolling(true)
@@ -264,21 +297,23 @@ export function InlineDiceCard({
             setSanLossRolled(preview.sanLossFixed)
           }
 
-          // Auto-commit cleanly when no secondary decision (Luck / Push / SAN loss die) is needed
+          // Auto-commit cleanly when no secondary decision (Luck / Upgrade Modifier / Push / SAN loss die) is needed
           const hasLuckChoice =
             preview.luckCost !== null &&
             preview.luckCost > 0 &&
             preview.luckCost <= currentLuck
+          const hasUpgradeChoice = computeAvailableUpgradeModifiers(preview.rolled).length > 0
           const hasPushChoice =
             preview.outcome === 'fail' &&
             request.kind === 'skill' &&
-            request.allowPush !== false
+            request.allowPush !== false &&
+            !pushBlockedByRuleset
           const needsSanRoll =
             request.kind === 'sanity' &&
             preview.sanFormula !== null &&
             preview.sanLossFixed === null
 
-          if (!hasLuckChoice && !hasPushChoice && !needsSanRoll) {
+          if (!hasLuckChoice && !hasUpgradeChoice && !hasPushChoice && !needsSanRoll) {
             const delayMs = (preview.tens_candidates?.length ?? 0) > 1 ? 1100 : 650
             window.setTimeout(() => {
               void commitLive(false)
@@ -366,34 +401,7 @@ export function InlineDiceCard({
     sanFormulaUsed !== null &&
     sanLossRolled === null
 
-  const noPushSkills = rulesetManifest?.mechanics?.noPushSkills ?? []
-  const pushBlockedByRuleset = noPushSkills.includes(effectiveSkillName)
-  const rawOutcome =
-    rolled !== null && (request.kind === 'skill' || request.kind === 'push_confirm')
-      ? rawSuccessLevel(rolled, effectiveSkillValue)
-      : null
-  const availableUpgradeModifiers = (rulesetManifest?.mechanics?.rollModifiers ?? [])
-    .map((m) => {
-      if (
-        m.trigger !== 'after_roll' ||
-        m.effect !== 'upgrade_success_level' ||
-        rawOutcome === null ||
-        (request.kind !== 'skill' && request.kind !== 'push_confirm') ||
-        !isRollModifierAvailable(m, investigator, effectiveSkillName)
-      ) {
-        return null
-      }
-      const maxOut = (m.maxOutcome as RollOutcome | undefined) ?? 'extreme'
-      const upgraded = upgradeSuccessOutcome(rawOutcome, maxOut)
-      if (!upgraded || !isSuccessOutcome(upgraded, request.difficulty)) {
-        return null
-      }
-      return { mod: m, upgraded }
-    })
-    .filter(
-      (item): item is { mod: NonNullable<typeof item>['mod']; upgraded: RollOutcome } =>
-        item !== null
-    )
+  const availableUpgradeModifiers = computeAvailableUpgradeModifiers(rolled)
 
   const handleConfirm = async (spendLuck: boolean, modifierId = '') => {
     if (rolled === null || outcome === null || committing) return
@@ -677,7 +685,11 @@ export function InlineDiceCard({
                 )}
 
               <button
-                className={canSpendLuck ? 'btn-ghost btn-sm' : 'btn-primary btn-sm'}
+                className={
+                  canSpendLuck || availableUpgradeModifiers.length > 0
+                    ? 'btn-ghost btn-sm'
+                    : 'btn-primary btn-sm'
+                }
                 disabled={committing}
                 onClick={() => handleConfirm(false)}
               >

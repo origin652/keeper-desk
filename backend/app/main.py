@@ -561,6 +561,83 @@ def _is_quota_or_auth_error_text(text: str) -> bool:
     return False
 
 
+def _is_poisoned_session_error_text(text: str) -> bool:
+    """Detect upstream ACP/Gemini HTTP 400 INVALID_ARGUMENT or corrupted-session errors.
+
+    When an upstream streaming step aborts mid-turn with INVALID_ARGUMENT (code 400),
+    reusing the same `acpSessionId` replays the corrupted history and fails repeatedly.
+    """
+    s = (text or "").strip()
+    if not s or len(s) > 600:
+        return False
+    low = s.lower()
+    if any(
+        needle in low
+        for needle in (
+            "invalid_argument",
+            "request contains an invalid argument",
+            "thought_signature",
+            "thought signature",
+            "malformed_function_call",
+            "malformed function call",
+        )
+    ):
+        return True
+    if ("code 400" in low or "http 400" in low) and any(
+        w in low for w in ("invalid", "bad request", "malformed", "argument", "corrupt")
+    ):
+        return True
+    return False
+
+
+def _build_fresh_kp_reanchor_prompt(
+    campaign_id: str,
+    db: Any,
+    meta: dict[str, Any],
+    prompt: str,
+) -> str:
+    """Build a lossless dark-vault + recent-turns re-anchor wrapper for a fresh KP ACP session."""
+    existing_entries = db.list_stream_entries()
+    if len(existing_entries) <= 1:
+        return prompt
+    recent = existing_entries[-6:]
+    recap_lines = []
+    for e in recent:
+        t = e.get("type")
+        if t == "kp_narration":
+            content_str = str(e.get("content", ""))
+            if content_str.lstrip().startswith("⚠"):
+                continue
+            recap_lines.append(f"[KP {e.get('timestamp','')}] {content_str[:400]}")
+        elif t == "player_action":
+            recap_lines.append(f"[调查员 {e.get('timestamp','')}] {str(e.get('content',''))[:240]}")
+        elif t == "npc_speech":
+            recap_lines.append(f"[{e.get('npcName','NPC')} {e.get('timestamp','')}] {str(e.get('dialogue',''))[:260]}")
+    recap_text = "\n".join(recap_lines)
+    encounters_block = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
+    encounters_section = f"\n\n{encounters_block}" if encounters_block else ""
+    rs_id = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    rs_snap = db.get_kv("ruleset_snapshot", None)
+    rs_phase = "chargen" if meta.get("status") == "chargen" else "play"
+    rs_overlay = ruleset_mgr.compile_prompt_overlay(
+        rs_id,
+        snapshot=rs_snap,
+        era_id=str(meta.get("rulesetEraId") or ""),
+        tutorial_mode=bool(meta.get("tutorialMode")),
+        tutorial_track_id=str(meta.get("tutorialTrackId") or ""),
+        phase=rs_phase,
+    )
+    rs_section = f"\n\n{rs_overlay}" if rs_overlay else ""
+    return (
+        "[系统读档续接：这是一个新启动的会话。请先阅读最新的 `.agents/skills/coc7-kp/SKILL.md`，"
+        "并调用 `read_kp_memo`（含瘦名册与已见面关键人物交谈脉络）、`get_investigator_sheet` 与 `list_handouts` 恢复暗仓真值与角色状态；切勿调用 `run_command` 等终端命令；"
+        "核心角色由独立会话自管记忆，互动或暗部同步时直接调用 `consult_core_npc(npc_id, ...)` 即可——但给已见过调查员的核心角色写 `scene_observation` 时，严禁把调查员误写成陌生人。]"
+        f"{rs_section}{encounters_section}\n\n"
+        f"最近现场记录（供无缝衔接）：\n{recap_text}\n\n"
+        f"{prompt}"
+    )
+
+
 def _quota_has_available_capacity(quota: dict[str, Any] | None) -> bool:
     """Return True when fresh `agy usage --json` indicates the current account has non-zero remaining quota."""
     if not isinstance(quota, dict) or not quota.get("supported"):
@@ -1147,62 +1224,65 @@ async def _run_kp_turn(
 
         # If this is a fresh ACP session resuming an existing campaign (e.g. after restart/rollback),
         # automatically instruct KP to load the latest SKILL.md + dark-vault memo + recent visible turns.
-        effective_prompt = prompt
+        def _compose_kp_prompt(is_fresh: bool) -> str:
+            text_out = _build_fresh_kp_reanchor_prompt(campaign_id, db, meta, prompt) if is_fresh else prompt
+            if meta.get("status") == "active" and not prompt.startswith("[系统内部指令"):
+                player_turns = sum(
+                    1 for e in db.list_stream_entries() if e.get("type") == "player_action"
+                )
+                act_note = db.build_act_reminder_note(current_turns=player_turns)
+                presence_note = _build_presence_anchor_note(campaign_id, db)
+                text_out = (
+                    f"{text_out}\n\n"
+                    f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note, presence_note=presence_note)}"
+                )
+            return text_out
+
+        was_fresh_initially = bool(handle.is_fresh_session)
         if handle.is_fresh_session:
             handle.is_fresh_session = False
-            existing_entries = db.list_stream_entries()
-            if len(existing_entries) > 1:
-                recent = existing_entries[-6:]
-                recap_lines = []
-                for e in recent:
-                    t = e.get("type")
-                    if t == "kp_narration":
-                        recap_lines.append(f"[KP {e.get('timestamp','')}] {str(e.get('content',''))[:400]}")
-                    elif t == "player_action":
-                        recap_lines.append(f"[调查员 {e.get('timestamp','')}] {str(e.get('content',''))[:240]}")
-                    elif t == "npc_speech":
-                        recap_lines.append(f"[{e.get('npcName','NPC')} {e.get('timestamp','')}] {str(e.get('dialogue',''))[:260]}")
-                recap_text = "\n".join(recap_lines)
-                encounters_block = db.format_key_character_encounters_md(max_per_npc=8, max_total_chars=3600)
-                encounters_section = f"\n\n{encounters_block}" if encounters_block else ""
-                rs_id = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
-                rs_snap = db.get_kv("ruleset_snapshot", None)
-                rs_phase = "chargen" if meta.get("status") == "chargen" else "play"
-                rs_overlay = ruleset_mgr.compile_prompt_overlay(
-                    rs_id,
-                    snapshot=rs_snap,
-                    era_id=str(meta.get("rulesetEraId") or ""),
-                    tutorial_mode=bool(meta.get("tutorialMode")),
-                    tutorial_track_id=str(meta.get("tutorialTrackId") or ""),
-                    phase=rs_phase,
-                )
-                rs_section = f"\n\n{rs_overlay}" if rs_overlay else ""
-                effective_prompt = (
-                    "[系统读档续接：这是一个新启动的会话。请先阅读最新的 `.agents/skills/coc7-kp/SKILL.md`，"
-                    "并调用 `read_kp_memo`（含瘦名册与已见面关键人物交谈脉络）、`get_investigator_sheet` 与 `list_handouts` 恢复暗仓真值与角色状态；切勿调用 `run_command` 等终端命令；"
-                    "核心角色由独立会话自管记忆，互动或暗部同步时直接调用 `consult_core_npc(npc_id, ...)` 即可——但给已见过调查员的核心角色写 `scene_observation` 时，严禁把调查员误写成陌生人。]"
-                    f"{rs_section}{encounters_section}\n\n"
-                    f"最近现场记录（供无缝衔接）：\n{recap_text}\n\n"
-                    f"{prompt}"
-                )
-
-        if meta.get("status") == "active" and not prompt.startswith("[系统内部指令"):
-            player_turns = sum(
-                1 for e in db.list_stream_entries() if e.get("type") == "player_action"
-            )
-            act_note = db.build_act_reminder_note(current_turns=player_turns)
-            presence_note = _build_presence_anchor_note(campaign_id, db)
-            effective_prompt = (
-                f"{effective_prompt}\n\n"
-                f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note, presence_note=presence_note)}"
-            )
+        effective_prompt = _compose_kp_prompt(was_fresh_initially)
 
         if stream_id in _cancelled_turn_ids:
             _cleanup_turn_slot()
             return {"entry": None, "cancelled": True}
 
         await hub.broadcast(campaign_id, "kp_stream_start", {"id": stream_id, "timestamp": _current_time_str(campaign_id)})
-        full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
+        poisoned_err: str | None = None
+        full_text = ""
+        try:
+            full_text = await acp_mgr.send_prompt(handle, effective_prompt, suppress_stream=False)
+            if _is_poisoned_session_error_text(full_text):
+                poisoned_err = full_text.strip()
+        except Exception as send_exc:
+            if _is_poisoned_session_error_text(str(send_exc)):
+                poisoned_err = str(send_exc).strip()
+            else:
+                raise
+
+        # Self-heal when an existing ACP session is poisoned by upstream HTTP 400 INVALID_ARGUMENT:
+        # discard the broken acpSessionId, open a fresh clean session with automatic lossless re-anchor,
+        # and retry once transparently so the user never gets stuck in a 400 loop.
+        if poisoned_err is not None:
+            await hub.broadcast(
+                campaign_id,
+                "focus",
+                {"text": "检测到上游会话异常（HTTP 400），正在自动切换全新干净会话并无损回捞记忆重试…"},
+            )
+            await acp_mgr.reset_campaign_session(campaign_id)
+            db.update_meta({"acpSessionId": ""})
+            handle = await _ensure_campaign_session(campaign_id)
+            if handle.is_fresh_session:
+                handle.is_fresh_session = False
+            retry_prompt = _compose_kp_prompt(True)
+            await hub.broadcast(
+                campaign_id,
+                "kp_stream_start",
+                {"id": stream_id, "timestamp": _current_time_str(campaign_id)},
+            )
+            full_text = await acp_mgr.send_prompt(handle, retry_prompt, suppress_stream=False)
+            if _is_poisoned_session_error_text(full_text):
+                raise RuntimeError(full_text.strip())
 
         # Self-heal if a long-lived `agy acp` subprocess was still holding an old exhausted account's token
         # while the user already switched to a fresh account on disk (`agy login`).
@@ -1211,7 +1291,7 @@ async def _run_kp_turn(
             fresh_quota = await acp_mgr.fetch_quota_usage(force=True)
             if _quota_has_available_capacity(fresh_quota):
                 handle = await _ensure_campaign_session(campaign_id)
-                retry_prompt = effective_prompt
+                retry_prompt = _compose_kp_prompt(bool(handle.is_fresh_session))
                 if handle.is_fresh_session:
                     handle.is_fresh_session = False
                 full_text = await acp_mgr.send_prompt(handle, retry_prompt, suppress_stream=False)
@@ -1468,19 +1548,39 @@ async def _run_lossless_compaction(campaign_id: str, reason: str = "manual") -> 
             {"text": "正在无损整理长局记忆（归档暗仓 → 压缩上下文 → 回捞真值）…"},
         )
 
-        # Step 1: Checkpoint KP memo only (Core NPCs maintain their own isolated memories!)
+        # Step 1 & 2: Checkpoint KP memo and run native `/compact`.
+        # If the existing session is already poisoned (HTTP 400 INVALID_ARGUMENT), drop it cleanly
+        # and spin up a brand-new session so Step 3 re-anchors exact dark-vault state reliably.
+        db = campaign_mgr.get_db(campaign_id)
+        session_replaced = False
         checkpoint_prompt = (
             "[系统内部指令 · 即将进行上下文压缩，切勿向玩家输出剧情]\n"
             "请在压缩前立刻调用 `update_kp_memo` 更新完整精炼的《KP 活备忘录》（精确时间线、当前场景现状、已揭露与未揭露伏笔、各 NPC 外显动向概要；核心角色详细记忆由他们各自独立维护，你无需代存）。\n"
             "完成后只回复“归档完成”。"
         )
-        await acp_mgr.send_prompt(handle, checkpoint_prompt, suppress_stream=True, timeout=180)
-
-        # Step 2: Native Antigravity `/compact`
-        await acp_mgr.send_prompt(handle, "/compact", suppress_stream=True, timeout=180)
+        try:
+            cp_out = await acp_mgr.send_prompt(handle, checkpoint_prompt, suppress_stream=True, timeout=180)
+            if _is_poisoned_session_error_text(cp_out):
+                raise RuntimeError(cp_out)
+            compact_out = await acp_mgr.send_prompt(handle, "/compact", suppress_stream=True, timeout=180)
+            if _is_poisoned_session_error_text(compact_out):
+                raise RuntimeError(compact_out)
+        except Exception as compact_exc:
+            if not _is_poisoned_session_error_text(str(compact_exc)):
+                raise
+            await hub.broadcast(
+                campaign_id,
+                "focus",
+                {"text": "检测到旧会话异常（HTTP 400），正在重建全新干净会话并无损回捞真值…"},
+            )
+            await acp_mgr.reset_campaign_session(campaign_id)
+            db.update_meta({"acpSessionId": ""})
+            handle = await _ensure_campaign_session(campaign_id)
+            if handle.is_fresh_session:
+                handle.is_fresh_session = False
+            session_replaced = True
 
         # Step 3: Re-anchor exact dark-vault state + verbatim recent turns right at the top of the fresh context
-        db = campaign_mgr.get_db(campaign_id)
         recent_entries = db.list_stream_entries()[-8:]
         verbatim_lines: list[str] = []
         for e in recent_entries:
@@ -5254,76 +5354,100 @@ async def internal_npc_consult(req: NpcConsultReq):
     )
     voice_profile = _sanitize_legacy_voice_text(str(npc.get("voice_profile") or "").strip())
     voice_line = f"你的个人性格与表达特征：{voice_profile}" if voice_profile else ""
-    prompt_parts: list[str] = []
-
-    if is_fresh:
-        # Clear unsynced flags since we feed the recent dual-track history right here
-        db.pop_unsynced_polished_lines(req.npc_id)
-        recent_turns = db.list_npc_turns(req.npc_id, limit=8)
-        dual_block = _format_npc_dual_turns_block(recent_turns)
-        my_docs = db.list_npc_handouts(req.npc_id)
-        doc_titles = "、".join(f"《{d['title']}》" for d in my_docs) if my_docs else "（暂无单独归档原件）"
-        my_alarms = db.list_npc_alarms(npc_id=req.npc_id, status="pending")
-        alarms_line = (
-            "；".join(f"{a['trigger_time_label']}：{a['intention']}" for a in my_alarms)
-            if my_alarms
-            else "（暂无待办倒计时）"
-        )
-        prompt_parts.append(
-            f"你是独立核心角色【{npc['name']}】（身份：{npc['role']}）。{style_line}。"
-            + (f"\n{voice_line}" if voice_line else "")
-            + "\n"
-            "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
-            "若需核对你自己包里或亲眼过目的文件原件，可调用 `read_my_documents`；若对方提起超过最近 8 轮之外的更早旧话头，可调用 `search_my_past_turns` 按关键词检索自己 2~3 轮过往记录。\n"
-            "回复方式（直声出演 · 鲜明性格 · 活人口语）：\n"
-            "- **直接用你自己的原声开口**：对话模式下，你写出的台词（用「」标出）会被守秘人尽量原样直接呈给调查员！请充分展现你独有的脾气、情绪起伏、口语节奏与关注焦点（可以急躁、毒舌、嘴硬、吐槽、紧张结巴、直率热心或慢热审慎，完全忠于你的真实人设，不必刻意端着冷静体面）；\n"
-            "- **干净自然口语，拒绝陈旧古腔与公文汇报**：除明确的古代/古典背景外，一律使用现代日常生活里的自然口语（如同自然流畅的影视中文字幕口语），拒绝文绉绉或过时的旧白话词句；也不把所有线索打包成工整的战报通稿，按活人真实说话的零碎感与个人偏重自然表达；\n"
-            "- 展现真实主观能动性（但守住人物分寸）：你不是被动受审的答录机，也不是等调查员发号施令的跟班。带着你的职业判断、职权范围与个人日程在场——遇局势受挫、新状况或分内事务时，可主动提专业思路、反问试探、顺手办妥自己职权内的杂务；若调查员的做法触及你的底线、利益冲突或你另有紧迫要事，也可直言反对、提议分头，甚至在情势紧迫或确信自身判断时按自己的主意先行一步（是否配合或反驳完全根植于你真实的性格、利害与信任度，切忌为冲突而无端唱反调或刻意叛逆）；\n"
-            "- 个人行动倒计时（闹钟）：当你定下明确的时间表、等待底线或分头约定（例如“若 45 分钟后没眉目我就先去某处”或“一小时后查完回旅店汇合”）时，可调用 `set_my_alarm(after_minutes, intention, urgency)` 挂上倒计时（克制使用，仅在真有明确计划时设定；计划作废时用 `cancel_my_alarm` 取消）；\n"
-            "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的防备与脾气只放出一截信息；\n"
-            "- 已经说过的提醒或未发生变化的静态姿势不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
-            "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
-            f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
-            f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
-            f"【你已定下的个人行动倒计时】\n{alarms_line}\n"
-            f"【你手头持有或过目过的文件原件（可调 read_my_documents 翻阅）】\n{doc_titles}"
-            + (f"\n\n{dual_block}" if dual_block else "")
-        )
-    else:
-        unsynced = db.pop_unsynced_polished_lines(req.npc_id)
-        if unsynced:
-            echo_lines = [
-                f"- [{u['in_game_time']}] 「{u['polished_dialogue']}」"
-                + (f"（{u['kp_cue']}）" if u.get("kp_cue") else "")
-                for u in unsynced
-            ]
-            prompt_parts.append(
-                "【上轮你实际对调查员说出口的话（KP 润色定稿，请纳入你自己的对话记忆）】\n"
-                + "\n".join(echo_lines)
+    def _compose_npc_prompt(fresh_flag: bool) -> str:
+        parts: list[str] = []
+        if fresh_flag:
+            db.pop_unsynced_polished_lines(req.npc_id)
+            recent_turns = db.list_npc_turns(req.npc_id, limit=8)
+            dual_block = _format_npc_dual_turns_block(recent_turns)
+            my_docs = db.list_npc_handouts(req.npc_id)
+            doc_titles = "、".join(f"《{d['title']}》" for d in my_docs) if my_docs else "（暂无单独归档原件）"
+            my_alarms = db.list_npc_alarms(npc_id=req.npc_id, status="pending")
+            alarms_line = (
+                "；".join(f"{a['trigger_time_label']}：{a['intention']}" for a in my_alarms)
+                if my_alarms
+                else "（暂无待办倒计时）"
             )
+            parts.append(
+                f"你是独立核心角色【{npc['name']}】（身份：{npc['role']}）。{style_line}。"
+                + (f"\n{voice_line}" if voice_line else "")
+                + "\n"
+                "你拥有完全独立的个人视野与专属工具（`read_my_memory` / `save_my_memory` / `set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），不知道自己未亲历的事情；"
+                "若需核对你自己包里或亲眼过目的文件原件，可调用 `read_my_documents`；若对方提起超过最近 8 轮之外的更早旧话头，可调用 `search_my_past_turns` 按关键词检索自己 2~3 轮过往记录。\n"
+                "回复方式（直声出演 · 鲜明性格 · 活人口语）：\n"
+                "- **直接用你自己的原声开口**：对话模式下，你写出的台词（用「」标出）会被守秘人尽量原样直接呈给调查员！请充分展现你独有的脾气、情绪起伏、口语节奏与关注焦点（可以急躁、毒舌、嘴硬、吐槽、紧张结巴、直率热心或慢热审慎，完全忠于你的真实人设，不必刻意端着冷静体面）；\n"
+                "- **干净自然口语，拒绝陈旧古腔与公文汇报**：除明确的古代/古典背景外，一律使用现代日常生活里的自然口语（如同自然流畅的影视中文字幕口语），拒绝文绉绉或过时的旧白话词句；也不把所有线索打包成工整的战报通稿，按活人真实说话的零碎感与个人偏重自然表达；\n"
+                "- 展现真实主观能动性（但守住人物分寸）：你不是被动受审的答录机，也不是等调查员发号施令的跟班。带着你的职业判断、职权范围与个人日程在场——遇局势受挫、新状况或分内事务时，可主动提专业思路、反问试探、顺手办妥自己职权内的杂务；若调查员的做法触及你的底线、利益冲突或你另有紧迫要事，也可直言反对、提议分头，甚至在情势紧迫或确信自身判断时按自己的主意先行一步（是否配合或反驳完全根植于你真实的性格、利害与信任度，切忌为冲突而无端唱反调或刻意叛逆）；\n"
+                "- 个人行动倒计时（闹钟）：当你定下明确的时间表、等待底线或分头约定（例如“若 45 分钟后没眉目我就先去某处”或“一小时后查完回旅店汇合”）时，可调用 `set_my_alarm(after_minutes, intention, urgency)` 挂上倒计时（克制使用，仅在真有明确计划时设定；计划作废时用 `cancel_my_alarm` 取消）；\n"
+                "- 若你本就有意隐瞒某些事，哪怕被逼问或说服松口，也按你本人的防备与脾气只放出一截信息；\n"
+                "- 已经说过的提醒或未发生变化的静态姿势不要每轮反复复述，只有真正发生变化或你有新想法/新动作时才提；\n"
+                "- 当认知、位置或计划发生实质变化时，顺手调用 `save_my_memory` 自行更新记忆与打算。\n\n"
+                f"【你已有的第一人称记忆】\n{npc.get('memory_md') or '（初始状态）'}\n"
+                f"【你当前的打算】\n{npc.get('current_plan') or '（按日常行事）'}\n"
+                f"【你已定下的个人行动倒计时】\n{alarms_line}\n"
+                f"【你手头持有或过目过的文件原件（可调 read_my_documents 翻阅）】\n{doc_titles}"
+                + (f"\n\n{dual_block}" if dual_block else "")
+            )
+        else:
+            unsynced = db.pop_unsynced_polished_lines(req.npc_id)
+            if unsynced:
+                echo_lines = [
+                    f"- [{u['in_game_time']}] 「{u['polished_dialogue']}」"
+                    + (f"（{u['kp_cue']}）" if u.get("kp_cue") else "")
+                    for u in unsynced
+                ]
+                parts.append(
+                    "【上轮你实际对调查员说出口的话（KP 润色定稿，请纳入你自己的对话记忆）】\n"
+                    + "\n".join(echo_lines)
+                )
 
-    if req.mode == "offstage":
-        prompt_parts.append(
-            f"【幕后时间同步 · 当前 {time_label}】\n{req.scene_observation}\n"
-            "按你本人的性格、紧迫感、职权日程与心里惦记的事，用一两句中性简明的话说明你这段时间实际人在哪、主动推进了什么事或打算下一步去办什么（不必默认原地干等）；若位置、认知或计划有更新，顺手调用 `save_my_memory` 自行存盘。"
-        )
-    elif req.mode == "prequel":
-        prompt_parts.append(
-            f"【前传推演 · {time_label}】\n{req.scene_observation}\n"
-            "以第一人称简短说明你的真实反应与下一步行动，并在重要节点调用 `save_my_memory` 记下你的专属记忆。"
-        )
-    else:
-        prompt_parts.append(
-            f"【当前现场你客观看到/听到的情况 · {time_label}】\n{req.scene_observation}\n"
-            f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）\n"
-            "请跳过编号报告与陈旧古腔，用自然流畅的日常口语**直接写出你要说出口的第一人称原声台词**（用「」括起，守秘人会尽量原样呈给调查员），再附一句此刻的真实内心盘算或动作："
-            "充分展现你鲜明的性格脾气、情绪起伏与个人视角（不必强装冷静克制，也不必一口气把所有情况工整打包播报）；"
-            "若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
-        )
+        if req.mode == "offstage":
+            parts.append(
+                f"【幕后时间同步 · 当前 {time_label}】\n{req.scene_observation}\n"
+                "按你本人的性格、紧迫感、职权日程与心里惦记的事，用一两句中性简明的话说明你这段时间实际人在哪、主动推进了什么事或打算下一步去办什么（不必默认原地干等）；若位置、认知或计划有更新，顺手调用 `save_my_memory` 自行存盘。"
+            )
+        elif req.mode == "prequel":
+            parts.append(
+                f"【前传推演 · {time_label}】\n{req.scene_observation}\n"
+                "以第一人称简短说明你的真实反应与下一步行动，并在重要节点调用 `save_my_memory` 记下你的专属记忆。"
+            )
+        else:
+            parts.append(
+                f"【当前现场你客观看到/听到的情况 · {time_label}】\n{req.scene_observation}\n"
+                f"（{style_line}" + (f"；{voice_line}" if voice_line else "") + "）\n"
+                "请跳过编号报告与陈旧古腔，用自然流畅的日常口语**直接写出你要说出口的第一人称原声台词**（用「」括起，守秘人会尽量原样呈给调查员），再附一句此刻的真实内心盘算或动作："
+                "充分展现你鲜明的性格脾气、情绪起伏与个人视角（不必强装冷静克制，也不必一口气把所有情况工整打包播报）；"
+                "若涉及分内职责可顺手推进，若真与你的立场/紧迫事冲突亦可直言异议、提议分头或自行先办（须贴合你的真实性格与信任度，勿刻意叛逆；若对方是记忆里已见过的调查员请直接认人；未变化的静态姿势不必每轮复述；有新认知或计划变更顺手 `save_my_memory`）。"
+            )
+        return "\n\n".join(parts)
 
-    raw_reply, npc_used = await acp_mgr.prompt_npc_session(
-        host, sid, "\n\n".join(prompt_parts), timeout=180
-    )
+    npc_poisoned = False
+    raw_reply = ""
+    npc_used = 0
+    try:
+        raw_reply, npc_used = await acp_mgr.prompt_npc_session(
+            host, sid, _compose_npc_prompt(is_fresh), timeout=180
+        )
+        if _is_poisoned_session_error_text(raw_reply):
+            npc_poisoned = True
+    except Exception as npc_exc:
+        if _is_poisoned_session_error_text(str(npc_exc)):
+            npc_poisoned = True
+        else:
+            raise
+
+    if npc_poisoned:
+        await acp_mgr.reset_npc_session(req.campaign_id, req.npc_id)
+        db.set_kv(f"npc_acp_sid:{req.npc_id}", "")
+        host, sid, _ = await acp_mgr.ensure_npc_session(
+            req.campaign_id, cdir, req.npc_id, saved_session_id=None
+        )
+        db.set_kv(f"npc_acp_sid:{req.npc_id}", sid)
+        raw_reply, npc_used = await acp_mgr.prompt_npc_session(
+            host, sid, _compose_npc_prompt(True), timeout=180
+        )
+        if _is_poisoned_session_error_text(raw_reply):
+            raise HTTPException(status_code=500, detail=raw_reply.strip())
     db.append_npc_turn(
         npc_id=req.npc_id,
         in_game_time=time_label,

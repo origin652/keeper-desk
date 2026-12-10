@@ -3789,6 +3789,91 @@ def test_headless_linux_server_bootstrap_and_proxy_override(tmp_path: Path, monk
     assert desktop_sidecar["exposeWeb"] is True
 
 
+def test_poisoned_400_session_auto_heal_in_kp_turn_and_compaction(tmp_path: Path, monkeypatch):
+    """When an existing ACP session returns HTTP 400 INVALID_ARGUMENT, KP turn and compaction
+    must drop the poisoned acpSessionId, start a fresh session with lossless re-anchor, and retry."""
+    import asyncio
+    from types import SimpleNamespace
+    from app import main as app_main
+
+    assert app_main._is_poisoned_session_error_text(
+        "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+    )
+    assert app_main._is_poisoned_session_error_text(
+        "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument."
+    )
+    assert not app_main._is_poisoned_session_error_text("你在400码外看到一盏昏黄路灯。")
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    meta = cm.create_campaign(preference="坏会话自愈测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "active", "acpSessionId": "poisoned-sid-1", "inGameTime": "第 1 日 · 11:36"})
+    db.append_stream_entry({"id": "p1", "type": "player_action", "timestamp": "11:11", "content": "沿着山路往前走"})
+    db.append_stream_entry({"id": "k1", "type": "kp_narration", "timestamp": "11:15", "content": "山风吹过碎石坡。"})
+
+    resets: list[str] = []
+    prompts_seen: list[tuple[str, str]] = []
+    session_counter = {"n": 0}
+
+    async def _fake_ensure_session(campaign_id, campaign_dir, event_cb, saved_session_id=None):
+        if saved_session_id:
+            return SimpleNamespace(session_id=saved_session_id, is_fresh_session=False, context_used=50000, context_size=1048576)
+        session_counter["n"] += 1
+        return SimpleNamespace(
+            session_id=f"fresh-sid-{session_counter['n']}",
+            is_fresh_session=True,
+            context_used=4000,
+            context_size=1048576,
+        )
+
+    async def _fake_reset_campaign_session(campaign_id: str):
+        resets.append(campaign_id)
+
+    async def _fake_send_prompt(handle, prompt_text, suppress_stream=False, timeout=180):
+        prompts_seen.append((handle.session_id, prompt_text))
+        if handle.session_id == "poisoned-sid-1":
+            return "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+        return "你沿着山路转过弯道，前方雾气稍散。"
+
+    async def _noop_quota(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(app_main.acp_mgr, "ensure_session", _fake_ensure_session)
+    monkeypatch.setattr(app_main.acp_mgr, "reset_campaign_session", _fake_reset_campaign_session)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_prompt)
+    monkeypatch.setattr(app_main, "_refresh_quota_background", _noop_quota)
+    monkeypatch.setattr(app_main.sync_mgr, "schedule_auto_push", lambda *a, **k: None)
+
+    res = asyncio.run(app_main._run_kp_turn(cid, "继续往前查看", enable_post_reactions=False))
+    assert resets == [cid]
+    assert db.get_meta()["acpSessionId"] == "fresh-sid-1"
+    assert res["entry"]["content"] == "你沿着山路转过弯道，前方雾气稍散。"
+    assert len(prompts_seen) == 2
+    assert prompts_seen[0][0] == "poisoned-sid-1"
+    assert prompts_seen[1][0] == "fresh-sid-1"
+    assert "系统读档续接" in prompts_seen[1][1]
+    assert "read_kp_memo" in prompts_seen[1][1]
+    # Error notice must never be persisted to stream_entries
+    assert all("INVALID_ARGUMENT" not in str(e.get("content", "")) for e in db.list_stream_entries())
+
+    # Now test compaction auto-heal when existing session is poisoned
+    db.update_meta({"acpSessionId": "poisoned-sid-1"})
+    resets.clear()
+    prompts_seen.clear()
+    comp_res = asyncio.run(app_main._run_lossless_compaction(cid, reason="manual"))
+    assert comp_res["compacted"] is True
+    assert resets == [cid]
+    assert db.get_meta()["acpSessionId"] == "fresh-sid-2"
+    assert prompts_seen[-1][0] == "fresh-sid-2"
+    assert "read_kp_memo" in prompts_seen[-1][1]
+
+
+
 
 
 

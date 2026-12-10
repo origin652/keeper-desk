@@ -1136,6 +1136,12 @@ class AcpSessionManager:
             except Exception:
                 handle.proc.kill()
 
+    async def reset_npc_session(self, campaign_id: str, npc_id: str) -> None:
+        """Drop a single cached NPC ACP session id so the next consult starts a fresh clean session."""
+        host = self.npc_hosts.get(campaign_id)
+        if host:
+            host.npc_sessions.pop(npc_id, None)
+
     async def ensure_npc_session(
         self,
         campaign_id: str,

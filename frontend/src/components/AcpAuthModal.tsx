@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff } from 'lucide-react'
+import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff, Wifi } from 'lucide-react'
 import { api, type AcpAuthStatus, type AcpQuotaResponse, type RuntimeConfigPayload } from '../services/api'
+import { isDesktopCapableRuntime, relayTransport } from '../services/relayTransport'
 import { formatResetCountdown, quotaTone } from '../utils/quotaFormat'
 
 interface AcpAuthModalProps {
@@ -665,6 +666,37 @@ export function AcpAuthModal({
                 </span>
               </div>
             </>
+          )}
+
+          {isDesktopCapableRuntime() && !relayTransport.isRemoteMode() && (
+            <div
+              style={{
+                borderTop: '1px solid var(--border-subtle)',
+                paddingTop: 10,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                <strong style={{ color: 'var(--text-primary)' }}>已有远端 Linux 主机？</strong>
+                <div>无需在本机安装 agy，可直接切为远程客户端粘贴配对码直连。</div>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => {
+                  void relayTransport.enterDesktopRemoteMode({
+                    clearExisting: !relayTransport.isConfigured(),
+                  })
+                }}
+              >
+                <Wifi size={13} />
+                直连远端主机
+              </button>
+            </div>
           )}
 
           <div

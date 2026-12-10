@@ -206,9 +206,71 @@ def _run_login_acp(proxy_url: str | None) -> int:
     if effective_proxy:
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env[k] = effective_proxy
-    print(f"[Keeper Desk] Launching official login: {agy} acp --login")
-    proc = subprocess.run([agy, "acp", "--login"], env=env)
+    is_headless_linux = not sys.platform.startswith("win") and not os.environ.get("DISPLAY")
+    cmd = [agy, "login", "--no-browser"] if is_headless_linux else [agy, "login"]
+    print(f"[Keeper Desk] Launching official login: {' '.join(cmd)}")
+    proc = subprocess.run(cmd, env=env)
     return int(proc.returncode)
+
+
+def _run_init_pairing(
+    *,
+    worker_url: str,
+    sync_key: str = "",
+    device_name: str = "",
+    proxy_url: str | None = None,
+) -> int:
+    """Initialize E2EE sync & relay directly on a Linux headless server and print KDSYNC1:... pairing code."""
+    import asyncio
+    from app import main as app_main
+    from app.sync_crypto import encode_pairing_code, generate_sync_key
+
+    clean_url = worker_url.strip().rstrip("/") or app_main.sync_mgr.config.worker_url.strip().rstrip("/")
+    if not clean_url:
+        print(
+            "[Keeper Desk] ERROR: 请传入 --worker-url https://keeper-desk-sync.<your-sub>.workers.dev",
+            file=sys.stderr,
+        )
+        return 1
+
+    runtime_cfg = app_main._load_runtime_config()
+    if proxy_url is not None:
+        runtime_cfg["proxyUrl"] = proxy_url.strip()
+        app_main.acp_mgr.proxy_url = runtime_cfg["proxyUrl"]
+        app_main.acp_mgr.openai_engine.proxy_url = runtime_cfg["proxyUrl"]
+
+    clean_key = (
+        sync_key.strip()
+        or app_main.sync_mgr.config.sync_key.strip()
+        or generate_sync_key()
+    )
+    app_main.sync_mgr.update_config(
+        worker_url=clean_url,
+        sync_key=clean_key,
+        enabled=True,
+        auto_sync=True,
+        device_name=device_name.strip() or None,
+    )
+    runtime_cfg["remoteRelayEnabled"] = "true"
+    app_main._save_runtime_config(runtime_cfg)
+
+    try:
+        res = asyncio.run(app_main.sync_mgr.test_and_init_vault())
+    except Exception as exc:
+        print(f"[Keeper Desk] ERROR: 连接或初始化 Cloudflare Worker 失败：{exc}", file=sys.stderr)
+        return 1
+
+    pairing_code = encode_pairing_code(clean_url, clean_key)
+    print("============================================================")
+    print("  Keeper Desk E2EE 配对凭证已就绪（请妥善保管，勿公开分享）")
+    print(f"  Worker URL : {clean_url}")
+    print(f"  Vault 状态 : {'已初始化/连接正常' if res.get('ok', True) else res}")
+    print(f"  数据目录   : {app_main.DATA_DIR}")
+    print("------------------------------------------------------------")
+    print(f"  一键配对码（复制到电脑桌面端或手机 App）：")
+    print(f"  {pairing_code}")
+    print("============================================================")
+    return 0
 
 
 def main() -> None:
@@ -260,6 +322,21 @@ def main() -> None:
         help="Import KDSYNC1:... pairing bundle and auto-enable Cloudflare E2EE remote relay",
     )
     parser.add_argument(
+        "--init-pairing",
+        action="store_true",
+        help="Generate/reuse E2EE sync key, initialize Cloudflare Worker vault, enable relay, and print KDSYNC1:... pairing code",
+    )
+    parser.add_argument(
+        "--worker-url",
+        default=os.environ.get("KEEPER_DESK_WORKER_URL", ""),
+        help="Cloudflare Worker URL used with --init-pairing (e.g. https://keeper-desk-sync.xxx.workers.dev)",
+    )
+    parser.add_argument(
+        "--sync-key",
+        default=os.environ.get("KEEPER_DESK_SYNC_KEY", ""),
+        help="Optional custom E2EE sync key for --init-pairing (auto-generates a random KD1-... key when omitted)",
+    )
+    parser.add_argument(
         "--relay",
         action="store_true",
         default=_env_truthy("KEEPER_DESK_RELAY"),
@@ -271,7 +348,7 @@ def main() -> None:
         help="Host display name shown on remote mobile/web clients",
     )
     parser.add_argument("--check-acp", action="store_true", help="Check official `agy` CLI availability and exit")
-    parser.add_argument("--login-acp", action="store_true", help="Run official `agy acp --login` interactively and exit")
+    parser.add_argument("--login-acp", action="store_true", help="Run official `agy login` interactively and exit")
     args = parser.parse_args()
 
     if args.data_dir:
@@ -283,6 +360,15 @@ def main() -> None:
         raise SystemExit(_run_check_acp())
     if args.login_acp:
         raise SystemExit(_run_login_acp(args.proxy))
+    if args.init_pairing:
+        raise SystemExit(
+            _run_init_pairing(
+                worker_url=args.worker_url,
+                sync_key=args.sync_key,
+                device_name=args.device_name,
+                proxy_url=args.proxy,
+            )
+        )
 
     is_headless = _is_headless_server_binary(sys.argv[0] if sys.argv else "")
     bind = _resolve_server_bind(

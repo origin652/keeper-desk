@@ -4129,6 +4129,42 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
     asyncio.run(_run_all())
 
 
+def test_headless_init_pairing_generates_key_and_prints_bundle(tmp_path: Path, monkeypatch, capsys):
+    """Verify Linux headless `--init-pairing --worker-url` generates a random KD1 key,
+    saves sync config, enables relay, initializes Worker vault, and prints a valid KDSYNC1 bundle."""
+    import sidecar_entry
+    from app import main as app_main
+    from app.sync_crypto import decode_pairing_code
+    from app.sync_engine import SyncManager
+
+    project_root = tmp_path / "proj"
+    (project_root / "backend" / "templates" / "workspace_skill" / ".agents" / "skills" / "coc7-kp").mkdir(parents=True)
+    cm = CampaignManager(project_root)
+    sm = SyncManager(data_dir=tmp_path, campaign_mgr=cm)
+    monkeypatch.setattr(app_main, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "sync_mgr", sm)
+
+    async def _fake_init():
+        return {"ok": True, "created": True}
+
+    monkeypatch.setattr(sm, "test_and_init_vault", _fake_init)
+
+    rc = sidecar_entry._run_init_pairing(
+        worker_url="https://keeper-desk-sync.example.workers.dev/",
+        device_name="Test-Linux-Core",
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    bundle_line = next((ln.strip() for ln in out.splitlines() if ln.strip().startswith("KDSYNC1:")), "")
+    assert bundle_line.startswith("KDSYNC1:")
+    w_url, s_key = decode_pairing_code(bundle_line)
+    assert w_url == "https://keeper-desk-sync.example.workers.dev"
+    assert s_key.startswith("KD1-")
+    assert app_main._load_runtime_config().get("remoteRelayEnabled") == "true"
+    assert sm.config.device_name == "Test-Linux-Core"
+
+
 
 
 

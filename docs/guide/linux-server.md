@@ -57,9 +57,21 @@ cd /opt/keeper-desk
 与 Windows 桌面端不同，Linux 无头内核**默认直连**（不预设本地 `7897` 代理）。只有当你显式传入 `--proxy` 或设置环境变量 `KEEPER_DESK_PROXY` / `HTTPS_PROXY` 时才会走代理。
 :::
 
-### 3. 一键绑定配对凭证并启动（默认对外零端口暴露）
+### 3. 一键生成或导入配对凭证并启动（默认对外零端口暴露）
 
-先按 [端到端加密云同步](/guide/cloud-sync) 准备好你的 Cloudflare Worker 与一键配对凭证（`KDSYNC1:...`），首次启动直接通过命令行导入即可：
+先按 [端到端加密云同步](/guide/cloud-sync) 部署好你的自托管 Cloudflare Worker（拿到 `https://keeper-desk-sync.<xxx>.workers.dev`）：
+
+- **全新从 Linux 起步（尚未生成过同步密钥）**：一条命令即可在 Linux 端自动生成高强度随机密钥、初始化云端保险库并打印出 `KDSYNC1:...` 配对码，直接复制给电脑桌面端和手机 App 粘贴即可：
+
+```bash
+./keeper-server \
+  --data-dir ~/.local/share/KeeperDesk \
+  --device-name "Home-Linux-Core" \
+  --init-pairing \
+  --worker-url "https://keeper-desk-sync.xxx.workers.dev"
+```
+
+- **若已在其他电脑端生成过配对码**：直接导入已有 `KDSYNC1:...` 即可：
 
 ```bash
 ./keeper-server \
@@ -69,7 +81,7 @@ cd /opt/keeper-desk
 ```
 
 - **默认纯中继隐身模式（对外 0 端口、不占 8765）**：`keeper-server` 默认**不监听任何外部网卡、不占用固定端口 8765、也不挂载静态网页**——仅在 `127.0.0.1` 内部申请一个随机临时回环口供本机 `agy` 子进程回调毫秒级 HTTP MCP，全部外部访问仅通过出站 Cloudflare E2EE 加密隧道完成，服务器防火墙无需放行任何入站端口；
-- 首次传入 `--pairing-code` 后，配置会自动加密保存至数据目录下的 `sync_config.json`（POSIX 权限自动设为 `0600`），并自动开启 `remoteRelayEnabled`；之后重启直接运行 `./keeper-server` 即可；
+- 首次执行 `--init-pairing` 或传入 `--pairing-code` 后，配置会自动加密保存至数据目录下的 `sync_config.json`（POSIX 权限自动设为 `0600`），并自动开启 `remoteRelayEnabled`；之后重启直接运行 `./keeper-server` 即可；
 - **按需开启局域网网页端口**：如果你确实希望在局域网或反向代理后直接用浏览器打开内置前端，只需显式加上 `--host 0.0.0.0 --port 8765`（或 `--web` 监听 `127.0.0.1:8765`）。
 
 ### 4. 配置 `systemd` 开机自启与后台常驻
@@ -119,10 +131,13 @@ docker compose logs -f
 | `--data-dir` | `KEEPER_DESK_DATA_DIR` | 系统用户数据目录 | 存档、SQLite、规则包与 `sync_config.json` 存放位置 |
 | `--device-name` | `KEEPER_DESK_DEVICE_NAME` | 主机名 | 手机端/远程客户端显示的在线主机名称 |
 | `--pairing-code` | `KEEPER_DESK_PAIRING_CODE` | 空 | 导入 `KDSYNC1:...` 配对凭证并自动开启云同步与 E2EE 中继 |
+| `--init-pairing` | — | 关闭 | 纯 Linux 起步专用：自动生成（或复用）随机同步密钥、初始化 Worker 保险库、开启中继并打印 `KDSYNC1:...` 配对码后退出 |
+| `--worker-url` | `KEEPER_DESK_WORKER_URL` | 空 | 配合 `--init-pairing` 指定 Cloudflare Worker 地址 |
+| `--sync-key` | `KEEPER_DESK_SYNC_KEY` | 自动生成 | 可选：配合 `--init-pairing` 指定自定义密钥（留空则自动生成随机 `KD1-...`） |
 | `--relay` | `KEEPER_DESK_RELAY` | `keeper-server` 默认开启 | 启动时自动出网连接 Cloudflare E2EE 远程中继 |
 | `--proxy` | `KEEPER_DESK_PROXY` | Linux 默认空（直连） | 可选出网 HTTP/SOCKS 代理地址（传空字符串 `""` 强制直连） |
 | `--check-acp` | — | — | 检查官方 `agy` CLI 路径与版本后退出 |
-| `--login-acp` | — | — | 在当前终端交互式调用官方 `agy acp --login` 后退出 |
+| `--login-acp` | — | — | 在当前终端交互式调用官方 `agy login --no-browser`（无头 Linux）后退出 |
 | — | `AGY_BINARY` | 自动探测 | 当 `agy` 不在默认 `PATH` 中时手动指定绝对路径 |
 
 ---
@@ -131,9 +146,10 @@ docker compose logs -f
 
 Linux 内核端运行起来之后，所有终端都可以无缝连入同一套存档与活会话：
 
-1. **Android 手机 App（推荐）**：下载安装 `KeeperDesk-Android.apk`，首次打开粘贴同一串 `KDSYNC1:...` 配对凭证即可通过 Cloudflare 零知识加密中继直连。
-2. **任意电脑 / 手机浏览器（远程异地）**：在任何设备的浏览器打开你的 Cloudflare Worker 地址（可添加到主屏幕作为 PWA），粘贴同一串 `KDSYNC1:...` 凭证即可远程续玩。
-3. **局域网 / 内网穿透直连**：直接在同局域网浏览器访问 `http://<Linux主机IP>:8765` 即可使用内嵌的完整前端工作台。
+1. **Windows / macOS 桌面端（远程客户端模式，推荐）**：无需在本机安装 `agy`，打开桌面端后在「云同步」或「模型引擎」弹窗点击 **「直连远端主机 / 切换为远程客户端」** 并粘贴同一串 `KDSYNC1:...` 配对凭证，即可与手机共享同一个云端热会话、账号额度与引擎模式，随时可一键「切回本机」。
+2. **Android 手机 App（推荐）**：下载安装 `KeeperDesk-Android.apk`，首次打开粘贴同一串 `KDSYNC1:...` 配对凭证即可通过 Cloudflare 零知识加密中继直连。
+3. **任意电脑 / 手机浏览器（远程异地）**：在任何设备的浏览器打开你的 Cloudflare Worker 地址（可添加到主屏幕作为 PWA），粘贴同一串 `KDSYNC1:...` 凭证即可远程续玩。
+4. **局域网 / 内网穿透直连**：若显式加上 `--host 0.0.0.0 --port 8765`，可在同局域网浏览器访问 `http://<Linux主机IP>:8765` 使用内嵌的完整前端工作台。
 
 ::: warning 安全与升级提醒
 - **公网暴露安全**：如果你打算走 Cloudflare 远程中继，建议直接保持 `--host 127.0.0.1`（不对外暴露 8765 端口），所有流量经由零知识 AES-256-GCM 中继转发，安全性最高；若确实需要通过 Nginx / Caddy 反向代理到公网域名，请务必在反代层加上 Basic Auth 或 Cloudflare Access 鉴权。

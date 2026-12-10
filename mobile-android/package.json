@@ -1,6 +1,6 @@
 {
   "name": "keeper-desk-mobile-android",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": true,
   "description": "Keeper Desk Android WebView shell (Capacitor) wrapping the shared React frontend for E2EE remote play",
   "scripts": {

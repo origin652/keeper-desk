@@ -4119,6 +4119,53 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert app_main._is_ooc_player_message("(OOC: 等一下)") is True
         assert app_main._is_ooc_player_message("「你好，请问这里是陶场吗？」") is False
 
+        # Verify API-mode hard guard blocks `emit_npc_speech` in the same turn as `start_new_act`
+        act_step = {"i": 0}
+        orig_stream = engine._stream_completion
+
+        async def _fake_act_open_stream(handle, tools, *, suppress_stream, timeout):
+            act_step["i"] += 1
+            if act_step["i"] == 1:
+                return (
+                    "",
+                    "",
+                    [
+                        {
+                            "id": "call_act_1",
+                            "type": "function",
+                            "function": {
+                                "name": "start_new_act",
+                                "arguments": json.dumps({"act_title": "第一幕 · 初抵镇口"}, ensure_ascii=False),
+                            },
+                        },
+                        {
+                            "id": "call_speech_blocked",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_npc_speech",
+                                "arguments": json.dumps(
+                                    {
+                                        "npc_id": "npc_a",
+                                        "dialogue": "快把凭证交出来！",
+                                        "kp_cue": "老板娘堵在门前。",
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        },
+                    ],
+                    {"prompt_tokens": 300, "completion_tokens": 30, "total_tokens": 330},
+                )
+            return ("你刚在镇口下车，冷风拂过青石街。", "", [], {"prompt_tokens": 360, "completion_tokens": 20, "total_tokens": 380})
+
+        monkeypatch.setattr(engine, "_stream_completion", _fake_act_open_stream)
+        act_out = await engine.send_prompt(kp_h, "确认车卡，开始吧")
+        assert "冷风拂过青石街" in act_out
+        tool_msgs = [m for m in kp_h.messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_speech_blocked"]
+        assert tool_msgs and '"blocked": true' in tool_msgs[-1]["content"]
+        assert not any(e.get("type") == "npc_speech" for e in cm.get_db(cid).list_stream_entries())
+        monkeypatch.setattr(engine, "_stream_completion", orig_stream)
+
         # Silent background turn (suppress_stream=True, e.g. prequel or handout audit) must emit prequel_tool
         # and NEVER leak a sticky focus event that locks the frontend composer.
         events.clear()

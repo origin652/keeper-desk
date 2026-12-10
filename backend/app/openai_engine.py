@@ -486,14 +486,14 @@ class OpenAIApiSessionManager:
             "需要查阅 `.agents/skills/coc7-kp/references/*.md` 或工作区文件时，调用 `read_workspace_file(path)`。\n\n"
             "【自定义 API 模式叙事与执行提示】\n"
             "1. **抵达感优先、严防“任务点瞬移”与抢跑开演**：\n"
-            "   - **车卡确认缓冲**：未向玩家展示完整车卡汇总（含外观、随身物品）并收到玩家明确回复「确认 / 可以开始」前，绝不擅自调用 `start_campaign_act` 切进第一幕；正式开演前先发完开场必备的纸质档案。\n"
-            "   - **开局落点放在抵达当地或目标地点外围**：无论前传定局还是第一幕开演，第一幕都应从调查员刚抵达当地或目标地点外围起笔（例如站台外、镇口街巷、河岸、院门或大厅入口处），先交代清当地风貌、空间格局与远处可见的人物或动静，把「先观察打听还是直接上前表明来意」的主动权交还给玩家——绝不 0 秒把调查员瞬移到陌生人桌前被人堵着催交物件。\n"
-            "2. **交代清楚事实与因果（旁白第一优先，忌哑谜尾句与电报战报）**：\n"
-            "   - 每轮 KP 旁白必须把三件事交代明白：① 谁动了、从哪走到哪、拿取或放下了什么物品；② 玩家刚才的行动或掷骰检定（成功/失败）在现场产生了什么直接后果与对方真实反应；③ 眼下画面定格在什么状态供玩家接手。\n"
-            "   - 用长短句错落的自然小说白描写出动作细节与现场氛围，但**切忌为了含蓄只甩一句十几字的音效/哑谜尾句**（例如×「杯底磕出一声轻响。」「那只信封在桌面留下一片干净印子。」却不交代谁拿走了信、放哪去了、检定过没过）。\n"
-            "   - 开场或换场时先交代清环境、在场人物与彼此站位，再让人物自然开口；每次调用 `emit_npc_speech` **务必填写 `kp_cue`**（1~2 句写清说话人此刻的动作、走位与神态，不可留空）。\n"
-            "3. **视野隔离与活人对话反差**：\n"
-            "   - 调用 `consult_core_npc` 时，`scene_observation` **只能写该角色亲眼所见、亲耳所闻的公开现场**；玩家鞍袋里未掏出的物品、未出示的信件照片或内心想法，绝不写进 `scene_observation`。\n"
+            "   - **车卡确认缓冲**：未向玩家展示完整车卡汇总（含外观、随身物品）并收到玩家明确回复「确认 / 可以开始」前，绝不擅自调用 `start_new_act` 切进第一幕；正式开演前先发完开场必备的纸质档案。\n"
+            "   - **开局落点放在抵达当地或目标地点外围**：无论前传定局还是第一幕开演，第一幕都应从调查员刚抵达当地或目标地点外围起笔（例如站台外、镇口街巷、河岸、院门或大厅入口处），先纯由 KP 旁白交代清当地风貌、空间格局与远处可见的人物或动静，把「先观察打听还是直接上前表明来意」的主动权交还给玩家——绝不 0 秒把调查员瞬移到陌生人桌前，也不要在调用 `start_new_act` 的开演首轮调用 `emit_npc_speech` 让 NPC 抢白盘问。\n"
+            "2. **交代清楚事实与因果（旁白第一优先，严防时空倒流与哑谜尾句）**：\n"
+            "   - **注意上屏先后顺序**：`emit_npc_speech` 气泡会显示在 KP 最终正文**之前**，因此若本轮调用了 `emit_npc_speech`，KP 正文只能写**台词落地之后**的新变化与局面定格，绝不要在正文里倒回去写“你刚才推门进屋、对方刚抬头”等台词之前发生的动作。\n"
+            "   - 每轮 KP 旁白必须把三件事交代明白：① 谁动了、从哪走到哪、拿取或放下了什么物品；② 玩家刚才的行动或掷骰检定（成功/失败）在现场产生了什么直接后果与对方真实反应；③ 眼下画面定格在什么状态供玩家接手；切忌只甩一句十几字的音效/哑谜尾句。\n"
+            "   - 每次调用 `emit_npc_speech` **务必填写 `kp_cue`**（1~2 句写清说话人此刻的动作、走位与神态，不可留空）。\n"
+            "3. **视野隔离与活人对话反差（禁用“露出一角”透视戏法）**：\n"
+            "   - 调用 `consult_core_npc` 时，`scene_observation` **只能写该角色亲眼所见、亲耳所闻的公开现场**；玩家鞍袋里未掏出的物品、未出示的信件照片或内心想法，绝不写进 `scene_observation`。初见生面孔时，NPC 一律把调查员当普通过客正常待客，严禁替玩家编造“鞍袋露出一角证件/信封被陌生人一眼认出”，也不要在玩家尚未主动打听前就由陌生 NPC 主动提议“楼下人多，咱换个地方说正事”。\n"
             "   - 人物说话要有生活气、话头衔接与情绪余韵（自然接住眼前 1~2 个人的话茬，不端浮夸油腻译制腔，也不一口气扫射全屋）；建档写 `voice_profile` 时拉开说话篇幅与节奏反差，切忌把多位角色都写成“句子短/急促/公事公办”。\n"
             "4. **开局空间自然分散（防全员扎堆抢话）**：\n"
             "   - 建档调用 `register_core_npc` 时，不要默认把所有核心角色都堆在开场同一个院子或房间里；除非剧情确需多人同场，开局在场通常以 1~2 位为宜，其余在别处办事或稍后露面的角色务必显式传入 `initial_presence=\"absent\"`。\n"
@@ -794,6 +794,7 @@ class OpenAIApiSessionManager:
                     tools = await self._get_npc_tools()
 
             final_text_chunks: list[str] = []
+            act_opened_this_turn = False
             try:
                 for _round in range(_MAX_TOOL_ROUNDS_PER_TURN):
                     content, reasoning, tool_calls, usage = await self._stream_completion(
@@ -853,6 +854,16 @@ class OpenAIApiSessionManager:
                                 if label:
                                     await handle.event_cb("focus", {"text": label})
 
+                    if handle.role_kind == "kp" and any(
+                        tname == "start_new_act"
+                        or (
+                            tname == "update_campaign_meta"
+                            and str(pargs.get("status") or "").strip().lower() == "active"
+                        )
+                        for _, tname, pargs in parsed_calls
+                    ):
+                        act_opened_this_turn = True
+
                     can_parallel = (
                         len(parsed_calls) > 1
                         and all(tname in _CONCURRENT_SAFE_TOOLS for _, tname, _ in parsed_calls)
@@ -864,7 +875,21 @@ class OpenAIApiSessionManager:
                     else:
                         tool_outputs = []
                         for _, tname, pargs in parsed_calls:
-                            tool_outputs.append(await self._execute_tool(handle, tname, pargs))
+                            if handle.role_kind == "kp" and act_opened_this_turn and tname == "emit_npc_speech":
+                                tool_outputs.append(
+                                    json.dumps(
+                                        {
+                                            "blocked": True,
+                                            "reason": (
+                                                "新幕刚开启，请先由 KP 用纯旁白交代调查员刚抵达当地或目标地点外围的风貌、环境与可见人物，"
+                                                "把第一拍主动权留给玩家，暂勿在开演首轮调用 `emit_npc_speech` 让 NPC 抢白盘问。"
+                                            ),
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                )
+                            else:
+                                tool_outputs.append(await self._execute_tool(handle, tname, pargs))
 
                     for (tc, _, _), tool_out in zip(parsed_calls, tool_outputs):
                         handle.messages.append(

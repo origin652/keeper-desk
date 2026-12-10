@@ -33,12 +33,18 @@ import {
   Loader2,
   Lock,
   Unlock,
+  Monitor,
   Wifi,
   WifiOff,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { RemoteConnectScreen } from './components/RemoteConnectScreen'
-import { relayTransport, type CampaignWsHandle, type RemoteRelayStatus } from './services/relayTransport'
+import {
+  isDesktopCapableRuntime,
+  relayTransport,
+  type CampaignWsHandle,
+  type RemoteRelayStatus,
+} from './services/relayTransport'
 import { ChatStream } from './components/ChatStream'
 import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
 import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
@@ -2721,25 +2727,44 @@ export function App() {
             })()}
 
             {remoteStatus.remoteMode && (
-              <button
-                type="button"
-                className={`ghost-top-btn remote-host-pill ${
-                  remoteStatus.hostOnline ? 'online' : 'offline'
-                }`}
-                onClick={() => {
-                  if (window.confirm('要断开当前远程主机并重新输入配对码吗？')) {
-                    relayTransport.disconnectAndClear()
+              <>
+                <button
+                  type="button"
+                  className={`ghost-top-btn remote-host-pill ${
+                    remoteStatus.hostOnline ? 'online' : 'offline'
+                  }`}
+                  onClick={() => {
+                    if (window.confirm('要断开当前远程主机并重新输入配对码吗？')) {
+                      relayTransport.disconnectAndClear()
+                    }
+                  }}
+                  title={
+                    remoteStatus.hostOnline
+                      ? `已端到端加密连接：${remoteStatus.hostDeviceName || '远端主机'}（点击可切换/断开）`
+                      : '远端主机当前未在线（点击可重新配对）'
                   }
-                }}
-                title={
-                  remoteStatus.hostOnline
-                    ? `已端到端加密连接：${remoteStatus.hostDeviceName || '电脑端'}（点击可切换/断开）`
-                    : '电脑端当前未在线（点击可重新配对）'
-                }
-              >
-                {remoteStatus.hostOnline ? <Wifi size={14} /> : <WifiOff size={14} />}
-                <span>{remoteStatus.hostOnline ? '主机在线' : '主机离线'}</span>
-              </button>
+                >
+                  {remoteStatus.hostOnline ? <Wifi size={14} /> : <WifiOff size={14} />}
+                  <span>
+                    {remoteStatus.hostOnline
+                      ? isDesktopCapableRuntime() && remoteStatus.hostDeviceName
+                        ? remoteStatus.hostDeviceName
+                        : '主机在线'
+                      : '主机离线'}
+                  </span>
+                </button>
+                {isDesktopCapableRuntime() && (
+                  <button
+                    type="button"
+                    className="ghost-top-btn"
+                    onClick={() => relayTransport.exitDesktopRemoteMode()}
+                    title="切回本机桌面模式（连接本机后端）"
+                  >
+                    <Monitor size={14} />
+                    <span>切回本机</span>
+                  </button>
+                )}
+              </>
             )}
 
             <button
@@ -2775,7 +2800,7 @@ export function App() {
             <span>
               {remoteStatus.reconnecting
                 ? '正在重新连接 Cloudflare 加密中继…'
-                : '电脑端 Keeper Desk 当前未在线，请在电脑上打开软件并开启「云同步 → 手机远程连接」。'}
+                : '远端主机（电脑端或 Linux 内核）当前未在线，请确认远端已启动并开启加密中继。'}
             </span>
             <button
               type="button"
@@ -2784,6 +2809,15 @@ export function App() {
             >
               立即重试
             </button>
+            {isDesktopCapableRuntime() && (
+              <button
+                type="button"
+                className="sync-banner-btn"
+                onClick={() => relayTransport.exitDesktopRemoteMode()}
+              >
+                切回本机
+              </button>
+            )}
           </div>
         )}
 

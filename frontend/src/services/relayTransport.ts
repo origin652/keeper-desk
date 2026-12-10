@@ -17,6 +17,7 @@ import {
 } from './syncCrypto'
 
 const REMOTE_CONFIG_STORAGE_KEY = 'keeper-desk-remote-relay-v1'
+const DESKTOP_REMOTE_OVERRIDE_KEY = 'keeper-desk-desktop-remote-mode-v1'
 const MAX_CHUNK_CHARS = 480_000
 
 export interface RemoteRelayConfig {
@@ -57,15 +58,42 @@ export function isNativeMobileShell(): boolean {
   return Boolean(win.Capacitor?.isNativePlatform?.())
 }
 
-export function isLocalDesktopRuntime(): boolean {
+export function isDesktopCapableRuntime(): boolean {
+  if (typeof window === 'undefined') return false
+  if (isNativeMobileShell()) return false
   const win = window as unknown as { __KEEPER_API_BASE__?: string; __TAURI__?: unknown }
   if (win.__KEEPER_API_BASE__ || win.__TAURI__) return true
   const { protocol, hostname } = window.location
   if (protocol === 'tauri:' || protocol === 'file:') return true
   if (hostname === 'tauri.localhost') return true
-  if (isNativeMobileShell()) return false
   if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return true
   return false
+}
+
+export function isDesktopRemoteOverrideEnabled(): boolean {
+  if (!isDesktopCapableRuntime()) return false
+  try {
+    return window.localStorage.getItem(DESKTOP_REMOTE_OVERRIDE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function setDesktopRemoteOverride(enabled: boolean): void {
+  try {
+    if (enabled) {
+      window.localStorage.setItem(DESKTOP_REMOTE_OVERRIDE_KEY, '1')
+    } else {
+      window.localStorage.removeItem(DESKTOP_REMOTE_OVERRIDE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isLocalDesktopRuntime(): boolean {
+  if (!isDesktopCapableRuntime()) return false
+  return !isDesktopRemoteOverrideEnabled()
 }
 
 class RemoteRelayTransport {
@@ -110,7 +138,10 @@ class RemoteRelayTransport {
   }
 
   isRemoteMode(): boolean {
-    return !isLocalDesktopRuntime() || this.config !== null
+    if (isDesktopCapableRuntime()) {
+      return isDesktopRemoteOverrideEnabled()
+    }
+    return true
   }
 
   isConfigured(): boolean {
@@ -118,7 +149,7 @@ class RemoteRelayTransport {
   }
 
   getDefaultWorkerOrigin(): string {
-    if (!isLocalDesktopRuntime() && !isNativeMobileShell()) {
+    if (!isDesktopCapableRuntime() && !isNativeMobileShell()) {
       const { protocol, host } = window.location
       if (protocol === 'https:' || protocol === 'http:') {
         return `${protocol}//${host}`
@@ -212,6 +243,26 @@ class RemoteRelayTransport {
     this.closeSocket()
     this.failAllPending('已断开远程连接')
     this.emitStatus()
+  }
+
+  async enterDesktopRemoteMode(options?: {
+    pairingCode?: string
+    clearExisting?: boolean
+  }): Promise<void> {
+    if (options?.pairingCode) {
+      await this.connectWithPairingCode(options.pairingCode)
+    } else if (options?.clearExisting) {
+      this.disconnectAndClear()
+    }
+    setDesktopRemoteOverride(true)
+    window.location.reload()
+  }
+
+  exitDesktopRemoteMode(): void {
+    this.closeSocket()
+    this.failAllPending('已切回本机桌面模式')
+    setDesktopRemoteOverride(false)
+    window.location.reload()
   }
 
   private bindMobileLifecycle(): void {

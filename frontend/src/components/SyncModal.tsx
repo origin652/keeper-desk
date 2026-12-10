@@ -11,6 +11,7 @@ import {
   History,
   Download,
   FolderInput,
+  Monitor,
   Smartphone,
   Wifi,
 } from 'lucide-react'
@@ -21,7 +22,7 @@ import {
   type SyncConflictInfo,
   type SyncStatusResponse,
 } from '../services/api'
-import { relayTransport } from '../services/relayTransport'
+import { isDesktopCapableRuntime, relayTransport } from '../services/relayTransport'
 
 interface SyncModalProps {
   open: boolean
@@ -58,7 +59,32 @@ export function SyncModal({
   const [importPath, setImportPath] = useState('')
   const [relayStatus, setRelayStatus] = useState<RelayHostStatus | null>(null)
   const [relayBusy, setRelayBusy] = useState(false)
+  const [desktopRemoteBusy, setDesktopRemoteBusy] = useState(false)
   const isRemoteClient = relayTransport.isRemoteMode()
+  const isDesktopCapable = isDesktopCapableRuntime()
+
+  const handleEnterDesktopRemote = async (useCurrentPairing: boolean) => {
+    setDesktopRemoteBusy(true)
+    try {
+      // Automatically turn off local host relay so this PC doesn't compete with the remote host
+      if (relayStatus?.enabled) {
+        try {
+          await api.setRelayEnabled(false)
+        } catch {
+          // ignore best-effort cleanup
+        }
+      }
+      if (useCurrentPairing && syncStatus?.config.configured) {
+        const res = await api.getSyncPairingCode()
+        await relayTransport.enterDesktopRemoteMode({ pairingCode: res.pairingCode })
+      } else {
+        await relayTransport.enterDesktopRemoteMode({ clearExisting: true })
+      }
+    } catch (err) {
+      onToast(`切换远程客户端模式失败：${String(err)}`)
+      setDesktopRemoteBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!open) return
@@ -313,6 +339,48 @@ export function SyncModal({
         <div className="modal-body sync-modal-body">
           {tab === 'config' && (
             <>
+              {isRemoteClient && isDesktopCapable && (
+                <div className="sync-relay-box" style={{ marginBottom: 12 }}>
+                  <div className="sync-relay-head">
+                    <div className="sync-relay-title">
+                      <Monitor size={15} />
+                      <strong>桌面端远程客户端模式</strong>
+                    </div>
+                    <span className="sync-relay-badge online">
+                      <Wifi size={12} />
+                      {relayTransport.getStatus().hostDeviceName
+                        ? `已直连 · ${relayTransport.getStatus().hostDeviceName}`
+                        : '远程连接中'}
+                    </span>
+                  </div>
+                  <p className="sync-relay-desc">
+                    当前桌面端正通过 Cloudflare 端到端加密中继直连远端主机，与手机端共享同一个活跃会话、订阅额度及引擎模式（ACP / 自定义 API 均在远端主机生效）。
+                  </p>
+                  <div className="sync-actions-row">
+                    <button
+                      type="button"
+                      className="sync-primary-btn"
+                      onClick={() => relayTransport.exitDesktopRemoteMode()}
+                    >
+                      <Monitor size={13} />
+                      切回本机桌面模式
+                    </button>
+                    <button
+                      type="button"
+                      className="sync-secondary-btn"
+                      onClick={() => {
+                        if (window.confirm('要断开当前远程主机并重新输入配对码吗？')) {
+                          relayTransport.disconnectAndClear()
+                          onClose()
+                        }
+                      }}
+                    >
+                      更换远程主机
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="sync-e2ee-banner">
                 <ShieldCheck size={15} />
                 <div>
@@ -496,6 +564,54 @@ export function SyncModal({
                       )}
                     </div>
                   </div>
+
+                  {isDesktopCapable && (
+                    <div className="sync-relay-box" style={{ marginTop: 10 }}>
+                      <div className="sync-relay-head">
+                        <div className="sync-relay-title">
+                          <Monitor size={15} />
+                          <strong>连接远程主机（桌面端远程客户端模式）</strong>
+                        </div>
+                        <span className="sync-relay-badge offline">本机模式</span>
+                      </div>
+                      <p className="sync-relay-desc">
+                        如果你已在云主机 / NAS 上部署了 Linux 无头内核，可将本桌面端一键切换为远程客户端直连远端主机——与手机共享同一个热会话、账号额度与引擎设置，随时可一键切回本机。
+                      </p>
+                      <div className="sync-actions-row">
+                        {syncStatus?.config.configured ? (
+                          <>
+                            <button
+                              type="button"
+                              className="sync-primary-btn"
+                              disabled={desktopRemoteBusy}
+                              onClick={() => void handleEnterDesktopRemote(true)}
+                            >
+                              <Wifi size={13} />
+                              {desktopRemoteBusy ? '正在验证并切换…' : '使用当前配对凭证直连远程主机'}
+                            </button>
+                            <button
+                              type="button"
+                              className="sync-secondary-btn"
+                              disabled={desktopRemoteBusy}
+                              onClick={() => void handleEnterDesktopRemote(false)}
+                            >
+                              输入其他主机配对码
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="sync-primary-btn"
+                            disabled={desktopRemoteBusy}
+                            onClick={() => void handleEnterDesktopRemote(false)}
+                          >
+                            <Wifi size={13} />
+                            {desktopRemoteBusy ? '切换中…' : '切换为远程客户端（输入配对码）'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="sync-divider" />
                 </>

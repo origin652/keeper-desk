@@ -1,6 +1,10 @@
 import { useState } from 'react'
-import { KeyRound, ShieldCheck, Smartphone, Wifi, WifiOff } from 'lucide-react'
-import { relayTransport, type RemoteRelayStatus } from '../services/relayTransport'
+import { KeyRound, Monitor, ShieldCheck, Smartphone, Wifi, WifiOff } from 'lucide-react'
+import {
+  isDesktopCapableRuntime,
+  relayTransport,
+  type RemoteRelayStatus,
+} from '../services/relayTransport'
 
 interface RemoteConnectScreenProps {
   status: RemoteRelayStatus
@@ -74,7 +78,7 @@ export function RemoteConnectScreen({ status, onConnected }: RemoteConnectScreen
           <div>
             <h1 className="remote-connect-title">Keeper Desk · 远程跑团</h1>
             <p className="remote-connect-sub">
-              经由你自托管的 Cloudflare Worker 端到端加密直连电脑主机，免内网穿透
+              经由你自托管的 Cloudflare Worker 端到端加密直连电脑或 Linux 内核主机，免内网穿透
             </p>
           </div>
         </div>
@@ -151,13 +155,26 @@ export function RemoteConnectScreen({ status, onConnected }: RemoteConnectScreen
           onClick={() => void handleConnect()}
         >
           <Wifi size={15} />
-          <span>{busy ? '正在验证并建立加密隧道…' : '连接电脑端 Keeper Desk'}</span>
+          <span>{busy ? '正在验证并建立加密隧道…' : '连接远端 Keeper Desk 主机'}</span>
         </button>
+
+        {isDesktopCapableRuntime() && (
+          <button
+            type="button"
+            className="sync-secondary-btn"
+            style={{ width: '100%', justifyContent: 'center', marginTop: 8 }}
+            disabled={busy}
+            onClick={() => relayTransport.exitDesktopRemoteMode()}
+          >
+            <Monitor size={14} />
+            <span>切回本机桌面模式</span>
+          </button>
+        )}
 
         <div className="remote-connect-footnote">
           <ShieldCheck size={14} />
           <span>
-            密钥仅保存在手机本地；剧情、骰子与存档全程使用 AES-256-GCM 端到端加密传输。请先在电脑端「云同步」弹窗中开启「手机远程连接」。
+            密钥仅保存在当前设备本地；剧情、骰子与存档全程使用 AES-256-GCM 端到端加密传输。请确保远端电脑或 Linux 内核主机已开启中继在线。
           </span>
         </div>
       </div>

@@ -1594,14 +1594,20 @@ def register_core_npc(
     initial_memory_md: str = "",
     current_plan: str = "",
     voice_profile: str = "",
+    initial_presence: Literal["present", "absent"] = "present",
 ) -> dict[str, Any]:
     """【暗仓】登记或更新一名独立核心角色 (Tier 1) 及其声线语态档案、开局第一人称初始记忆。
 
     参数 `voice_profile`（极重要）：写清该角色的**鲜明性格底色、情绪表达方式、说话节奏与习惯措辞**（切忌全员写成同一种“冷静克制务实人”，核心角色之间必须拉开性格反差），
     并**务必附带 2 句该角色日常会直接说出口的原声短台词示例**（用自然日常口语写，作为后续直声演出的语感锚点）。
     参数 `initial_memory_md`：用第一人称写清该角色的背景认知与立场；**若该角色确有隐瞒或私心，请在其中显式划清三档守口边界——「公开可聊的见闻」「熟络或承压后才肯露一二的顾忌」「未遇无法抵赖的铁证或当面拆穿前绝口不提的底牌」**（清白直爽的角色无需强行编造隐瞒层级）。
+    参数 `initial_presence`（可选，默认 `"present"`）：开局时该角色的物理在场状态；若该角色身在镇上别处、暂未抵达或居于幕后，可设为 `"absent"`（不会暴露给玩家）。
     登记后，该角色拥有由后端独立托管的隔离会话与专属自存记忆库，后续直接调用 `consult_core_npc` 即可交互，KP 无需再代管其记忆。
     """
+    existing = _db().get_core_npc(npc_id)
+    presence_arg: str | None = (
+        initial_presence if (existing is None or initial_presence == "absent") else None
+    )
     npc = _db().upsert_core_npc(
         npc_id=npc_id,
         name=name,
@@ -1612,6 +1618,7 @@ def register_core_npc(
         memory_md=initial_memory_md if initial_memory_md else None,
         current_plan=current_plan if current_plan else None,
         voice_profile=voice_profile.strip() if voice_profile else None,
+        presence=presence_arg,
     )
     return {
         "registered": True,
@@ -1619,6 +1626,7 @@ def register_core_npc(
             "npc_id": npc["npc_id"],
             "name": npc["name"],
             "role": npc["role"],
+            "presence": npc.get("presence", "present"),
             "voice_profile": npc.get("voice_profile", ""),
             "current_plan": npc["current_plan"],
         },

@@ -345,6 +345,7 @@ class CampaignDB:
         memory_md: str | None = None,
         current_plan: str | None = None,
         voice_profile: str | None = None,
+        presence: str | None = None,
     ) -> dict[str, Any]:
         existing = self.get_core_npc(npc_id)
         initials = avatar_initials or (name[0] if name else "角")
@@ -356,11 +357,17 @@ class CampaignDB:
             if voice_profile is not None
             else (existing.get("voice_profile", "") if existing else "")
         )
+        valid_presence = presence if presence in ("present", "companion", "absent") else None
+        final_presence = (
+            valid_presence
+            if valid_presence is not None
+            else (existing.get("presence", "present") if existing else "present")
+        )
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO core_npcs (npc_id, name, role, avatar_initials, avatar_tone, subagent_id, voice_profile, memory_md, current_plan, active, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO core_npcs (npc_id, name, role, avatar_initials, avatar_tone, subagent_id, voice_profile, memory_md, current_plan, presence, active, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(npc_id) DO UPDATE SET
                     name = excluded.name,
                     role = excluded.role,
@@ -370,9 +377,22 @@ class CampaignDB:
                     voice_profile = excluded.voice_profile,
                     memory_md = excluded.memory_md,
                     current_plan = excluded.current_plan,
+                    presence = excluded.presence,
                     updated_at = excluded.updated_at
                 """,
-                (npc_id, name, role, initials, avatar_tone, final_sub, final_voice, final_mem, final_plan, time.time()),
+                (
+                    npc_id,
+                    name,
+                    role,
+                    initials,
+                    avatar_tone,
+                    final_sub,
+                    final_voice,
+                    final_mem,
+                    final_plan,
+                    final_presence,
+                    time.time(),
+                ),
             )
         return self.get_core_npc(npc_id)  # type: ignore[return-value]
 

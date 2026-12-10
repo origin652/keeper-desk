@@ -3922,7 +3922,28 @@ def test_causal_depth_rotation_and_demanualized_depth_rules(tmp_path: Path):
     assert "二阶隐藏边界" in prequel_md
     assert "不预设唯一标准通关流程" in prequel_md
     assert "三档守口边界" in prequel_md
+    assert "既可以全员在场，也可以部分不在场" in prequel_md
+    assert "initial_presence" in prequel_md
     assert "三档守口边界" in (mcp_srv.register_core_npc.__doc__ or "")
+    assert "initial_presence" in (mcp_srv.register_core_npc.__doc__ or "")
+
+    # 4. Verify register_core_npc supports neutral initial_presence="absent" and preserves it on update
+    cdir = tmp_path / "camp-presence"
+    cdir.mkdir()
+    db = CampaignDB(cdir)
+    with mcp_srv.use_campaign_context(db=db, campaign_dir=cdir, history_file=tmp_path / "h.txt"):
+        r_abs = mcp_srv.register_core_npc(
+            "shadow_1", "幕后人物", "远方资助人", initial_presence="absent"
+        )
+        assert r_abs["npc"]["presence"] == "absent"
+        assert db.get_core_npc("shadow_1")["presence"] == "absent"
+        # Updating plan without specifying initial_presence must NOT clobber absent back to present
+        r_upd = mcp_srv.register_core_npc(
+            "shadow_1", "幕后人物", "远方资助人", current_plan="静观其变"
+        )
+        assert r_upd["npc"]["presence"] == "absent"
+        r_def = mcp_srv.register_core_npc("front_1", "前台人物", "旅店掌柜")
+        assert r_def["npc"]["presence"] == "present"
 
     main_src = (root / "app" / "main.py").read_text(encoding="utf-8")
     assert "去说明书化与二阶真相" in main_src

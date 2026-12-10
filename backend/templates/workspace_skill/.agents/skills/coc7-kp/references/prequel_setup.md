@@ -42,5 +42,5 @@
 
 ## 6. 暗仓落盘与四维归档
 1. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘定稿的前传脉络、双层真相与当前现场现状；
-2. 调用 `update_campaign_meta(...)` 填好标题、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style` 对话语感基调（近现代/大都会与黄金时代舞台定调为干净流畅的现代日常口语，仅古典/古代舞台略带平实古雅但仍说活人话），并将 `status` 设为 `"chargen"`；
+2. 调用 `update_campaign_meta(...)` 填好标题（命名不限字数与体例，短语、长句、地名或编号、副标题式、文学片语皆可，贴合本局气质且不剧透底层真相即可，不必拘泥于固定字数）、时代、地点、起始游戏时间、天气、适合本局时代地域的 `dialogue_style` 对话语感基调（近现代/大都会与黄金时代舞台定调为干净流畅的现代日常口语，仅古典/古代舞台略带平实古雅但仍说活人话），并将 `status` 设为 `"chargen"`；
 3. 调用 `append_play_history(summary_line=..., region=..., decade=..., setting_type=..., anomaly_type=..., conflict_structure=..., opening_hook=..., antagonist_pattern=...)` 写下摘要与避重标签。

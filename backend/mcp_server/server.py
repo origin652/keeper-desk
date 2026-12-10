@@ -1303,6 +1303,7 @@ def update_campaign_meta(
 ) -> dict[str, Any]:
     """更新本局跑团的基础元信息（标题、时代、地点、当前时间、天气与可选的本局人物对话语感基调 `dialogue_style`），同步推送至前端顶栏。
 
+    `title` 命名不限字数与体例（短语、长句、地名或编号、副标题式、文学片语皆可，贴合本局气质且不剧透底层真相即可，不必拘泥于固定字数）。
     若同步变更 `location`，可顺手传入 `present_npc_ids` / `companion_npc_ids` 更新在场核心角色；若未传入且原先有在场角色，系统将冻结其自动举手并要求调用 `set_scene_presence` 确认去留。
     """
     prev_loc = str(_db().get_meta().get("location") or "").strip()

@@ -33,7 +33,24 @@ from .stealth_filter import focus_label_for_tool, is_stealth_tool
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
-_MAX_TOOL_ROUNDS_PER_TURN = 28
+_MAX_TOOL_ROUNDS_PER_TURN = 40
+_PREQUEL_NPC_TURN_NUDGE_THRESHOLD = 8
+_CONCURRENT_SAFE_TOOLS = frozenset(
+    {
+        "consult_core_npc",
+        "read_workspace_file",
+        "search_web",
+        "query_ruleset_kb",
+        "search_ruleset_wiki",
+        "get_npc_history",
+        "read_kp_memo",
+        "read_play_history",
+        "get_investigator_sheet",
+        "list_handouts",
+        "list_core_npcs",
+        "read_source_module",
+    }
+)
 _USER_AGENT = "KeeperDesk/1.4"
 
 
@@ -466,7 +483,19 @@ class OpenAIApiSessionManager:
         header = (
             "你是 Keeper Desk 的 CoC 7e 守秘人（KP），当前运行在自定义 OpenAI 兼容 API 模式。\n"
             "所有游戏状态、掷骰、角色卡、明仓档案、核心 NPC 独立记忆与暗仓读写都必须通过已挂载的函数工具执行；"
-            "需要查阅 `.agents/skills/coc7-kp/references/*.md` 或工作区文件时，调用 `read_workspace_file(path)`。\n"
+            "需要查阅 `.agents/skills/coc7-kp/references/*.md` 或工作区文件时，调用 `read_workspace_file(path)`。\n\n"
+            "【自定义 API 模式执行补充（严格遵守）】\n"
+            "1. **对话真实社交分寸（严防油腻译制腔与舞台独白）**：人物性格鲜明是指真实生活里的脾气差异与关注重点，"
+            "绝不是一照面就阴阳怪气、无端呛陌生人或使用生硬油腻的译制腔称呼（禁用对陌生人喊“亲爱的/甜心”或浮夸呛声）；"
+            "每次 NPC 开口只针对眼前 1~2 个具体对象或话头自然接话，严禁一段台词里一口气把全屋三四个人挨个点名扫射。\n"
+            "2. **世界观命名与用语严密贴合**：若本局启用了扩展规则包或非地球架空世界观，角色姓名、地名与日常肢体/器物用语须彻底遵循该规则包原生构词与风貌（不生硬套用通用西幻音译名或人类肢体词）。\n"
+            "3. **核心角色独立记忆三档守口空骨架**：调用 `register_core_npc` 登记确有隐瞒的角色时，务必把三档守口边界**直接写进该角色的 `initial_memory_md`**（不要只留在 `kp_memo` 里），可沿用此空骨架（清白直爽的角色不强填）：\n"
+            "   （第一人称经历与当前处境……）\n"
+            "   【守口边界】\n"
+            "   - 公开可聊：……\n"
+            "   - 承压或熟络后才肯露一二：……\n"
+            "   - 非铁证当面拆穿绝口不提：……\n"
+            "4. **前传节奏克制**：前传推演一般 2~4 拍（总计约 6~8 次 `consult_core_npc` 交互）即可收束落盘，不必拉成十几轮长剧。\n\n"
             "严格遵守以下执业守则：\n\n"
         )
         return header + skill_text if skill_text else header
@@ -524,7 +553,22 @@ class OpenAIApiSessionManager:
 
             try:
                 res = await asyncio.to_thread(_run_kp)
-                return _extract_mcp_result_text(res)
+                out_text = _extract_mcp_result_text(res)
+                if (
+                    tool_name == "consult_core_npc"
+                    and str(arguments.get("mode") or "").strip().lower() == "prequel"
+                ):
+                    try:
+                        turn_cnt = int(db.count_npc_turns())
+                    except Exception:
+                        turn_cnt = 0
+                    if turn_cnt >= _PREQUEL_NPC_TURN_NUDGE_THRESHOLD:
+                        out_text += (
+                            f"\n[系统节奏提醒：前传独立推演已累计 {turn_cnt} 轮、素材已充分。"
+                            "请立即收束前传，按时间差结算开局现状，并依次调用 `update_kp_memo`、"
+                            "`update_campaign_meta`、`append_play_history` 完成落盘，不要继续拉长前传。]"
+                        )
+                return out_text
             except Exception as exc:
                 return json.dumps({"error": f"工具执行异常 ({tool_name}): {exc}"}, ensure_ascii=False)
 
@@ -691,7 +735,11 @@ class OpenAIApiSessionManager:
                         "role": "system",
                         "content": (
                             "你是跑团中物理隔离的独立核心角色，只掌握你自己的亲身记忆与专属工具（`read_my_memory` / `save_my_memory` / "
-                            "`set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），绝不越界扮演守秘人或其他角色。"
+                            "`set_my_alarm` / `cancel_my_alarm` / `read_my_documents` / `search_my_past_turns`），绝不越界扮演守秘人或其他角色。\n"
+                            "【自定义 API 模式对话分寸】请像真实生活里的普通人一样自然说话：初见陌生人或外客时保留起码的现实礼节与社交分寸，"
+                            "绝不无端阴阳怪气呛人，禁用对陌生人喊“亲爱的/甜心”等生硬油腻的译制腔称呼；"
+                            "每次开口只针对眼前 1~2 个具体对象或话头自然回应，绝不在一段台词里一口气点名扫射全屋所有人；"
+                            "严格遵守当前世界观的肢体与日常用语，绝不冒出穿帮的人类词。"
                         ),
                     },
                 )
@@ -751,7 +799,8 @@ class OpenAIApiSessionManager:
                 if not tool_calls:
                     break
 
-                # Execute all tool calls in this assistant step
+                # Execute tool calls in this assistant step (concurrently when all are read/independent tools)
+                parsed_calls: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
                 for tc in tool_calls:
                     tname = str((tc.get("function") or {}).get("name") or "").strip()
                     raw_args = str((tc.get("function") or {}).get("arguments") or "{}")
@@ -761,13 +810,31 @@ class OpenAIApiSessionManager:
                             parsed_args = {}
                     except Exception:
                         parsed_args = {}
+                    parsed_calls.append((tc, tname, parsed_args))
 
-                    if handle.event_cb and not is_stealth_tool(tname):
-                        label = focus_label_for_tool(tname)
-                        if label:
-                            await handle.event_cb("focus", {"text": label})
+                if handle.event_cb:
+                    for _, tname, _ in parsed_calls:
+                        if handle.role_kind == "kp":
+                            await handle.event_cb("prequel_tool", {"toolName": tname})
+                        if not is_stealth_tool(tname):
+                            label = focus_label_for_tool(tname)
+                            if label:
+                                await handle.event_cb("focus", {"text": label})
 
-                    tool_out = await self._execute_tool(handle, tname, parsed_args)
+                can_parallel = (
+                    len(parsed_calls) > 1
+                    and all(tname in _CONCURRENT_SAFE_TOOLS for _, tname, _ in parsed_calls)
+                )
+                if can_parallel:
+                    tool_outputs = await asyncio.gather(
+                        *(self._execute_tool(handle, tname, pargs) for _, tname, pargs in parsed_calls)
+                    )
+                else:
+                    tool_outputs = []
+                    for _, tname, pargs in parsed_calls:
+                        tool_outputs.append(await self._execute_tool(handle, tname, pargs))
+
+                for (tc, _, _), tool_out in zip(parsed_calls, tool_outputs):
                     handle.messages.append(
                         {
                             "role": "tool",

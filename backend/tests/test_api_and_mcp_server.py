@@ -4077,6 +4077,9 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert cm.get_db(cid).get_meta()["title"] == "测试雨夜"
         assert "update_campaign_meta" in seen_tools_by_role["kp"]
         assert "read_workspace_file" in seen_tools_by_role["kp"]
+        assert ("prequel_tool", {"toolName": "update_campaign_meta"}) in events
+        assert "真实社交分寸" in kp_h.messages[0]["content"]
+        assert "【守口边界】" in kp_h.messages[0]["content"]
 
         # Verify /compact resets history cleanly
         comp = await engine.send_prompt(kp_h, "/compact", suppress_stream=True)
@@ -4089,6 +4092,7 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert is_fresh is True
         reply, used = await engine.prompt_npc_session(npc_h, sid, "你好")
         assert "路过" in reply and used == 215
+        assert "现实礼节与社交分寸" in npc_h.messages[0]["content"]
         assert "save_my_memory" in seen_tools_by_role["npc"]
         assert "update_kp_memo" not in seen_tools_by_role["npc"]
         assert "read_workspace_file" not in seen_tools_by_role["npc"]

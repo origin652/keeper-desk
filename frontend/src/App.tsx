@@ -58,6 +58,7 @@ import { AcpAuthModal } from './components/AcpAuthModal'
 import { SyncModal } from './components/SyncModal'
 import { NovelModal } from './components/NovelModal'
 import { LinkInvestigatorModal } from './components/LinkInvestigatorModal'
+import { WelcomeNoticeModal, shouldShowWelcomeNotice } from './components/WelcomeNoticeModal'
 import { SelectionNotePopover } from './components/SelectionNotePopover'
 import {
   DEMO_CAMPAIGNS,
@@ -141,6 +142,7 @@ export function App() {
     relayTransport.getStatus()
   )
   const [remoteBootstrapTick, setRemoteBootstrapTick] = useState(0)
+  const [welcomeNoticeOpen, setWelcomeNoticeOpen] = useState(() => shouldShowWelcomeNotice())
   const [auxTab, setAuxTab] = useState<AuxTabKey>('handouts')
   const [selectedHandoutId, setSelectedHandoutId] = useState<string | null>(
     DEMO_HANDOUTS[0].id
@@ -3783,6 +3785,11 @@ export function App() {
         onLinked={handleLinkExistingInvestigator}
         onUploadExcel={(f) => void handleImportExcel(f)}
         onToast={showToast}
+      />
+
+      <WelcomeNoticeModal
+        open={welcomeNoticeOpen}
+        onClose={() => setWelcomeNoticeOpen(false)}
       />
     </div>
   )

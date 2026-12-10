@@ -133,6 +133,8 @@ export function AcpAuthModal({
 
   const connected = Boolean(status?.connected)
   const activeEngine = status?.engineMode === 'openai_api' ? 'openai_api' : 'acp'
+  const isNativeHost = status?.acpTarget === 'native'
+  const remoteHostLabel = remoteHostInfo.hostDeviceName || '远端主机'
   const modelOptions = status?.modelOptions ?? []
   const thoughtOptions = status?.thoughtOptions ?? [
     { value: 'low', name: 'Low' },
@@ -441,16 +443,30 @@ export function AcpAuthModal({
                 className="tabular"
                 style={{ color: backendOnline ? 'var(--ok)' : 'var(--danger)' }}
               >
-                {backendOnline ? '在线' : '未连接'}
+                {backendOnline
+                  ? isRemoteClient
+                    ? `远端在线 · ${remoteHostLabel}`
+                    : '在线'
+                  : '未连接'}
               </span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span style={{ color: 'var(--text-muted)' }}>当前生效引擎</span>
               <span className="tabular">
                 {activeEngine === 'openai_api'
-                  ? `自定义 API · ${status?.apiModel || '未填模型'}`
+                  ? `${isRemoteClient ? '远端 ' : ''}自定义 API · ${status?.apiModel || '未填模型'}`
                   : status?.version
-                    ? `${status.acpTarget === 'wsl' ? `WSL (${status.wslDistro})` : '本机 ACP'} · v${status.version}`
+                    ? `${
+                        status.acpTarget === 'native'
+                          ? isRemoteClient
+                            ? '远端原生 ACP'
+                            : '原生 ACP'
+                          : status.acpTarget === 'wsl'
+                            ? `${isRemoteClient ? '远端 ' : ''}WSL (${status.wslDistro})`
+                            : isRemoteClient
+                              ? '远端 Windows ACP'
+                              : '本机 ACP'
+                      } · v${status.version}`
                     : '未检测到 agy'}
               </span>
             </div>
@@ -496,7 +512,9 @@ export function AcpAuthModal({
               </div>
 
               <div className="field-group">
-                <label className="field-label">API 密钥（仅保存在本机）</label>
+                <label className="field-label">
+                  API 密钥（仅保存在{isRemoteClient ? '远端主机' : '本机'}）
+                </label>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="field-input tabular"
@@ -654,7 +672,7 @@ export function AcpAuthModal({
                   style={{ color: 'var(--ok)', flexShrink: 0, marginTop: 2 }}
                 />
                 <span>
-                  API 密钥仅加密或受限权限保存在本机配置中，不会随云同步上传；KP 暗仓工具与独立核心 NPC 隔离会话均在进程内原生运行。
+                  API 密钥仅加密或受限权限保存在{isRemoteClient ? '远端主机' : '本机'}配置中，不会随云同步上传；KP 暗仓工具与独立核心 NPC 隔离会话均在进程内原生运行。
                 </span>
               </div>
             </>
@@ -726,29 +744,56 @@ export function AcpAuthModal({
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <div className="field-group">
-                  <label className="field-label">运行环境（账号隔离）</label>
-                  <select
-                    className="field-input"
-                    value={acpTarget === 'native' ? 'windows' : acpTarget}
-                    onChange={(e) => setAcpTarget(e.target.value as 'windows' | 'wsl')}
-                  >
-                    <option value="windows">本机 Windows（共主号）</option>
-                    <option value="wsl">WSL2 隔离环境（独立登录）</option>
-                  </select>
+                  <label className="field-label">
+                    {isNativeHost ? '运行环境' : '运行环境（账号隔离）'}
+                  </label>
+                  {isNativeHost ? (
+                    <div
+                      className="field-input"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        color: 'var(--text-secondary)',
+                        background: 'var(--bg-canvas)',
+                        cursor: 'default',
+                      }}
+                    >
+                      {isRemoteClient
+                        ? `远端原生环境（${remoteHostLabel}）`
+                        : '本机原生环境（Linux / macOS）'}
+                    </div>
+                  ) : (
+                    <select
+                      className="field-input"
+                      value={acpTarget}
+                      onChange={(e) => setAcpTarget(e.target.value as 'windows' | 'wsl')}
+                    >
+                      <option value="windows">本机 Windows（共主号）</option>
+                      <option value="wsl">WSL2 隔离环境（独立登录）</option>
+                    </select>
+                  )}
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">本机代理 (HTTP/HTTPS)</label>
+                  <label className="field-label">
+                    {isNativeHost || isRemoteClient
+                      ? '出网代理 (HTTP/HTTPS)'
+                      : '本机代理 (HTTP/HTTPS)'}
+                  </label>
                   <input
                     className="field-input tabular"
-                    placeholder="http://127.0.0.1:7897"
+                    placeholder={
+                      isNativeHost || isRemoteClient
+                        ? '留空直连；需要时填 http://127.0.0.1:7897'
+                        : 'http://127.0.0.1:7897'
+                    }
                     value={proxyUrl}
                     onChange={(e) => setProxyUrl(e.target.value)}
                   />
                 </div>
               </div>
 
-              {acpTarget === 'wsl' && (
+              {!isNativeHost && acpTarget === 'wsl' && (
                 <div className="field-group">
                   <label className="field-label">WSL 发行版名称</label>
                   <input
@@ -840,7 +885,11 @@ export function AcpAuthModal({
                   style={{ color: 'var(--ok)', flexShrink: 0, marginTop: 2 }}
                 />
                 <span>
-                  切到 WSL2 后请点击下方「ACP 登录」在新终端中登录第二个 Google 号，不会影响 Windows 反重力主号。
+                  {isNativeHost
+                    ? isRemoteClient
+                      ? `当前连接的是远端原生主机（${remoteHostLabel}），模型调用与 ACP 会话均在远端直接运行，不依赖本机 Windows / WSL2 环境。`
+                      : '当前使用本机原生 agy 环境运行，可通过下方「ACP 登录」完成或刷新账号授权。'
+                    : '切到 WSL2 后请点击下方「ACP 登录」在新终端中登录第二个 Google 号，不会影响 Windows 反重力主号。'}
                 </span>
               </div>
             </>

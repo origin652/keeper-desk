@@ -739,7 +739,8 @@ class OpenAIApiSessionManager:
                             "【自定义 API 模式对话分寸】请像真实生活里的普通人一样自然说话：初见陌生人或外客时保留起码的现实礼节与社交分寸，"
                             "绝不无端阴阳怪气呛人，禁用对陌生人喊“亲爱的/甜心”等生硬油腻的译制腔称呼；"
                             "每次开口只针对眼前 1~2 个具体对象或话头自然回应，绝不在一段台词里一口气点名扫射全屋所有人；"
-                            "严格遵守当前世界观的肢体与日常用语，绝不冒出穿帮的人类词。"
+                            "严格遵守当前世界观的肢体与日常用语，绝不冒出穿帮的人类词；"
+                            "调用 `save_my_memory` 更新记忆时，若原有【守口边界】三档（公开可聊 / 承压或熟络后才肯露一二 / 非铁证当面拆穿绝口不提），务必保留分档结构，不要洗成一段流水账。"
                         ),
                     },
                 )
@@ -768,83 +769,89 @@ class OpenAIApiSessionManager:
                     tools = await self._get_npc_tools()
 
             final_text_chunks: list[str] = []
-            for _round in range(_MAX_TOOL_ROUNDS_PER_TURN):
-                content, reasoning, tool_calls, usage = await self._stream_completion(
-                    handle,
-                    tools,
-                    suppress_stream=suppress_stream,
-                    timeout=timeout,
-                )
+            try:
+                for _round in range(_MAX_TOOL_ROUNDS_PER_TURN):
+                    content, reasoning, tool_calls, usage = await self._stream_completion(
+                        handle,
+                        tools,
+                        suppress_stream=suppress_stream,
+                        timeout=timeout,
+                    )
 
-                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
-                if reasoning:
-                    assistant_msg["reasoning_content"] = reasoning
-                if tool_calls:
-                    assistant_msg["tool_calls"] = tool_calls
-                handle.messages.append(assistant_msg)
+                    assistant_msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
+                    if reasoning:
+                        assistant_msg["reasoning_content"] = reasoning
+                    if tool_calls:
+                        assistant_msg["tool_calls"] = tool_calls
+                    handle.messages.append(assistant_msg)
 
-                if usage.get("total_tokens"):
-                    handle.context_used = int(usage["total_tokens"])
-                elif usage.get("prompt_tokens"):
-                    handle.context_used = int(usage["prompt_tokens"]) + int(usage.get("completion_tokens") or 0)
-                else:
-                    handle.context_used = _estimate_tokens(handle.messages)
+                    if usage.get("total_tokens"):
+                        handle.context_used = int(usage["total_tokens"])
+                    elif usage.get("prompt_tokens"):
+                        handle.context_used = int(usage["prompt_tokens"]) + int(usage.get("completion_tokens") or 0)
+                    else:
+                        handle.context_used = _estimate_tokens(handle.messages)
 
-                if handle.event_cb and not suppress_stream:
-                    await handle.event_cb("usage", {"used": handle.context_used, "size": handle.context_size})
+                    if handle.event_cb and handle.role_kind == "kp":
+                        await handle.event_cb("usage_update", {"used": handle.context_used, "size": handle.context_size})
 
-                if content:
-                    final_text_chunks.append(content)
+                    if content:
+                        final_text_chunks.append(content)
 
-                if not tool_calls:
-                    break
+                    if not tool_calls:
+                        break
 
-                # Execute tool calls in this assistant step (concurrently when all are read/independent tools)
-                parsed_calls: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
-                for tc in tool_calls:
-                    tname = str((tc.get("function") or {}).get("name") or "").strip()
-                    raw_args = str((tc.get("function") or {}).get("arguments") or "{}")
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                        if not isinstance(parsed_args, dict):
+                    # Execute tool calls in this assistant step (concurrently when all are read/independent tools)
+                    parsed_calls: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+                    for tc in tool_calls:
+                        tname = str((tc.get("function") or {}).get("name") or "").strip()
+                        raw_args = str((tc.get("function") or {}).get("arguments") or "{}")
+                        try:
+                            parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                            if not isinstance(parsed_args, dict):
+                                parsed_args = {}
+                        except Exception:
                             parsed_args = {}
-                    except Exception:
-                        parsed_args = {}
-                    parsed_calls.append((tc, tname, parsed_args))
+                        parsed_calls.append((tc, tname, parsed_args))
 
-                if handle.event_cb:
-                    for _, tname, _ in parsed_calls:
-                        if handle.role_kind == "kp":
-                            await handle.event_cb("prequel_tool", {"toolName": tname})
-                        if not is_stealth_tool(tname):
-                            label = focus_label_for_tool(tname)
-                            if label:
-                                await handle.event_cb("focus", {"text": label})
+                    if handle.event_cb:
+                        for _, tname, _ in parsed_calls:
+                            if suppress_stream:
+                                if handle.role_kind == "kp":
+                                    await handle.event_cb("prequel_tool", {"toolName": tname})
+                            else:
+                                label = (
+                                    "KP 正在推演局势…"
+                                    if is_stealth_tool(tname)
+                                    else focus_label_for_tool(tname)
+                                )
+                                if label:
+                                    await handle.event_cb("focus", {"text": label})
 
-                can_parallel = (
-                    len(parsed_calls) > 1
-                    and all(tname in _CONCURRENT_SAFE_TOOLS for _, tname, _ in parsed_calls)
-                )
-                if can_parallel:
-                    tool_outputs = await asyncio.gather(
-                        *(self._execute_tool(handle, tname, pargs) for _, tname, pargs in parsed_calls)
+                    can_parallel = (
+                        len(parsed_calls) > 1
+                        and all(tname in _CONCURRENT_SAFE_TOOLS for _, tname, _ in parsed_calls)
                     )
-                else:
-                    tool_outputs = []
-                    for _, tname, pargs in parsed_calls:
-                        tool_outputs.append(await self._execute_tool(handle, tname, pargs))
+                    if can_parallel:
+                        tool_outputs = await asyncio.gather(
+                            *(self._execute_tool(handle, tname, pargs) for _, tname, pargs in parsed_calls)
+                        )
+                    else:
+                        tool_outputs = []
+                        for _, tname, pargs in parsed_calls:
+                            tool_outputs.append(await self._execute_tool(handle, tname, pargs))
 
-                for (tc, _, _), tool_out in zip(parsed_calls, tool_outputs):
-                    handle.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc["id"],
-                            "content": tool_out,
-                        }
-                    )
-
-            if handle.event_cb and not suppress_stream:
-                await handle.event_cb("focus", {"text": None})
+                    for (tc, _, _), tool_out in zip(parsed_calls, tool_outputs):
+                        handle.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": tool_out,
+                            }
+                        )
+            finally:
+                if handle.event_cb and not suppress_stream:
+                    await handle.event_cb("focus", {"text": None})
 
             return "".join(final_text_chunks)
 

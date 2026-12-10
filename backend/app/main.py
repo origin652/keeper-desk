@@ -2111,14 +2111,24 @@ async def get_campaign(campaign_id: str):
         snap = campaign_mgr.get_campaign_snapshot(campaign_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="未找到该跑团存档")
-    handle = acp_mgr.sessions.get(campaign_id)
+    is_api_mode = getattr(acp_mgr, "engine_mode", "acp") == "openai_api"
+    handle = (
+        acp_mgr.openai_engine.sessions.get(campaign_id)
+        if is_api_mode
+        else acp_mgr.sessions.get(campaign_id)
+    )
+    default_ctx_size = acp_mgr.openai_engine.max_context_tokens if is_api_mode else 1048576
     snap["models"] = {
-        "availableModels": handle.available_models if handle else [],
-        "currentModelId": handle.current_model_id if handle else "",
+        "availableModels": getattr(handle, "available_models", []) if handle else [],
+        "currentModelId": (
+            getattr(handle, "current_model_id", "") or getattr(handle, "model_id", "")
+            if handle
+            else (acp_mgr.openai_engine.model if is_api_mode else "")
+        ),
     }
     snap["usage"] = {
         "used": handle.context_used if handle else 0,
-        "size": handle.context_size if handle else 1048576,
+        "size": handle.context_size if handle else default_ctx_size,
     }
     snap["undoStatus"] = _public_undo_status(campaign_id, campaign_mgr.get_db(campaign_id))
     meta_obj = snap.get("meta") or {}

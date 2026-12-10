@@ -4035,13 +4035,13 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         seen_tools_by_role[handle.role_kind] = names
         if handle.role_kind == "kp":
             step["i"] += 1
-            if step["i"] == 1:
+            if step["i"] in (1, 3):
                 return (
                     "",
                     "internal thought",
                     [
                         {
-                            "id": "call_1",
+                            "id": f"call_1_{step['i']}",
                             "type": "function",
                             "function": {
                                 "name": "update_campaign_meta",
@@ -4049,7 +4049,7 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
                             },
                         },
                         {
-                            "id": "call_2",
+                            "id": f"call_2_{step['i']}",
                             "type": "function",
                             "function": {
                                 "name": "read_workspace_file",
@@ -4077,9 +4077,17 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert cm.get_db(cid).get_meta()["title"] == "测试雨夜"
         assert "update_campaign_meta" in seen_tools_by_role["kp"]
         assert "read_workspace_file" in seen_tools_by_role["kp"]
-        assert ("prequel_tool", {"toolName": "update_campaign_meta"}) in events
+        assert any(t == "usage_update" and p.get("used") == 640 for t, p in events)
+        assert events[-1] == ("focus", {"text": None})
         assert "真实社交分寸" in kp_h.messages[0]["content"]
         assert "【守口边界】" in kp_h.messages[0]["content"]
+
+        # Silent background turn (suppress_stream=True, e.g. prequel or handout audit) must emit prequel_tool
+        # and NEVER leak a sticky focus event that locks the frontend composer.
+        events.clear()
+        await engine.send_prompt(kp_h, "静默补录资料检查", suppress_stream=True)
+        assert ("prequel_tool", {"toolName": "update_campaign_meta"}) in events
+        assert not any(t == "focus" for t, _ in events)
 
         # Verify /compact resets history cleanly
         comp = await engine.send_prompt(kp_h, "/compact", suppress_stream=True)

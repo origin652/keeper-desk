@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff, Wifi } from 'lucide-react'
+import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff, Wifi, Monitor } from 'lucide-react'
 import { api, type AcpAuthStatus, type AcpQuotaResponse, type RuntimeConfigPayload } from '../services/api'
 import { isDesktopCapableRuntime, relayTransport } from '../services/relayTransport'
 import { formatResetCountdown, quotaTone } from '../utils/quotaFormat'
@@ -48,10 +48,19 @@ export function AcpAuthModal({
   onUpdateConfig,
   onSaveRuntime,
 }: AcpAuthModalProps) {
-  const [engineMode, setEngineMode] = useState<'acp' | 'openai_api'>('acp')
+  const [engineMode, setEngineMode] = useState<'acp' | 'openai_api' | 'remote_host'>('acp')
   const [acpTarget, setAcpTarget] = useState<'windows' | 'wsl' | 'native'>('windows')
   const [wslDistro, setWslDistro] = useState('Ubuntu-24.04')
   const [proxyUrl, setProxyUrl] = useState('http://127.0.0.1:7897')
+
+  // Desktop remote host quick-connect state
+  const [remotePairingInput, setRemotePairingInput] = useState('')
+  const [remoteConnecting, setRemoteConnecting] = useState(false)
+  const [remoteErr, setRemoteErr] = useState('')
+  const [localSyncReady, setLocalSyncReady] = useState(false)
+  const isDesktopCapable = isDesktopCapableRuntime()
+  const isRemoteClient = relayTransport.isRemoteMode()
+  const remoteHostInfo = relayTransport.getStatus()
 
   // Minimal 5 fields for OpenAI-compatible API key mode
   const [apiBaseUrl, setApiBaseUrl] = useState('')
@@ -78,11 +87,47 @@ export function AcpAuthModal({
       if (status.apiMaxOutput) setApiMaxOutput(String(status.apiMaxOutput))
       setApiKey('')
       setProbeMsg(null)
+      setRemoteErr('')
       if (status.engineMode === 'openai_api' && status.availableModels?.length) {
         setProbedModels(status.availableModels.map((m) => m.modelId))
       }
     }
-  }, [open, status])
+    if (open && isDesktopCapable && !isRemoteClient) {
+      void api
+        .getSyncStatus()
+        .then((s) => setLocalSyncReady(Boolean(s?.config?.configured)))
+        .catch(() => setLocalSyncReady(false))
+    }
+  }, [open, status, isDesktopCapable, isRemoteClient])
+
+  const handleDesktopRemoteConnect = async (useLocalPairing: boolean) => {
+    setRemoteErr('')
+    setRemoteConnecting(true)
+    try {
+      // Turn off local host relay if enabled so this PC never competes with the remote host
+      try {
+        const rs = await api.getRelayStatus()
+        if (rs?.enabled) {
+          await api.setRelayEnabled(false)
+        }
+      } catch {
+        // best effort
+      }
+      if (useLocalPairing) {
+        const res = await api.getSyncPairingCode()
+        await relayTransport.enterDesktopRemoteMode({ pairingCode: res.pairingCode })
+      } else {
+        const code = remotePairingInput.trim()
+        if (!code) {
+          throw new Error('请先粘贴远端主机的 KDSYNC1:... 配对凭证')
+        }
+        await relayTransport.enterDesktopRemoteMode({ pairingCode: code })
+      }
+    } catch (err) {
+      setRemoteErr(err instanceof Error ? err.message : String(err))
+      setRemoteConnecting(false)
+    }
+  }
 
   if (!open) return null
 
@@ -114,6 +159,7 @@ export function AcpAuthModal({
     proxyUrl !== (status?.proxyUrl ?? '')
 
   const handleApplyRuntime = async () => {
+    if (engineMode === 'remote_host') return
     setApplyingRuntime(true)
     setProbeMsg(null)
     try {
@@ -190,7 +236,7 @@ export function AcpAuthModal({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
+              gridTemplateColumns: isDesktopCapable ? '1fr 1fr 1fr' : '1fr 1fr',
               gap: 6,
               padding: 4,
               borderRadius: 'var(--radius-sm)',
@@ -240,11 +286,143 @@ export function AcpAuthModal({
               }}
             >
               <KeyRound size={13} />
-              自定义 API（OpenAI）
+              自定义 API
             </button>
+            {isDesktopCapable && (
+              <button
+                type="button"
+                onClick={() => setEngineMode('remote_host')}
+                style={{
+                  padding: '7px 10px',
+                  borderRadius: 'calc(var(--radius-sm) - 2px)',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: 12.5,
+                  fontWeight: engineMode === 'remote_host' ? 600 : 500,
+                  background: engineMode === 'remote_host' ? 'var(--bg-surface)' : 'transparent',
+                  color:
+                    engineMode === 'remote_host'
+                      ? 'var(--text-primary)'
+                      : isRemoteClient
+                        ? 'var(--ok)'
+                        : 'var(--text-muted)',
+                  boxShadow: engineMode === 'remote_host' ? 'var(--shadow-sm)' : 'none',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                }}
+              >
+                <Wifi size={13} />
+                {isRemoteClient ? '远端主机 · 已连' : '远端主机'}
+              </button>
+            )}
           </div>
 
+          {engineMode === 'remote_host' && isDesktopCapable && (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                padding: '12px 14px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--bg-canvas)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              {isRemoteClient ? (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>当前正处于桌面端远程客户端模式</strong>
+                    <span style={{ fontSize: 12, color: remoteHostInfo.hostOnline ? 'var(--ok)' : 'var(--warn)', fontWeight: 600 }}>
+                      {remoteHostInfo.hostOnline
+                        ? `● 在线 · ${remoteHostInfo.hostDeviceName || '远端主机'}`
+                        : '● 远端离线'}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                    本窗口与手机 App 共享同一个远端内核、活跃会话与订阅额度；上方「官方 ACP」和「自定义 API」页签可直接管理远端主机的引擎设置。
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={() => relayTransport.exitDesktopRemoteMode()}
+                    >
+                      <Monitor size={13} />
+                      切回本机桌面模式
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      onClick={() => {
+                        if (window.confirm('要断开当前远端主机并重新输入配对码吗？')) {
+                          relayTransport.disconnectAndClear()
+                          onClose()
+                        }
+                      }}
+                    >
+                      更换远端主机
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>直连云端 Linux / 远端主机</strong>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>无需本机安装 agy</span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                    通过 Cloudflare 端到端加密中继直连已在云主机 / NAS 运行的 Linux 无头内核，与手机共享同一个热会话、订阅额度与存档，随时可一键切回本机。
+                  </p>
+                  {localSyncReady && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      disabled={remoteConnecting}
+                      onClick={() => void handleDesktopRemoteConnect(true)}
+                      style={{ alignSelf: 'flex-start' }}
+                    >
+                      <Wifi size={13} />
+                      {remoteConnecting ? '正在验证并切换…' : '使用本机云同步配对凭证一键直连'}
+                    </button>
+                  )}
+                  <div className="form-field" style={{ margin: 0 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      {localSyncReady ? '或粘贴其他主机的配对凭证（KDSYNC1:...）' : '粘贴远端主机配对凭证（KDSYNC1:...）'}
+                    </label>
+                    <textarea
+                      className="field-input"
+                      rows={2}
+                      placeholder="粘贴 KDSYNC1:... 开头的配对码（在 Linux 端运行 keeper-server --init-pairing 获取）"
+                      value={remotePairingInput}
+                      onChange={(e) => setRemotePairingInput(e.target.value)}
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: 12, resize: 'vertical' }}
+                    />
+                  </div>
+                  {remoteErr && (
+                    <div style={{ fontSize: 12, color: 'var(--danger)' }}>{remoteErr}</div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className={localSyncReady ? 'btn-ghost btn-sm' : 'btn-primary btn-sm'}
+                      disabled={remoteConnecting || !remotePairingInput.trim()}
+                      onClick={() => void handleDesktopRemoteConnect(false)}
+                    >
+                      <Wifi size={13} />
+                      {remoteConnecting ? '正在验证连接…' : '使用配对码连接远端主机'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Live Status Card */}
+          {engineMode !== 'remote_host' && (
+          <>
           <div
             style={{
               padding: '10px 12px',
@@ -667,38 +845,10 @@ export function AcpAuthModal({
               </div>
             </>
           )}
-
-          {isDesktopCapableRuntime() && !relayTransport.isRemoteMode() && (
-            <div
-              style={{
-                borderTop: '1px solid var(--border-subtle)',
-                paddingTop: 10,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                <strong style={{ color: 'var(--text-primary)' }}>已有远端 Linux 主机？</strong>
-                <div>无需在本机安装 agy，可直接切为远程客户端粘贴配对码直连。</div>
-              </div>
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={() => {
-                  void relayTransport.enterDesktopRemoteMode({
-                    clearExisting: !relayTransport.isConfigured(),
-                  })
-                }}
-              >
-                <Wifi size={13} />
-                直连远端主机
-              </button>
-            </div>
+          </>
           )}
 
+          {engineMode !== 'remote_host' && (
           <div
             style={{
               borderTop: '1px solid var(--border-subtle)',
@@ -720,6 +870,7 @@ export function AcpAuthModal({
               <span>显示内置演示存档与离线界面触发器</span>
             </label>
           </div>
+          )}
 
           <div className="modal-actions-row">
             {engineMode === 'acp' && (

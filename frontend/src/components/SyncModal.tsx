@@ -796,6 +796,54 @@ export function SyncModal({
                     </div>
                   </div>
 
+                  {isDesktopCapable && (
+                    <div className="sync-relay-box" style={{ marginTop: 10 }}>
+                      <div className="sync-relay-head">
+                        <div className="sync-relay-title">
+                          <Monitor size={15} />
+                          <strong>连接远程主机（桌面端远程客户端模式）</strong>
+                        </div>
+                        <span className="sync-relay-badge offline">本机模式</span>
+                      </div>
+                      <p className="sync-relay-desc">
+                        将本桌面端一键切为远程客户端，直连云主机 / NAS 上的 Linux 无头内核，与手机共享同一热会话与额度，随时可一键切回本机。
+                      </p>
+                      <div className="sync-actions-row">
+                        {syncStatus?.config.configured ? (
+                          <>
+                            <button
+                              type="button"
+                              className="sync-primary-btn"
+                              disabled={desktopRemoteBusy}
+                              onClick={() => void handleEnterDesktopRemote(true)}
+                            >
+                              <Wifi size={13} />
+                              {desktopRemoteBusy ? '正在验证并切换…' : '使用当前配对凭证直连远程主机'}
+                            </button>
+                            <button
+                              type="button"
+                              className="sync-secondary-btn"
+                              disabled={desktopRemoteBusy}
+                              onClick={() => void handleEnterDesktopRemote(false)}
+                            >
+                              输入其他主机配对码
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="sync-primary-btn"
+                            disabled={desktopRemoteBusy}
+                            onClick={() => void handleEnterDesktopRemote(false)}
+                          >
+                            <Wifi size={13} />
+                            {desktopRemoteBusy ? '切换中…' : '切换为远程客户端（输入配对码）'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="sync-divider" />
                 </>
               )}

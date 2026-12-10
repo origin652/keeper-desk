@@ -1103,19 +1103,49 @@ def _commit_bid_winner_state(campaign_id: str, db: Any, winner: dict[str, Any], 
     }
 
 
+def _is_ooc_player_message(text: str) -> bool:
+    """Detect parenthesized/bracketed OOC notes (e.g. `（kp先别继续…）`, `(OOC: ...)`)."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if (s.startswith("（") and s.endswith("）")) or (s.startswith("(") and s.endswith(")")):
+        return True
+    low = s.lower()
+    return any(low.startswith(p) for p in ("ooc", "（ooc", "(ooc", "[ooc", "【ooc"))
+
+
 async def _run_post_kp_reaction_beats(
     campaign_id: str,
     main_text: str,
     player_turns: int,
 ) -> None:
-    """Post-KP bounded reaction beats (max 2 beats: Beat 1 immediate bid on eligible silent NPCs, Beat 2 high-tension mini-exchange)."""
+    """Post-KP bounded reaction beats (max 2 beats in ACP; max 1 beat in API mode).
+    Skipped on OOC player notes or right after Act 1 opens before the player acts."""
     db = campaign_mgr.get_db(campaign_id)
     if db.get_meta().get("status") != "active":
         return
     bout_now = db.get_kv("madness_bout", None)
     if bout_now and bout_now.get("active"):
         return
-    if any(e.get("type") == "dice_card" and e.get("status") == "pending" for e in db.list_stream_entries()):
+    stream_entries = db.list_stream_entries()
+    if any(e.get("type") == "dice_card" and e.get("status") == "pending" for e in stream_entries):
+        return
+
+    # Guard 1: never auto-advance the scene with proactive NPC beats right after an OOC pause/correction
+    last_player_idx = -1
+    last_player_text = ""
+    last_act_idx = -1
+    for idx, ent in enumerate(stream_entries):
+        et = ent.get("type")
+        if et == "player_action":
+            last_player_idx = idx
+            last_player_text = str(ent.get("content") or "")
+        elif et == "act_divider":
+            last_act_idx = idx
+    if last_player_idx >= 0 and _is_ooc_player_message(last_player_text):
+        return
+    # Guard 2: right after opening an Act (before player has acted in that Act), give the player breathing room
+    if last_act_idx >= 0 and last_player_idx < last_act_idx:
         return
 
     confirmed = db.list_confirmed_in_scene_npcs()
@@ -1163,7 +1193,9 @@ async def _run_post_kp_reaction_beats(
     if res1.get("cancelled"):
         return
 
-    # Beat 2 (Hard Cap = 2): High-tension mini-exchange only if another confirmed in-scene NPC hits urgency >= 4 or ACT
+    # Beat 2 (Hard Cap = 2 in ACP; capped at 1 beat in custom OpenAI API mode to avoid rapid NPC piling)
+    if getattr(acp_mgr, "engine_mode", "acp") == "openai_api":
+        return
     if db.get_meta().get("status") != "active":
         return
     bout_after = db.get_kv("madness_bout", None)

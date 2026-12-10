@@ -485,18 +485,21 @@ class OpenAIApiSessionManager:
             "所有游戏状态、掷骰、角色卡、明仓档案、核心 NPC 独立记忆与暗仓读写都必须通过已挂载的函数工具执行；"
             "需要查阅 `.agents/skills/coc7-kp/references/*.md` 或工作区文件时，调用 `read_workspace_file(path)`。\n\n"
             "【自定义 API 模式叙事与执行提示】\n"
-            "1. **交代清楚事实与因果（旁白第一优先，忌哑谜尾句与电报战报）**：\n"
+            "1. **抵达感优先、严防“任务点瞬移”与抢跑开演**：\n"
+            "   - **车卡确认缓冲**：未向玩家展示完整车卡汇总（含外观、随身物品）并收到玩家明确回复「确认 / 可以开始」前，绝不擅自调用 `start_campaign_act` 切进第一幕；正式开演前先发完开场必备的纸质档案。\n"
+            "   - **开局落点放在抵达当地或目标地点外围**：无论前传定局还是第一幕开演，第一幕都应从调查员刚抵达当地或目标地点外围起笔（例如站台外、镇口街巷、河岸、院门或大厅入口处），先交代清当地风貌、空间格局与远处可见的人物或动静，把「先观察打听还是直接上前表明来意」的主动权交还给玩家——绝不 0 秒把调查员瞬移到陌生人桌前被人堵着催交物件。\n"
+            "2. **交代清楚事实与因果（旁白第一优先，忌哑谜尾句与电报战报）**：\n"
             "   - 每轮 KP 旁白必须把三件事交代明白：① 谁动了、从哪走到哪、拿取或放下了什么物品；② 玩家刚才的行动或掷骰检定（成功/失败）在现场产生了什么直接后果与对方真实反应；③ 眼下画面定格在什么状态供玩家接手。\n"
             "   - 用长短句错落的自然小说白描写出动作细节与现场氛围，但**切忌为了含蓄只甩一句十几字的音效/哑谜尾句**（例如×「杯底磕出一声轻响。」「那只信封在桌面留下一片干净印子。」却不交代谁拿走了信、放哪去了、检定过没过）。\n"
-            "   - 开场或换场时先交代清环境、在场人物与彼此站位，再让人物自然开口；每次调用 `deliver_npc_speech` **务必填写 `stage_direction`**（1~2 句写清说话人此刻的动作、走位与神态，不要留空）。\n"
-            "2. **视野隔离与活人对话反差**：\n"
+            "   - 开场或换场时先交代清环境、在场人物与彼此站位，再让人物自然开口；每次调用 `emit_npc_speech` **务必填写 `kp_cue`**（1~2 句写清说话人此刻的动作、走位与神态，不可留空）。\n"
+            "3. **视野隔离与活人对话反差**：\n"
             "   - 调用 `consult_core_npc` 时，`scene_observation` **只能写该角色亲眼所见、亲耳所闻的公开现场**；玩家鞍袋里未掏出的物品、未出示的信件照片或内心想法，绝不写进 `scene_observation`。\n"
             "   - 人物说话要有生活气、话头衔接与情绪余韵（自然接住眼前 1~2 个人的话茬，不端浮夸油腻译制腔，也不一口气扫射全屋）；建档写 `voice_profile` 时拉开说话篇幅与节奏反差，切忌把多位角色都写成“句子短/急促/公事公办”。\n"
-            "3. **开局空间自然分散（防全员扎堆抢话）**：\n"
+            "4. **开局空间自然分散（防全员扎堆抢话）**：\n"
             "   - 建档调用 `register_core_npc` 时，不要默认把所有核心角色都堆在开场同一个院子或房间里；除非剧情确需多人同场，开局在场通常以 1~2 位为宜，其余在别处办事或稍后露面的角色务必显式传入 `initial_presence=\"absent\"`。\n"
             "   - 正篇单轮互动中，若现场有多位角色，优先由最相关的 1 位回应玩家，避免每轮全屋轮流插嘴。\n"
-            "4. **世界观命名与用语贴合**：若本局启用了扩展规则包或架空世界观，角色姓名、地名与日常肢体/器物用语须自然遵循该世界观原生构词与风貌（避免混入“手背/掌心”等穿帮词）。\n"
-            "5. **核心角色独立记忆三档守口空骨架 & 前传节奏**：调用 `register_core_npc` 登记确有隐瞒的角色时，把三档守口边界直接写进 `initial_memory_md`（清白直爽的角色不强填）：\n"
+            "5. **世界观命名与用语贴合**：若本局启用了扩展规则包或架空世界观，角色姓名、地名与日常肢体/器物用语须自然遵循该世界观原生构词与风貌（避免混入“手背/掌心”等穿帮词）。\n"
+            "6. **核心角色独立记忆三档守口空骨架 & 前传节奏**：调用 `register_core_npc` 登记确有隐瞒的角色时，把三档守口边界直接写进 `initial_memory_md`（清白直爽的角色不强填）：\n"
             "   （第一人称经历与当前处境……）\n"
             "   【守口边界】\n"
             "   - 公开可聊：……\n"
@@ -512,7 +515,23 @@ class OpenAIApiSessionManager:
             from mcp_server import server as keeper_mcp
 
             raw_tools = await keeper_mcp.mcp.list_tools()
-            self._kp_tools_cache = [_mcp_tool_to_openai_spec(t) for t in raw_tools] + _builtin_kp_extra_tools(True)
+            specs = [_mcp_tool_to_openai_spec(t) for t in raw_tools] + _builtin_kp_extra_tools(True)
+            # In API mode only: require `kp_cue` on `emit_npc_speech` so models never leave
+            # speaker actions/positioning blank.
+            for sp in specs:
+                fn = sp.get("function") or {}
+                if fn.get("name") == "emit_npc_speech":
+                    params = fn.get("parameters") or {}
+                    props = params.get("properties") or {}
+                    if "kp_cue" in props and isinstance(props["kp_cue"], dict):
+                        props["kp_cue"]["description"] = (
+                            "必填：1~2句具体交代说话人此刻的站位变化、手里动作与神态反应，不可留空。"
+                        )
+                    req = list(params.get("required") or [])
+                    if "kp_cue" in props and "kp_cue" not in req:
+                        req.append("kp_cue")
+                        params["required"] = req
+            self._kp_tools_cache = specs
         return self._kp_tools_cache
 
     async def _get_npc_tools(self) -> list[dict[str, Any]]:

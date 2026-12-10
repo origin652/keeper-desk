@@ -4101,9 +4101,23 @@ def test_openai_api_engine_runtime_config_and_tool_loop(tmp_path: Path, monkeypa
         assert any(t == "usage_update" and p.get("used") == 640 for t, p in events)
         assert events[-1] == ("focus", {"text": None})
         assert "交代清楚事实与因果" in kp_h.messages[0]["content"]
-        assert "stage_direction" in kp_h.messages[0]["content"]
+        assert "开局落点放在抵达当地或目标地点外围" in kp_h.messages[0]["content"]
+        assert "车卡确认缓冲" in kp_h.messages[0]["content"]
+        assert "哪怕调查员是带着委托或信件来的" not in kp_h.messages[0]["content"]
+        assert "kp_cue" in kp_h.messages[0]["content"]
         assert "initial_presence" in kp_h.messages[0]["content"]
         assert "【守口边界】" in kp_h.messages[0]["content"]
+
+        # Verify API-mode schema requires `kp_cue` on `emit_npc_speech`
+        kp_tools = await engine._get_kp_tools()
+        speech_spec = next((t for t in kp_tools if (t.get("function") or {}).get("name") == "emit_npc_speech"), None)
+        assert speech_spec is not None
+        assert "kp_cue" in ((speech_spec["function"].get("parameters") or {}).get("required") or [])
+
+        # Verify OOC detector catches parenthesized pauses without catching normal IC actions
+        assert app_main._is_ooc_player_message("（kp下一轮先别继续，你忘了给我发东西了）") is True
+        assert app_main._is_ooc_player_message("(OOC: 等一下)") is True
+        assert app_main._is_ooc_player_message("「你好，请问这里是陶场吗？」") is False
 
         # Silent background turn (suppress_stream=True, e.g. prequel or handout audit) must emit prequel_tool
         # and NEVER leak a sticky focus event that locks the frontend composer.

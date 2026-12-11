@@ -148,6 +148,21 @@ class CampaignDB:
 
                 CREATE INDEX IF NOT EXISTS idx_npc_alarms_status_min
                 ON npc_alarms (status, trigger_min);
+
+                CREATE TABLE IF NOT EXISTS teammate_ooc_messages (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT UNIQUE NOT NULL,
+                    role TEXT NOT NULL,
+                    sender_id TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    avatar_tone TEXT NOT NULL DEFAULT 'teal',
+                    action_kind TEXT NOT NULL DEFAULT 'discuss',
+                    content TEXT NOT NULL,
+                    action_proposal TEXT NOT NULL DEFAULT '',
+                    attached_handout_ids_json TEXT NOT NULL DEFAULT '[]',
+                    executed INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             # Lightweight schema migrations for existing campaigns
@@ -1726,3 +1741,151 @@ class CampaignDB:
         }
         self.set_kv("map_board", updated)
         return updated
+
+    # --- Stream Sequence & Virtual Teammate OOC Helpers ---
+    def get_latest_stream_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM stream_entries").fetchone()
+            return int(row["m"]) if row else 0
+
+    def list_stream_with_seq(self) -> list[tuple[int, dict[str, Any]]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, entry_json FROM stream_entries ORDER BY seq ASC"
+            ).fetchall()
+            out: list[tuple[int, dict[str, Any]]] = []
+            for r in rows:
+                try:
+                    out.append((int(r["seq"]), json.loads(r["entry_json"])))
+                except Exception:
+                    continue
+            return out
+
+    def add_ooc_message(
+        self,
+        *,
+        role: str,
+        content: str,
+        sender_id: str = "",
+        sender_name: str = "",
+        avatar_tone: str = "teal",
+        action_kind: str = "discuss",
+        action_proposal: str = "",
+        attached_handout_ids: list[str] | None = None,
+        executed: bool = False,
+    ) -> dict[str, Any]:
+        mid = f"ooc-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        hids = [str(h) for h in (attached_handout_ids or []) if str(h).strip()]
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO teammate_ooc_messages (
+                    message_id, role, sender_id, sender_name, avatar_tone,
+                    action_kind, content, action_proposal, attached_handout_ids_json,
+                    executed, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    str(role or "user"),
+                    str(sender_id or ""),
+                    str(sender_name or ""),
+                    str(avatar_tone or "teal"),
+                    str(action_kind or "discuss"),
+                    str(content or ""),
+                    str(action_proposal or ""),
+                    json.dumps(hids, ensure_ascii=False),
+                    1 if executed else 0,
+                    now,
+                ),
+            )
+            seq = int(cur.lastrowid or 0)
+        return {
+            "id": mid,
+            "seq": seq,
+            "role": str(role or "user"),
+            "senderId": str(sender_id or ""),
+            "senderName": str(sender_name or ""),
+            "avatarTone": str(avatar_tone or "teal"),
+            "actionKind": str(action_kind or "discuss"),
+            "content": str(content or ""),
+            "actionProposal": str(action_proposal or ""),
+            "attachedHandoutIds": hids,
+            "executed": bool(executed),
+            "timestamp": time.strftime("%H:%M", time.localtime(now)),
+        }
+
+    def list_ooc_messages(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq, message_id, role, sender_id, sender_name, avatar_tone,
+                       action_kind, content, action_proposal, attached_handout_ids_json,
+                       executed, created_at
+                FROM teammate_ooc_messages
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            try:
+                hids = json.loads(r["attached_handout_ids_json"] or "[]")
+            except Exception:
+                hids = []
+            out.append(
+                {
+                    "id": str(r["message_id"]),
+                    "seq": int(r["seq"]),
+                    "role": str(r["role"]),
+                    "senderId": str(r["sender_id"] or ""),
+                    "senderName": str(r["sender_name"] or ""),
+                    "avatarTone": str(r["avatar_tone"] or "teal"),
+                    "actionKind": str(r["action_kind"] or "discuss"),
+                    "content": str(r["content"] or ""),
+                    "actionProposal": str(r["action_proposal"] or ""),
+                    "attachedHandoutIds": hids if isinstance(hids, list) else [],
+                    "executed": bool(r["executed"]),
+                    "timestamp": time.strftime("%H:%M", time.localtime(float(r["created_at"] or 0))),
+                }
+            )
+        return out
+
+    def mark_ooc_executed(self, message_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE teammate_ooc_messages SET executed = 1 WHERE message_id = ?",
+                (str(message_id),),
+            )
+            r = conn.execute(
+                """
+                SELECT seq, message_id, role, sender_id, sender_name, avatar_tone,
+                       action_kind, content, action_proposal, attached_handout_ids_json,
+                       executed, created_at
+                FROM teammate_ooc_messages
+                WHERE message_id = ?
+                """,
+                (str(message_id),),
+            ).fetchone()
+        if not r:
+            return None
+        try:
+            hids = json.loads(r["attached_handout_ids_json"] or "[]")
+        except Exception:
+            hids = []
+        return {
+            "id": str(r["message_id"]),
+            "seq": int(r["seq"]),
+            "role": str(r["role"]),
+            "senderId": str(r["sender_id"] or ""),
+            "senderName": str(r["sender_name"] or ""),
+            "avatarTone": str(r["avatar_tone"] or "teal"),
+            "actionKind": str(r["action_kind"] or "discuss"),
+            "content": str(r["content"] or ""),
+            "actionProposal": str(r["action_proposal"] or ""),
+            "attachedHandoutIds": hids if isinstance(hids, list) else [],
+            "executed": bool(r["executed"]),
+            "timestamp": time.strftime("%H:%M", time.localtime(float(r["created_at"] or 0))),
+        }

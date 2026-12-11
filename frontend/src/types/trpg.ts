@@ -33,6 +33,9 @@ export interface PendingDiceRequest {
   attackerRoll?: number
   // For push confirm
   pushRiskWarning?: string
+  // Optional default virtual teammate actor (e.g. face-to-face negotiation)
+  defaultTeammateId?: string | null
+  defaultTeammateName?: string | null
 }
 
 export interface DiceRollRecord {
@@ -67,6 +70,36 @@ export interface TeammateErrandStep {
   note?: string
 }
 
+export type TeammateRelationship = 'ally' | 'colleague' | 'stranger'
+
+export interface TeammateMemoryNote {
+  id: string
+  time?: string
+  text: string
+}
+
+export interface TeammateRecommendation {
+  recommendedCount: number
+  minPlayers?: number | null
+  maxPlayers?: number | null
+  reason: string
+}
+
+export interface TeammateOocMessage {
+  id: string
+  seq: number
+  role: 'user' | 'teammate' | 'system'
+  senderId: string
+  senderName: string
+  avatarTone: 'amber' | 'slate' | 'teal' | 'rose' | string
+  actionKind: 'discuss' | 'directive' | 'proposal' | string
+  content: string
+  actionProposal: string
+  attachedHandoutIds: string[]
+  executed: boolean
+  timestamp: string
+}
+
 export interface VirtualTeammate {
   id: string
   name: string
@@ -78,14 +111,19 @@ export interface VirtualTeammate {
   personality: string
   specialty: string
   background: string
+  relationship?: TeammateRelationship
+  relationshipLabel?: string
+  entryHook?: string
   sourceLabel?: string
-  status: 'following' | 'dispatched' | 'incapacitated'
+  status: 'unmet' | 'following' | 'dispatched' | 'incapacitated'
   dispatchedTask?: {
     destination: string
     goal: string
     dispatchedAt: string
     expectedReturn?: string
   } | null
+  pendingDirective?: string | null
+  memoryNotes?: TeammateMemoryNote[]
   vitals: {
     hp: number
     hpMax: number
@@ -757,5 +795,6 @@ export interface CampaignSummary {
   rulesetEraId?: string
   tutorialMode?: boolean
   tutorialTrackId?: string
+  allowTeammates?: boolean
   teammateSlots?: number
 }

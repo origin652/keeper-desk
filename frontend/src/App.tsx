@@ -48,6 +48,7 @@ import {
 } from './services/relayTransport'
 import { ChatStream } from './components/ChatStream'
 import { CaseFileDrawer, type AuxTabKey } from './components/CaseFileDrawer'
+import { TeammateOocPanel } from './components/TeammateOocPanel'
 import { NewCampaignModal, type NewCampaignOptions } from './components/NewCampaignModal'
 import { RulesetManagerModal } from './components/RulesetManagerModal'
 import {
@@ -95,6 +96,9 @@ import type {
   RulesetManifest,
   StashedItem,
   StreamEntry,
+  TeammateOocMessage,
+  TeammateRecommendation,
+  TeammateRelationship,
   ThemeMode,
   UndoStatus,
   VirtualTeammate,
@@ -243,6 +247,10 @@ export function App() {
   const [directiveModalOpen, setDirectiveModalOpen] = useState(false)
   const [linkInvModalOpen, setLinkInvModalOpen] = useState(false)
   const [teammates, setTeammates] = useState<VirtualTeammate[]>([])
+  const [teammateRecommendation, setTeammateRecommendation] =
+    useState<TeammateRecommendation | null>(null)
+  const [teammateOocMessages, setTeammateOocMessages] = useState<TeammateOocMessage[]>([])
+  const [teammateOocOpen, setTeammateOocOpen] = useState(false)
   const [teammateBusy, setTeammateBusy] = useState(false)
   const chargenUploadRef = useRef<HTMLInputElement>(null)
   const [directiveDraft, setDirectiveDraft] = useState('')
@@ -542,6 +550,11 @@ export function App() {
       setLastReadyNovelId(null)
       if (snap.investigator) setInvestigator(snap.investigator)
       setTeammates(snap.teammates ?? [])
+      setTeammateRecommendation(snap.teammateRecommendation ?? null)
+      setTeammateOocMessages(snap.teammateOocMessages ?? [])
+      if (!(snap.teammates && snap.teammates.length > 0)) {
+        setTeammateOocOpen(false)
+      }
       setActiveRulesetManifest(snap.rulesetManifest ?? null)
       if (!snap.rulesetManifest?.ui?.showRulesTab && !snap.rulesetManifest?.hasKnowledgeBase) {
         setAuxTab((prev) => (prev === 'ruleset' ? 'handouts' : prev))
@@ -744,7 +757,20 @@ export function App() {
           if (inv) setInvestigator(inv)
         } else if (type === 'teammates_updated') {
           const tms = payload.teammates as VirtualTeammate[] | undefined
-          if (Array.isArray(tms)) setTeammates(tms)
+          if (Array.isArray(tms)) {
+            setTeammates(tms)
+            if (tms.length === 0) setTeammateOocOpen(false)
+          }
+        } else if (type === 'teammate_ooc_message') {
+          const msg = payload.message as TeammateOocMessage | undefined
+          if (msg && msg.id) {
+            setTeammateOocMessages((prev) =>
+              prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+            )
+          }
+        } else if (type === 'teammate_ooc_updated') {
+          const msgs = payload.messages as TeammateOocMessage[] | undefined
+          if (Array.isArray(msgs)) setTeammateOocMessages(msgs)
         } else if (type === 'madness_bout_updated') {
           setMadnessBout((payload.madnessBout as MadnessBoutState | null) ?? null)
           setMadnessSubmitting(false)
@@ -950,7 +976,9 @@ export function App() {
               )
             }
             if (snap.investigator) setInvestigator(snap.investigator)
-      setTeammates(snap.teammates ?? [])
+            setTeammates(snap.teammates ?? [])
+            setTeammateRecommendation(snap.teammateRecommendation ?? null)
+            setTeammateOocMessages(snap.teammateOocMessages ?? [])
             setHandouts(snap.handouts ?? [])
             setEntries(snap.entries ?? [])
             setNotes(snap.notes ?? [])
@@ -1035,7 +1063,9 @@ export function App() {
                 setBackendBusy(snap.busyState)
               }
               if (snap.investigator) setInvestigator(snap.investigator)
-      setTeammates(snap.teammates ?? [])
+              setTeammates(snap.teammates ?? [])
+              setTeammateRecommendation(snap.teammateRecommendation ?? null)
+              setTeammateOocMessages(snap.teammateOocMessages ?? [])
               setHandouts(snap.handouts ?? [])
               setEntries(snap.entries ?? [])
               setUndoStatus(snap.undoStatus ?? null)
@@ -1090,7 +1120,9 @@ export function App() {
               prev.map((c) => (c.id === activeCampaignId ? { ...c, ...snap.meta } : c))
             )
             if (snap.investigator) setInvestigator(snap.investigator)
-      setTeammates(snap.teammates ?? [])
+            setTeammates(snap.teammates ?? [])
+            setTeammateRecommendation(snap.teammateRecommendation ?? null)
+            setTeammateOocMessages(snap.teammateOocMessages ?? [])
             setEntries(snap.entries ?? [])
             setHandouts(snap.handouts ?? [])
             setPrequelState((prev) => ({ ...prev, running: false }))
@@ -1775,7 +1807,7 @@ export function App() {
             rulesetScenarioFile: opts.rulesetScenarioFile,
             rulesetRemoteModuleUrl: opts.rulesetRemoteModuleUrl,
             rulesetRemoteModuleTitle: opts.rulesetRemoteModuleTitle,
-            teammateSlots: opts.teammateSlots,
+            allowTeammates: opts.allowTeammates,
           }
         )
         setDownloadPrompt(null)
@@ -1788,6 +1820,9 @@ export function App() {
         setActiveRulesetManifest(chosenRs)
         setEntries([])
         setTeammates([])
+        setTeammateRecommendation(null)
+        setTeammateOocMessages([])
+        setTeammateOocOpen(false)
         setHandouts([])
         setSelectedHandoutIdsForSend([])
         setNotes([])
@@ -1938,11 +1973,14 @@ export function App() {
     }
   }
 
-  const handleAutoGenerateTeammate = async () => {
+  const handleAutoGenerateTeammate = async (opts?: {
+    relationship?: TeammateRelationship
+    entryHook?: string
+  }) => {
     if (!isLiveCampaign || !activeCampaignId) return
     setTeammateBusy(true)
     try {
-      const res = await api.autoGenerateTeammate(activeCampaignId)
+      const res = await api.autoGenerateTeammate(activeCampaignId, opts)
       setTeammates(res.teammates)
       showToast(`已互补生成搭档：${res.teammate.name}（${res.teammate.occupation}）`)
     } catch (err) {
@@ -1952,11 +1990,14 @@ export function App() {
     }
   }
 
-  const handleLinkExistingTeammate = async (sourceCampaignId: string) => {
+  const handleLinkExistingTeammate = async (
+    sourceCampaignId: string,
+    opts?: { relationship?: TeammateRelationship; entryHook?: string }
+  ) => {
     if (!isLiveCampaign || !activeCampaignId) return
     setTeammateBusy(true)
     try {
-      const res = await api.linkExistingTeammate(activeCampaignId, sourceCampaignId)
+      const res = await api.linkExistingTeammate(activeCampaignId, sourceCampaignId, opts)
       setTeammates(res.teammates)
       showToast(`已邀请老卡客串搭档：${res.teammate.name}`)
     } catch (err) {
@@ -1966,15 +2007,35 @@ export function App() {
     }
   }
 
-  const handleImportExcelTeammate = async (file: File) => {
+  const handleImportExcelTeammate = async (
+    file: File,
+    opts?: { relationship?: TeammateRelationship; entryHook?: string }
+  ) => {
     if (!isLiveCampaign || !activeCampaignId) return
     setTeammateBusy(true)
     try {
-      const res = await api.importExcelTeammate(activeCampaignId, file)
+      const res = await api.importExcelTeammate(activeCampaignId, file, opts)
       setTeammates(res.teammates)
       showToast(`已导入搭档车卡：${res.teammate.name}`)
     } catch (err) {
       showToast(`导入搭档车卡失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handleUpdateTeammate = async (
+    teammateId: string,
+    patch: Parameters<typeof api.updateTeammate>[2]
+  ) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.updateTeammate(activeCampaignId, teammateId, patch)
+      setTeammates(res.teammates)
+      showToast(`已保存搭档「${res.teammate.name}」的修改`)
+    } catch (err) {
+      showToast(`保存搭档修改失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setTeammateBusy(false)
     }
@@ -1986,6 +2047,7 @@ export function App() {
     try {
       const res = await api.deleteTeammate(activeCampaignId, teammateId)
       setTeammates(res.teammates)
+      if (res.teammates.length === 0) setTeammateOocOpen(false)
       showToast('已移除该虚拟队友')
     } catch (err) {
       showToast(`移除搭档失败：${err instanceof Error ? err.message : String(err)}`)
@@ -1994,19 +2056,48 @@ export function App() {
     }
   }
 
+  const handleOocDiscuss = async (payload: {
+    message: string
+    targetTeammateId: string
+    attachedHandoutIds: string[]
+  }) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    const res = await api.oocDiscussTeammates(activeCampaignId, payload)
+    if (Array.isArray(res.messages)) {
+      setTeammateOocMessages(res.messages)
+    }
+  }
+
+  const handleOocDirective = async (payload: {
+    teammateId: string
+    instruction: string
+    immediate: boolean
+    oocMessageId?: string
+    attachedHandoutIds?: string[]
+  }) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    const res = await api.oocDirectiveTeammate(activeCampaignId, payload)
+    if (Array.isArray(res.teammates)) {
+      setTeammates(res.teammates)
+    }
+    if (Array.isArray(res.messages)) {
+      setTeammateOocMessages(res.messages)
+    }
+    if (payload.immediate) {
+      showToast('已拍板交由队友出面执行，KP 正在演出现场…')
+    } else {
+      showToast('已记下战术指挥，将在你的下一回合自动带入（0 Token）')
+    }
+  }
+
   const handleAskTeammate = async (teammateId: string, question = '') => {
     if (!isLiveCampaign || !activeCampaignId) return
-    setTeammateBusy(true)
-    try {
-      const res = await api.askTeammateAdvice(activeCampaignId, teammateId, question)
-      setEntries((prev) =>
-        prev.some((e) => e.id === res.entry.id) ? prev : [...prev, res.entry]
-      )
-    } catch (err) {
-      showToast(`询问搭档失败：${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      setTeammateBusy(false)
-    }
+    setTeammateOocOpen(true)
+    await handleOocDiscuss({
+      message: question,
+      targetTeammateId: teammateId,
+      attachedHandoutIds: [],
+    })
   }
 
   const handlePrefillDispatchTeammate = (teammateName: string) => {
@@ -3467,24 +3558,25 @@ export function App() {
                       <Minimize2 size={11} />
                       {compacting ? '整理中…' : '整理记忆'}
                     </button>
-                    {activeCampaign.status === 'active' &&
-                      teammates.some((t) => t.status === 'following') && (
-                        <button
-                          type="button"
-                          className="context-compact-btn"
-                          disabled={teammateBusy}
-                          onClick={() => {
-                            const first = teammates.find((t) => t.status === 'following')
-                            if (first) void handleAskTeammate(first.id, '')
-                          }}
-                          title="按需用极轻模型让同行搭档基于已知公开线索给 2~4 句盲推意见（绝不剧透）"
-                        >
-                          <Users size={11} />
-                          {teammateBusy
-                            ? '搭档思考中…'
-                            : `问搭档（${teammates.find((t) => t.status === 'following')?.name ?? ''}）`}
-                        </button>
-                      )}
+                    {teammates.length > 0 && (
+                      <button
+                        type="button"
+                        className="context-compact-btn"
+                        onClick={() => setTeammateOocOpen((v) => !v)}
+                        title="打开队友 OOC 桌下讨论与指挥栏（盲态记忆，商量不消耗 KP 上下文）"
+                        style={
+                          teammateOocOpen
+                            ? {
+                                borderColor: 'var(--accent)',
+                                color: 'var(--accent)',
+                              }
+                            : undefined
+                        }
+                      >
+                        <Users size={11} />
+                        队友 OOC（{teammates.length}）
+                      </button>
+                    )}
                     {activeQuotaGroup && activeQuotaGroup.buckets.length > 0 && (
                       <button
                         type="button"
@@ -3630,7 +3722,9 @@ export function App() {
         mapLoading={mapLoading}
         investigator={investigator}
         teammates={teammates}
+        allowTeammates={Boolean(activeCampaign.allowTeammates || (activeCampaign.teammateSlots ?? 0) > 0)}
         teammateSlots={activeCampaign.teammateSlots ?? 0}
+        teammateRecommendation={teammateRecommendation}
         teammateBusy={teammateBusy}
         availableGuestCampaigns={campaigns.filter(
           (c) =>
@@ -3642,8 +3736,13 @@ export function App() {
         onAutoGenerateTeammate={handleAutoGenerateTeammate}
         onLinkExistingTeammate={handleLinkExistingTeammate}
         onImportExcelTeammate={handleImportExcelTeammate}
+        onUpdateTeammate={handleUpdateTeammate}
         onDeleteTeammate={handleDeleteTeammate}
         onAskTeammate={handleAskTeammate}
+        onOpenTeammateOoc={() => {
+          setAuxOpen(false)
+          setTeammateOocOpen(true)
+        }}
         onPrefillDispatchTeammate={handlePrefillDispatchTeammate}
         onClose={() => setAuxOpen(false)}
         onTabChange={setAuxTab}
@@ -3728,6 +3827,19 @@ export function App() {
         }}
         onOpenModularComposer={() => setComposerModalOpen(true)}
       />
+
+      {teammates.length > 0 && (
+        <TeammateOocPanel
+          open={teammateOocOpen}
+          teammates={teammates}
+          messages={teammateOocMessages}
+          handouts={handouts}
+          campaignBusy={Boolean(focusStatus) || Boolean(streamingKp) || Boolean(backendBusy?.busy)}
+          onClose={() => setTeammateOocOpen(false)}
+          onDiscuss={handleOocDiscuss}
+          onDirective={handleOocDirective}
+        />
+      )}
 
       <SelectionNotePopover onAddNote={handleAddHighlightNote} />
 

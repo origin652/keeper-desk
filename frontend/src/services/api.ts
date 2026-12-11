@@ -13,6 +13,9 @@ import type {
   StashedItem,
   StreamEntry,
   UndoStatus,
+  TeammateOocMessage,
+  TeammateRecommendation,
+  TeammateRelationship,
   VirtualTeammate,
 } from '../types/trpg'
 
@@ -101,6 +104,8 @@ export interface CampaignSnapshot {
   meta: CampaignSummary
   investigator: InvestigatorSheet
   teammates?: VirtualTeammate[]
+  teammateRecommendation?: TeammateRecommendation | null
+  teammateOocMessages?: TeammateOocMessage[]
   handouts: HandoutItem[]
   entries: StreamEntry[]
   notes?: PlayerNote[]
@@ -405,6 +410,7 @@ export const api = {
       rulesetScenarioFile?: string
       rulesetRemoteModuleUrl?: string
       rulesetRemoteModuleTitle?: string
+      allowTeammates?: boolean
       teammateSlots?: number
     }
   ) =>
@@ -432,6 +438,7 @@ export const api = {
         rulesetScenarioFile: rulesetOpts?.rulesetScenarioFile ?? '',
         rulesetRemoteModuleUrl: rulesetOpts?.rulesetRemoteModuleUrl ?? '',
         rulesetRemoteModuleTitle: rulesetOpts?.rulesetRemoteModuleTitle ?? '',
+        allowTeammates: rulesetOpts?.allowTeammates ?? (rulesetOpts?.teammateSlots ?? 0) > 0,
         teammateSlots: rulesetOpts?.teammateSlots ?? 0,
       }),
     }),
@@ -974,24 +981,47 @@ export const api = {
   },
 
   // --- Virtual Teammate APIs ---
-  autoGenerateTeammate: (campaignId: string) =>
+  autoGenerateTeammate: (
+    campaignId: string,
+    opts?: { relationship?: TeammateRelationship; entryHook?: string }
+  ) =>
     apiJson<{ teammate: VirtualTeammate; teammates: VirtualTeammate[] }>(
       `/api/campaigns/${campaignId}/teammates/auto-generate`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          relationship: opts?.relationship ?? 'ally',
+          entryHook: opts?.entryHook ?? '',
+        }),
+      }
     ),
 
-  linkExistingTeammate: (campaignId: string, sourceCampaignId: string) =>
+  linkExistingTeammate: (
+    campaignId: string,
+    sourceCampaignId: string,
+    opts?: { relationship?: TeammateRelationship; entryHook?: string }
+  ) =>
     apiJson<{ teammate: VirtualTeammate; teammates: VirtualTeammate[] }>(
       `/api/campaigns/${campaignId}/teammates/link-existing`,
       {
         method: 'POST',
-        body: JSON.stringify({ sourceCampaignId }),
+        body: JSON.stringify({
+          sourceCampaignId,
+          relationship: opts?.relationship ?? 'ally',
+          entryHook: opts?.entryHook ?? '',
+        }),
       }
     ),
 
-  importExcelTeammate: async (campaignId: string, file: File) => {
+  importExcelTeammate: async (
+    campaignId: string,
+    file: File,
+    opts?: { relationship?: TeammateRelationship; entryHook?: string }
+  ) => {
     const fd = new FormData()
     fd.append('file', file)
+    if (opts?.relationship) fd.append('relationship', opts.relationship)
+    if (opts?.entryHook) fd.append('entryHook', opts.entryHook)
     const res = await apiFetch(`/api/campaigns/${campaignId}/teammates/import-excel`, {
       method: 'POST',
       body: fd,
@@ -1009,14 +1039,88 @@ export const api = {
     return (await res.json()) as { teammate: VirtualTeammate; teammates: VirtualTeammate[] }
   },
 
+  updateTeammate: (
+    campaignId: string,
+    teammateId: string,
+    patch: Partial<{
+      name: string
+      occupation: string
+      age: number
+      personality: string
+      specialty: string
+      background: string
+      relationship: TeammateRelationship
+      entryHook: string
+      rulesetIdentity: Record<string, string>
+      gear: string[]
+      skills: Array<{ name: string; value: number }>
+      notes: string
+    }>
+  ) =>
+    apiJson<{ teammate: VirtualTeammate; teammates: VirtualTeammate[] }>(
+      `/api/campaigns/${campaignId}/teammates/${teammateId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
   deleteTeammate: (campaignId: string, teammateId: string) =>
     apiJson<{ deleted: boolean; teammates: VirtualTeammate[] }>(
       `/api/campaigns/${campaignId}/teammates/${teammateId}`,
       { method: 'DELETE' }
     ),
 
+  oocDiscussTeammates: (
+    campaignId: string,
+    payload: {
+      message: string
+      targetTeammateId?: string
+      attachedHandoutIds?: string[]
+    }
+  ) =>
+    apiJson<{
+      userMessage: TeammateOocMessage
+      replies: TeammateOocMessage[]
+      messages: TeammateOocMessage[]
+    }>(`/api/campaigns/${campaignId}/teammates/ooc/discuss`, {
+      method: 'POST',
+      body: JSON.stringify({
+        message: payload.message,
+        targetTeammateId: payload.targetTeammateId ?? 'all',
+        attachedHandoutIds: payload.attachedHandoutIds ?? [],
+      }),
+    }),
+
+  oocDirectiveTeammate: (
+    campaignId: string,
+    payload: {
+      teammateId: string
+      instruction: string
+      immediate: boolean
+      oocMessageId?: string
+      attachedHandoutIds?: string[]
+    }
+  ) =>
+    apiJson<{
+      executed?: boolean
+      queued?: boolean
+      teammate?: VirtualTeammate
+      teammates?: VirtualTeammate[]
+      messages?: TeammateOocMessage[]
+    }>(`/api/campaigns/${campaignId}/teammates/ooc/directive`, {
+      method: 'POST',
+      body: JSON.stringify({
+        teammateId: payload.teammateId,
+        instruction: payload.instruction,
+        immediate: payload.immediate,
+        oocMessageId: payload.oocMessageId ?? '',
+        attachedHandoutIds: payload.attachedHandoutIds ?? [],
+      }),
+    }),
+
   askTeammateAdvice: (campaignId: string, teammateId: string, question = '') =>
-    apiJson<{ entry: StreamEntry }>(
+    apiJson<{ entry: TeammateOocMessage; replies?: TeammateOocMessage[] }>(
       `/api/campaigns/${campaignId}/teammates/${teammateId}/ask`,
       {
         method: 'POST',

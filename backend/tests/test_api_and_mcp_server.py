@@ -4613,10 +4613,262 @@ def test_virtual_teammate_full_lifecycle_coop_roll_errand_and_blind_ask(tmp_path
         json={"question": "你怎么看灯塔里的怪味？"},
     )
     assert r_ask.status_code == 200, r_ask.text
-    assert r_ask.json()["entry"]["type"] == "teammate_advice"
+    assert r_ask.json()["entry"]["role"] == "teammate"
     assert len(captured_blind_prompts) == 1
     assert "深潜者混血" not in captured_blind_prompts[0]
     assert "仪式祭坛" not in captured_blind_prompts[0]
+
+
+def test_virtual_teammates_v2_five_layers_ooc_stranger_and_negotiation(tmp_path: Path, monkeypatch):
+    """End-to-end verification of Virtual Teammates v2:
+    - Single allowTeammates toggle + scenario-scale recommendation from source_module.md
+    - Stranger teammate (`unmet`) + manual edit + KP negotiation (`customize_teammate` with skill-budget guard)
+    - Complete 5-layer blind memory + investigator_notes.md + 0-token local clue recall + perspective boundaries
+    - Dedicated OOC discuss -> actionProposal -> one-click execute handoff to KP + default_teammate_id dice card
+    """
+    import json
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(
+        preference="多人医院调查团",
+        allow_teammates=True,
+        source_module_text="# 病房谜案\n游戏人数：2～4人\n简介：多人医学与交涉调查。",
+    )
+    cid = meta["id"]
+    cdir = cm.campaign_dir(cid)
+    db = cm.get_db(cid)
+    db.update_meta({"status": "chargen", "location": "圣心医院前台", "inGameTime": "Day 1 · 10:00"})
+    db.set_kv("truth_archive", "绝密真相：院长早已与不可名状之物签约")
+    db.set_kv("kp_memo", "暗库备忘：地下室藏着仪式祭坛")
+    # Unencountered mastermind NPC must NEVER leak to blind teammates
+    db.upsert_core_npc("npc-boss", "幕后黑手真名", "邪教大祭司", public_name="神秘黑衣人", public_role="未知人士")
+    # Encountered public NPC with sanitized public identity
+    db.upsert_core_npc("npc-nurse", "周护士长", "暗中包庇院长的共犯", public_name="周护士长", public_role="值班护士长")
+    db.set_scene_presence(present_npc_ids=["npc-nurse"])
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    kp_handoff_prompts: list[str] = []
+
+    async def _capture_kp_turn(campaign_id: str, prompt: str, **kwargs):
+        kp_handoff_prompts.append(prompt)
+        return {"entry": None}
+
+    monkeypatch.setattr(app_main, "_run_kp_turn", _capture_kp_turn)
+    client = TestClient(app_main.app)
+
+    # 1. Snapshot includes scenario-scale recommendation (2-4 players -> recommends 2)
+    snap = cm.get_campaign_snapshot(cid)
+    assert snap["meta"]["allowTeammates"] is True
+    assert snap["teammateRecommendation"] is not None
+    assert snap["teammateRecommendation"]["recommendedCount"] == 2
+
+    # 2. Generate a stranger teammate (starts `unmet`) + manual edit + KP negotiation with skill-budget guard
+    r_gen = client.post(
+        f"/api/campaigns/{cid}/teammates/auto-generate",
+        json={"relationship": "stranger", "entryHook": "同来核查医院账目的独立记者"},
+    )
+    assert r_gen.status_code == 200, r_gen.text
+    tm = r_gen.json()["teammate"]
+    assert tm["relationship"] == "stranger"
+    assert tm["status"] == "unmet"
+
+    # Manual PATCH edit during chargen (0 tokens)
+    r_patch = client.patch(
+        f"/api/campaigns/{cid}/teammates/{tm['id']}",
+        json={"name": "林记者", "occupation": "调查记者"},
+    )
+    assert r_patch.status_code == 200, r_patch.text
+    assert r_patch.json()["teammate"]["name"] == "林记者"
+
+    # KP negotiation via MCP `customize_teammate`: rejects inflating skill total, accepts budget-conserving swap
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        bad_swap = mcp_srv.customize_teammate(
+            teammate_id=tm["id"],
+            skills=[{"name": "话术", "value": 85}, {"name": "说服", "value": 85}, {"name": "医学", "value": 85}, {"name": "侦查", "value": 85}, {"name": "潜行", "value": 85}, {"name": "斗殴", "value": 85}, {"name": "心理学", "value": 85}, {"name": "图书馆使用", "value": 85}],
+        )
+        assert bad_swap["ok"] is False
+        assert "总点数" in bad_swap["error"]
+
+        ok_swap = mcp_srv.customize_teammate(
+            teammate_id=tm["id"],
+            personality="嘴快机灵但有分寸，擅长顺着对方话头套出破绽",
+            skills=[
+                {"name": "话术", "value": 70},
+                {"name": "说服", "value": 65},
+                {"name": "侦查", "value": 60},
+                {"name": "心理学", "value": 55},
+                {"name": "聆听", "value": 50},
+                {"name": "急救", "value": 35},
+            ],
+        )
+        assert ok_swap["ok"] is True
+
+    # 3. Activate campaign; add an old handout + player notes + pre-meeting solo IC scene
+    db.update_meta({"status": "active"})
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        # Chargen-only customization now locked!
+        locked_edit = mcp_srv.customize_teammate(teammate_id=tm["id"], name="禁止改名")
+        assert locked_edit["ok"] is False
+
+        # Pre-meeting solo IC event
+        db.append_stream_entry({
+            "id": "kp-pre-meet",
+            "type": "kp_narration",
+            "timestamp": "Day 1 · 09:00",
+            "content": "你独自在后门发现了一把生锈的红铜钥匙（陌生队友尚未到场）。",
+        })
+        # Old public handout (will be recalled via 0-token local keyword match!)
+        ho = mcp_srv.deliver_handout(
+            file_name="ward_916_temp.md",
+            title="916病房体温单复印件",
+            category="ledger",
+            summary="记录着 8 月 2 日夜间体温异常与签字时间差",
+            paragraphs=["8月2日 23:40 周护士长补签了 916 病房的交班记录，与药房出库单相差四十分钟。"],
+        )
+        ho_id = ho["handout_id"]
+
+    # Save player's investigator_notes.md
+    cm.save_player_notes(
+        cid,
+        [
+            {
+                "id": "note-1",
+                "source": "916病房核对",
+                "quote": "药房出库单和值班表差了四十分钟",
+                "comment": "怀疑周护士长在替人打掩护，交涉时可以拿时间差试探她",
+                "createdAt": "10:05",
+            }
+        ],
+    )
+
+    # 4. OOC discuss BEFORE meeting (`unmet`): must NOT leak solo pre-meeting scene or player notes
+    captured_ooc_prompts: list[str] = []
+
+    async def _fake_create_disp(**kwargs):
+        return object()
+
+    async def _fake_send_ooc(handle, prompt_text: str, suppress_stream: bool = True, timeout: float = 75):
+        captured_ooc_prompts.append(prompt_text)
+        return json.dumps(
+            {
+                "replies": [
+                    {
+                        "teammateId": tm["id"],
+                        "reply": "我装成给报社核对转运单的记者去跟周护士长搭茬，顺便拿那四十分钟的时间差探她口风，你看行不行？",
+                        "actionProposal": "由林记者以核对转运单为由上前套问周护士长关于916病房四十分钟时间差的解释",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    async def _fake_close_disp(handle):
+        return None
+
+    monkeypatch.setattr(app_main.acp_mgr, "create_disposable_session", _fake_create_disp)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_ooc)
+    monkeypatch.setattr(app_main.acp_mgr, "close_disposable_session", _fake_close_disp)
+
+    r_unmet = client.post(
+        f"/api/campaigns/{cid}/teammates/ooc/discuss",
+        json={"message": "待会儿怎么碰面？", "targetTeammateId": tm["id"]},
+    )
+    assert r_unmet.status_code == 200, r_unmet.text
+    assert "红铜钥匙" not in captured_ooc_prompts[0]
+    assert "打掩护" not in captured_ooc_prompts[0]
+    assert "幕后黑手真名" not in captured_ooc_prompts[0]
+    # Unmet teammate cannot produce an executable IC actionProposal
+    assert r_unmet.json()["replies"][0]["actionProposal"] == ""
+
+    # 5. Stranger meets the party -> `set_teammate_status('following')` unlocks memory layers & execution!
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        met = mcp_srv.set_teammate_status(tm["id"], "following", meet_note="在圣心医院前台碰面并交换了记者证")
+        assert met["ok"] is True
+        assert met["status"] == "following"
+
+        # Add 20 filler IC entries so early clues fall outside recent 16-entry sliding window
+        for idx in range(20):
+            db.append_stream_entry({
+                "id": f"kp-fill-{idx}",
+                "type": "kp_narration",
+                "timestamp": f"Day 1 · 10:{10 + idx:02d}",
+                "content": f"大厅里人来人往，第 {idx + 1} 批候诊病人排队挂号。",
+            })
+
+    # 6. Now ask in OOC about negotiating with 周护士长: MUST see ALL 5 layers + notes + auto-recalled handout, ZERO spoilers!
+    r_ooc = client.post(
+        f"/api/campaigns/{cid}/teammates/ooc/discuss",
+        json={"message": "我口才不行，你去跟周护士长套套916病房的话，怎么开口？", "targetTeammateId": tm["id"]},
+    )
+    assert r_ooc.status_code == 200, r_ooc.text
+    p5 = captured_ooc_prompts[-1]
+    assert "第一层：自身档案与状态" in p5
+    assert "第二层：全量公开卷宗索引" in p5
+    assert "第三层：主对话栏公开经过" in p5
+    assert "第四层：OOC 桌下频道历史记忆" in p5
+    assert "第五层：队友个人经历小本本" in p5
+    # Player notes + auto-recalled old handout + Layer-5 meeting memory + Layer-4 OOC history ALL present!
+    assert "怀疑周护士长在替人打掩护" in p5
+    assert "916病房体温单复印件" in p5
+    assert "药房出库单相差四十分钟" in p5
+    assert "交换了记者证" in p5
+    assert "待会儿怎么碰面" in p5
+    # Pre-meeting solo scene & dark-vault secrets STRICTLY excluded!
+    assert "红铜钥匙" not in p5
+    assert "不可名状之物" not in p5
+    assert "仪式祭坛" not in p5
+    assert "幕后黑手真名" not in p5
+    assert "暗中包庇院长的共犯" not in p5
+
+    reply_obj = r_ooc.json()["replies"][0]
+    assert "林记者" in reply_obj["actionProposal"]
+
+    # 7. One-click "就按这个上 →" (`immediate=True`) marks OOC executed and hands off to KP with default_teammate_id guidance
+    r_exec = client.post(
+        f"/api/campaigns/{cid}/teammates/ooc/directive",
+        json={
+            "teammateId": tm["id"],
+            "instruction": reply_obj["actionProposal"],
+            "immediate": True,
+            "oocMessageId": reply_obj["id"],
+            "attachedHandoutIds": [ho_id],
+        },
+    )
+    assert r_exec.status_code == 200, r_exec.text
+    assert r_exec.json()["executed"] is True
+    assert any(m["id"] == reply_obj["id"] and m["executed"] is True for m in r_exec.json()["messages"])
+    assert len(kp_handoff_prompts) == 1
+    assert f"default_teammate_id='{tm['id']}'" in kp_handoff_prompts[0]
+
+    # 8. KP calls `request_player_roll(..., default_teammate_id=tm['id'])` -> dice card defaults to teammate!
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        r_req = mcp_srv.request_player_roll(
+            skill_name="话术",
+            reason="林记者以核对转运单为由套问周护士长",
+            default_teammate_id=tm["id"],
+        )
+        pending = db.get_pending_roll(r_req["roll_id"])
+        assert pending is not None
+        assert pending["request"]["defaultTeammateId"] == tm["id"]
+        assert pending["request"]["defaultTeammateName"] == "林记者"
+
+    # 9. Deferred directive (`immediate=False`) queues 0-token pendingDirective on teammate
+    r_queue = client.post(
+        f"/api/campaigns/{cid}/teammates/ooc/directive",
+        json={
+            "teammateId": tm["id"],
+            "instruction": "待会儿如果院长出现，先帮我盯住他的右手袖口",
+            "immediate": False,
+        },
+    )
+    assert r_queue.status_code == 200, r_queue.text
+    assert r_queue.json()["queued"] is True
+    tms_now = db.get_kv("teammates", [])
+    assert any(t["id"] == tm["id"] and "右手袖口" in (t.get("pendingDirective") or "") for t in tms_now)
+
 
 
 

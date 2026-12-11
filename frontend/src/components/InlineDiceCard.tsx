@@ -112,13 +112,17 @@ export function InlineDiceCard({
   const [combatChoice, setCombatChoice] = useState<'dodge' | 'fight_back'>(
     initialPreview?.combatChoice ?? 'dodge'
   )
+  const followingTeammates = (teammates ?? []).filter((t) => t.status === 'following')
+  const defaultTm =
+    request.kind === 'skill' && request.defaultTeammateId
+      ? followingTeammates.find((t) => t.id === request.defaultTeammateId) ?? null
+      : null
   const [selectedTeammateId, setSelectedTeammateId] = useState<string>(
-    initialPreview?.teammateId ?? ''
+    initialPreview?.teammateId ?? defaultTm?.id ?? ''
   )
   const [assistMode, setAssistMode] = useState<'none' | 'substitute' | 'assist'>(
-    initialPreview?.assistMode ?? 'none'
+    initialPreview?.assistMode ?? (defaultTm ? 'substitute' : 'none')
   )
-  const followingTeammates = (teammates ?? []).filter((t) => t.status === 'following')
   const activeTeammate =
     followingTeammates.find((t) => t.id === selectedTeammateId) ??
     (teammates ?? []).find((t) => t.id === selectedTeammateId) ??

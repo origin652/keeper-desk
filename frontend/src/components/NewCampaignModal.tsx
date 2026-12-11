@@ -54,7 +54,7 @@ export interface NewCampaignOptions {
   rulesetScenarioFile: string
   rulesetRemoteModuleUrl: string
   rulesetRemoteModuleTitle: string
-  teammateSlots: number
+  allowTeammates: boolean
 }
 
 interface NewCampaignModalProps {
@@ -188,7 +188,7 @@ export function NewCampaignModal({
   const [kpModel, setKpModel] = useState('')
   const [kpThoughtLevel, setKpThoughtLevel] = useState('high')
   const [npcModelTier, setNpcModelTier] = useState('inherit')
-  const [teammateSlots, setTeammateSlots] = useState<0 | 1 | 2>(0)
+  const [allowTeammates, setAllowTeammates] = useState(false)
 
   const modelOptions = acpStatus?.modelOptions ?? []
   const thoughtOptions =
@@ -960,24 +960,31 @@ export function NewCampaignModal({
 
               <div className="field-group">
                 <label className="field-label">
-                  虚拟队友（多人团单人模式 · 仅开团时开启，开演后不可中途增删）
+                  同行虚拟队友（多人团单人模式 · 仅开团时开启，车卡时按剧本规模推荐人数）
                 </label>
                 <div
                   className="scope-grid"
-                  style={{ gridTemplateColumns: '1fr 1fr 1fr' }}
+                  style={{ gridTemplateColumns: '1fr 1fr' }}
                   role="radiogroup"
-                  aria-label="虚拟队友数量"
+                  aria-label="是否允许同行虚拟队友"
                 >
                   {[
-                    { value: 0 as const, label: '关闭（单人独行）', desc: '经典单人调查员体验' },
-                    { value: 1 as const, label: '1 位同行搭档', desc: '补齐短板、可代投/分头实骰/盲推' },
-                    { value: 2 as const, label: '2 位同行搭档', desc: '小队分工跑多人团更从容' },
+                    {
+                      value: false,
+                      label: '关闭（单人独行）',
+                      desc: '经典单人调查员体验，零额外提示词与界面占位',
+                    },
+                    {
+                      value: true,
+                      label: '开启（允许车卡加队友）',
+                      desc: '进车卡后按模组规模推荐 0～2 位，支持协商改卡、陌生人偶遇与 OOC 商量',
+                    },
                   ].map((opt) => (
                     <button
-                      key={opt.value}
+                      key={String(opt.value)}
                       type="button"
-                      className={`scope-option ${teammateSlots === opt.value ? 'active' : ''}`}
-                      onClick={() => setTeammateSlots(opt.value)}
+                      className={`scope-option ${allowTeammates === opt.value ? 'active' : ''}`}
+                      onClick={() => setAllowTeammates(opt.value)}
                     >
                       <strong>{opt.label}</strong>
                       <span>{opt.desc}</span>
@@ -1196,7 +1203,7 @@ export function NewCampaignModal({
                       : '',
                   rulesetRemoteModuleTitle:
                     effectiveOrigin === 'ruleset_remote' ? selectedRemoteItem?.title || '' : '',
-                  teammateSlots: isTutorial ? 0 : teammateSlots,
+                  allowTeammates: isTutorial ? false : allowTeammates,
                 })
               }}
             >

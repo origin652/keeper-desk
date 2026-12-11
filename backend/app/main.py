@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -71,11 +71,16 @@ from mcp_server.archives import (
     search_cnmods_coc_modules,
 )
 from app.teammate_helper import (
-    build_blind_teammate_advice_prompt,
+    append_teammate_memory,
+    apply_teammate_patch,
+    build_five_layer_teammate_prompt,
     build_teammate_from_sheet,
     format_teammates_for_kp_prompt,
     generate_complementary_teammate,
     lookup_teammate_skill_value,
+    normalize_relationship,
+    normalize_teammate,
+    parse_ooc_teammate_replies,
 )
 from mcp_server.excel_sheet import read_standard_excel_to_state, sync_state_to_excel
 from mcp_server.rules.coc7_dice import (
@@ -1298,22 +1303,26 @@ async def _run_kp_turn(
                 )
                 act_note = db.build_act_reminder_note(current_turns=player_turns)
                 presence_note = _build_presence_anchor_note(campaign_id, db)
-                tm_list = db.get_kv("teammates", []) or []
-                tm_block = format_teammates_for_kp_prompt(tm_list) if tm_list else ""
+                tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+                tm_block = format_teammates_for_kp_prompt(tm_list, is_chargen=False) if tm_list else ""
+                if any(t.get("pendingDirective") for t in tm_list):
+                    for t in tm_list:
+                        t["pendingDirective"] = None
+                    db.set_kv("teammates", tm_list)
                 text_out = (
                     f"{text_out}\n\n"
                     f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note, presence_note=presence_note)}"
                     + (f"\n\n{tm_block}" if tm_block else "")
                 )
             elif meta.get("status") == "chargen" and not prompt.startswith("[系统内部指令"):
-                tm_slots = int(meta.get("teammateSlots") or 0)
-                tm_list = db.get_kv("teammates", []) or []
+                tm_enabled = bool(meta.get("allowTeammates") or int(meta.get("teammateSlots") or 0) > 0)
+                tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
                 if tm_list:
-                    text_out = f"{text_out}\n\n{format_teammates_for_kp_prompt(tm_list)}"
-                elif tm_slots > 0:
+                    text_out = f"{text_out}\n\n{format_teammates_for_kp_prompt(tm_list, is_chargen=True)}"
+                elif tm_enabled:
                     text_out = (
                         f"{text_out}\n\n"
-                        f"[提示：本局已开启 {tm_slots} 位虚拟队友槽位，玩家可在右侧「角色卡」页签配置搭档，正式开演第一幕时请自然安排已配好的搭档与调查员一同入场。]"
+                        "[提示：本局已开启虚拟队友功能，玩家可在右侧「队友」页签按剧本规模添加 0～2 位互补或陌生人搭档，也可在车卡对话中与你协商修改搭档的世界观身份、性格、关系或守恒换技能（调用 `customize_teammate`）。]"
                     )
             return text_out
 
@@ -1937,7 +1946,8 @@ class CreateCampaignReq(BaseModel):
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
-    teammateSlots: int = 0  # 0 (solo) | 1 | 2 — set only at campaign creation
+    allowTeammates: bool = False     # Single toggle at creation; chargen recommends 0..2 by scenario scale
+    teammateSlots: int = 0           # Legacy backward-compatible field (0 | 1 | 2)
 
 
 class UpdateDirectiveReq(BaseModel):
@@ -3427,6 +3437,7 @@ async def create_campaign(req: CreateCampaignReq):
         tutorial_mode=tutorial_mode,
         tutorial_track_id=req.tutorialTrackId.strip() if tutorial_mode else "",
         ruleset_snapshot=rs_snapshot,
+        allow_teammates=False if tutorial_mode else bool(req.allowTeammates or int(req.teammateSlots or 0) > 0),
         teammate_slots=0 if tutorial_mode else max(0, min(2, int(req.teammateSlots or 0))),
     )
     asyncio.create_task(
@@ -4305,6 +4316,38 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     )
     if updated_entry:
         await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated_entry})
+
+    # Auto-record notable teammate substitute outcomes into Layer-5 personal memory (0 tokens)
+    if tm_id and tm_actor_name and tm_assist_mode == "substitute":
+        social_or_key = any(
+            kw in str(record["skillName"])
+            for kw in ("说服", "话术", "魅惑", "恐吓", "心理学", "急救", "医学", "精神分析", "锁匠", "潜行", "斗殴", "射击")
+        )
+        if social_or_key or outcome in ("critical", "extreme", "fumble") or luck_spent:
+            tm_list_mem = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+            changed_mem = False
+            reason_txt = str(request.get("reason") or "").strip()
+            reason_suffix = f"（{reason_txt[:40]}）" if reason_txt else ""
+            out_cn = {
+                "critical": "大成功",
+                "extreme": "极难成功",
+                "hard": "困难成功",
+                "regular": "成功",
+                "fail": "失败",
+                "fumble": "大失败",
+            }.get(outcome, outcome)
+            for t in tm_list_mem:
+                if t.get("id") == tm_id:
+                    append_teammate_memory(
+                        t,
+                        f"代为执行【{record['skillName']}】{reason_suffix}，结果：{out_cn}（{record['rolled']}/{record['skillValue']}）",
+                        in_game_time=str((db.get_meta() or {}).get("inGameTime") or ""),
+                    )
+                    changed_mem = True
+                    break
+            if changed_mem:
+                db.set_kv("teammates", tm_list_mem)
+                await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list_mem})
 
     # Send compact mechanical outcome back to KP via ACP
     if tm_id and tm_actor_name and tm_assist_mode == "substitute":
@@ -5503,29 +5546,139 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
     return {"linked": True, "fileName": safe_name, "playerEntry": player_entry}
 
 
+class AutoGenerateTeammateReq(BaseModel):
+    relationship: str = "ally"  # 'ally' | 'colleague' | 'stranger'
+    entryHook: str = ""
+
+
 class LinkTeammateReq(BaseModel):
     sourceCampaignId: str
+    relationship: str = "ally"
+    entryHook: str = ""
+
+
+class UpdateTeammateReq(BaseModel):
+    name: str | None = None
+    occupation: str | None = None
+    age: int | None = None
+    personality: str | None = None
+    specialty: str | None = None
+    background: str | None = None
+    relationship: str | None = None
+    entryHook: str | None = None
+    rulesetIdentity: dict[str, str] | None = None
+    gear: list[str] | None = None
+    skills: list[dict[str, Any]] | None = None
+    notes: str | None = None
 
 
 class AskTeammateReq(BaseModel):
     question: str = ""
 
 
+class OocDiscussReq(BaseModel):
+    message: str = ""
+    targetTeammateId: str = "all"  # specific teammate id or 'all'
+    attachedHandoutIds: list[str] = []
+
+
+class OocDirectiveReq(BaseModel):
+    teammateId: str = ""
+    instruction: str = ""
+    immediate: bool = False
+    oocMessageId: str = ""
+    attachedHandoutIds: list[str] = []
+
+
 def _require_chargen_teammate_slot(db: Any) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     meta = db.get_meta()
-    slots = int(meta.get("teammateSlots") or 0)
+    enabled = bool(meta.get("allowTeammates") or int(meta.get("teammateSlots") or 0) > 0)
+    slots = max(2, int(meta.get("teammateSlots") or 0)) if enabled else 0
     if slots <= 0:
         raise HTTPException(status_code=400, detail="本局未开启虚拟队友功能（仅可在新开一局时开启）")
     if meta.get("status") != "chargen":
         raise HTTPException(status_code=400, detail="仅可在车卡阶段配置或移除虚拟队友，正式开演后不可中途增删")
-    tm_list = list(db.get_kv("teammates", []) or [])
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
     if len(tm_list) >= slots:
         raise HTTPException(status_code=400, detail=f"本局虚拟队友槽位已满（上限 {slots} 位），请先移除已有搭档再更换")
     return meta, tm_list, slots
 
 
+def _read_investigator_notes_for_teammates(cdir: Path, db: Any) -> str:
+    """Read player's public `investigator_notes.md` (with fallback to `player_notes` KV)."""
+    notes_path = cdir / "investigator_notes.md"
+    if notes_path.exists():
+        try:
+            txt = notes_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt and "（暂无记录）" not in txt:
+                return txt
+        except Exception:
+            pass
+    raw_notes = db.get_kv("player_notes", []) or []
+    if not isinstance(raw_notes, list) or not raw_notes:
+        return ""
+    lines: list[str] = []
+    for n in raw_notes:
+        if not isinstance(n, dict):
+            continue
+        src = str(n.get("source") or "随记").strip()
+        q = str(n.get("quote") or "").strip()
+        c = str(n.get("comment") or "").strip()
+        if q or c:
+            lines.append(f"- [{src}] {q} {('｜批注：' + c) if c else ''}".strip())
+    return "\n".join(lines)
+
+
+def _collect_public_npcs_for_blind_teammates(db: Any, stream_with_seq: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Collect ONLY already-encountered public NPCs with sanitized public identities (strict zero-spoiler)."""
+    from mcp_server.server import _sanitize_public_npc_role
+
+    spoken_ids: set[str] = set()
+    spoken_names: set[str] = set()
+    for _, e in stream_with_seq:
+        if e.get("type") == "npc_speech":
+            if e.get("npcId"):
+                spoken_ids.add(str(e["npcId"]))
+            if e.get("npcName"):
+                spoken_names.add(str(e["npcName"]).strip())
+
+    cboard = db.get_kv("character_board", {}) or {}
+    board_names = {
+        str(c.get("name") or "").strip()
+        for c in (cboard.get("characters") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+
+    public_list: list[dict[str, Any]] = []
+    for npc in db.list_core_npcs_slim():
+        nid = str(npc.get("npc_id") or "")
+        pub_name = str(npc.get("public_name") or npc.get("name") or "").strip()
+        raw_name = str(npc.get("name") or "").strip()
+        pres = str(npc.get("presence") or "absent")
+        encountered = (
+            pres == "present"
+            or nid in spoken_ids
+            or pub_name in spoken_names
+            or raw_name in spoken_names
+            or pub_name in board_names
+            or raw_name in board_names
+        )
+        if not encountered or not pub_name:
+            continue
+        pub_role = str(npc.get("public_role") or "").strip() or _sanitize_public_npc_role(str(npc.get("role") or ""))
+        public_list.append(
+            {
+                "npcId": nid,
+                "publicName": pub_name,
+                "publicRole": pub_role,
+                "presence": pres,
+            }
+        )
+    return public_list
+
+
 @app.post("/api/campaigns/{campaign_id}/teammates/auto-generate")
-async def auto_generate_teammate(campaign_id: str):
+async def auto_generate_teammate(campaign_id: str, req: AutoGenerateTeammateReq | None = None):
     """Deterministically generate a skill-complementary virtual teammate during chargen (0 LLM tokens)."""
     db = campaign_mgr.get_db(campaign_id)
     meta, tm_list, _ = _require_chargen_teammate_slot(db)
@@ -5537,6 +5690,8 @@ async def auto_generate_teammate(campaign_id: str):
         tm_list,
         ruleset_manifest=manifest,
         era_hint=str(meta.get("era") or ""),
+        relationship=req.relationship if req else "ally",
+        entry_hook=req.entryHook if req else "",
     )
     tm_list.append(tm)
     db.set_kv("teammates", tm_list)
@@ -5567,6 +5722,8 @@ async def link_existing_teammate(campaign_id: str, req: LinkTeammateReq):
         src_sheet,
         source_label=f"老卡客串（《{src_title}》）",
         existing_tones=used_tones,
+        relationship=req.relationship,
+        entry_hook=req.entryHook,
     )
     tm_list.append(tm)
     db.set_kv("teammates", tm_list)
@@ -5576,7 +5733,12 @@ async def link_existing_teammate(campaign_id: str, req: LinkTeammateReq):
 
 
 @app.post("/api/campaigns/{campaign_id}/teammates/import-excel")
-async def import_excel_teammate(campaign_id: str, file: UploadFile = File(...)):
+async def import_excel_teammate(
+    campaign_id: str,
+    file: UploadFile = File(...),
+    relationship: str = Form("ally"),
+    entryHook: str = Form(""),
+):
     """Import an external `.xlsx` character sheet as a virtual teammate during chargen."""
     db = campaign_mgr.get_db(campaign_id)
     meta, tm_list, _ = _require_chargen_teammate_slot(db)
@@ -5611,12 +5773,37 @@ async def import_excel_teammate(campaign_id: str, file: UploadFile = File(...)):
         parsed,
         source_label=f"导入车卡（{Path(file.filename).name}）",
         existing_tones=used_tones,
+        relationship=relationship,
+        entry_hook=entryHook,
     )
     tm_list.append(tm)
     db.set_kv("teammates", tm_list)
     await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
     return {"teammate": tm, "teammates": tm_list}
+
+
+@app.patch("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
+async def update_teammate_profile_api(campaign_id: str, teammate_id: str, req: UpdateTeammateReq):
+    """Manual chargen-only customization for a virtual teammate (0 LLM tokens)."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    if meta.get("status") != "chargen":
+        raise HTTPException(status_code=400, detail="仅可在车卡阶段编辑虚拟队友设定，正式开演后已锁定")
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+    idx = next((i for i, t in enumerate(tm_list) if t.get("id") == teammate_id), -1)
+    if idx < 0:
+        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+    patch = req.model_dump(exclude_none=True)
+    try:
+        updated = apply_teammate_patch(tm_list[idx], patch, enforce_skill_budget=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    tm_list[idx] = updated
+    db.set_kv("teammates", tm_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"teammate": updated, "teammates": tm_list}
 
 
 @app.delete("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
@@ -5655,30 +5842,63 @@ def _pick_lightweight_model_id() -> str:
     return ""
 
 
-@app.post("/api/campaigns/{campaign_id}/teammates/{teammate_id}/ask")
-async def ask_blind_teammate_advice(campaign_id: str, teammate_id: str, req: AskTeammateReq):
-    """On-demand low-token blind reasoning from a following virtual teammate.
+@app.post("/api/campaigns/{campaign_id}/teammates/ooc/discuss")
+async def teammate_ooc_discuss(campaign_id: str, req: OocDiscussReq):
+    """Dedicated OOC blind discussion with 1 or 2 virtual teammates using the complete 5-layer memory engine.
 
-    Strictly isolated from `kp_memo` and `truth_archive` (stateless zero-MCP disposable call).
+    Strictly isolated from `kp_memo`, `truth_archive`, and dark-vault NPC secrets; never disturbs main KP session.
     """
     db = campaign_mgr.get_db(campaign_id)
     cdir = campaign_mgr.campaign_dir(campaign_id)
     meta = db.get_meta()
-    tm_list = list(db.get_kv("teammates", []) or [])
-    tm = next((t for t in tm_list if isinstance(t, dict) and t.get("id") == teammate_id), None)
-    if not tm:
-        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
-    if tm.get("status") == "dispatched":
-        raise HTTPException(status_code=400, detail=f"队友「{tm.get('name')}」当前外出执行任务中，无法当面商量")
-    if tm.get("status") == "incapacitated":
-        raise HTTPException(status_code=400, detail=f"队友「{tm.get('name')}」当前失去行动能力，无法回应")
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+    if not tm_list:
+        raise HTTPException(status_code=400, detail="当前剧本没有配置同行虚拟队友")
 
-    prompt = build_blind_teammate_advice_prompt(
-        tm,
-        meta,
-        db.list_handouts(),
-        db.list_stream_entries(),
-        question=req.question,
+    target_key = (req.targetTeammateId or "all").strip()
+    if target_key and target_key != "all":
+        targets = [t for t in tm_list if t.get("id") == target_key]
+        if not targets:
+            raise HTTPException(status_code=404, detail="未找到指定虚拟队友")
+    else:
+        targets = [t for t in tm_list if t.get("status") != "incapacitated"]
+        if not targets:
+            raise HTTPException(status_code=400, detail="所有同行队友当前均失去行动能力，无法回应")
+
+    if all(t.get("status") == "incapacitated" for t in targets):
+        raise HTTPException(status_code=400, detail="指定队友当前失去行动能力，无法回应")
+
+    user_msg_text = req.message.strip() or "结合目前卷宗、笔记和现场情况，说说你的看法或交涉/行动方案。"
+    attached_ids = [str(h).strip() for h in (req.attachedHandoutIds or []) if str(h).strip()]
+    target_names = "、".join(t["name"] for t in targets)
+    user_ooc = db.add_ooc_message(
+        role="user",
+        sender_id="player",
+        sender_name=f"问 {target_names}" if len(targets) == 1 else "全队 OOC",
+        action_kind="discuss",
+        content=user_msg_text,
+        attached_handout_ids=attached_ids,
+    )
+    await hub.broadcast(campaign_id, "teammate_ooc_message", {"message": user_ooc})
+
+    stream_with_seq = db.list_stream_with_seq()
+    handouts = db.list_handouts()
+    public_npcs = _collect_public_npcs_for_blind_teammates(db, stream_with_seq)
+    investigator_notes = _read_investigator_notes_for_teammates(cdir, db)
+    ooc_history = db.list_ooc_messages(80)
+
+    prompt = build_five_layer_teammate_prompt(
+        target_teammates=targets,
+        all_teammates=tm_list,
+        meta=meta,
+        handouts=handouts,
+        public_npcs=public_npcs,
+        stream_with_seq=stream_with_seq,
+        ooc_messages=ooc_history,
+        investigator_notes=investigator_notes,
+        user_question=user_msg_text,
+        attached_handout_ids=attached_ids,
+        mode="discuss",
     )
 
     handle = None
@@ -5689,11 +5909,11 @@ async def ask_blind_teammate_advice(campaign_id: str, teammate_id: str, req: Ask
             campaign_dir=cdir,
             model_id=light_model,
             thought_level="low",
-            role_label="keeper-desk-teammate",
+            role_label="keeper-desk-teammate-ooc",
         )
-        raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=60)
+        raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=75)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"询问搭档失败：{exc}")
+        raise HTTPException(status_code=502, detail=f"队友 OOC 回应失败：{exc}")
     finally:
         if handle is not None:
             try:
@@ -5702,24 +5922,145 @@ async def ask_blind_teammate_advice(campaign_id: str, teammate_id: str, req: Ask
                 pass
 
     cleaned = sanitize_leaked_thought_text(raw_reply).strip()
-    if not cleaned:
-        raise HTTPException(status_code=502, detail="搭档暂时没有给出回应，请稍后再试")
+    parsed = parse_ooc_teammate_replies(cleaned, targets)
+    tm_by_id = {t["id"]: t for t in tm_list}
+    reply_msgs: list[dict[str, Any]] = []
+    for item in parsed:
+        tm = tm_by_id.get(item["teammateId"]) or targets[0]
+        proposal = item.get("actionProposal") or ""
+        msg_obj = db.add_ooc_message(
+            role="teammate",
+            sender_id=tm["id"],
+            sender_name=tm["name"],
+            avatar_tone=str(tm.get("avatarTone") or "teal"),
+            action_kind="proposal" if proposal else "discuss",
+            content=item["reply"],
+            action_proposal=proposal,
+            attached_handout_ids=attached_ids,
+        )
+        reply_msgs.append(msg_obj)
+        await hub.broadcast(campaign_id, "teammate_ooc_message", {"message": msg_obj})
 
-    entry = {
-        "id": f"tmadv-{uuid.uuid4().hex[:8]}",
-        "type": "teammate_advice",
-        "timestamp": _current_time_str(campaign_id),
-        "teammateId": tm["id"],
-        "teammateName": tm["name"],
-        "teammateOccupation": tm.get("occupation", "同行搭档"),
-        "avatarTone": tm.get("avatarTone", "teal"),
-        "question": req.question.strip() or None,
-        "content": cleaned,
-    }
-    db.append_stream_entry(entry)
-    await hub.broadcast(campaign_id, "stream_entry", {"entry": entry})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.0)
-    return {"entry": entry}
+    return {"userMessage": user_ooc, "replies": reply_msgs, "messages": db.list_ooc_messages(80)}
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/ooc/directive")
+async def teammate_ooc_directive(campaign_id: str, req: OocDirectiveReq):
+    """Give a tactical directive to a teammate: either queue for next main turn (0 tokens) or hand off immediately to KP."""
+    db = campaign_mgr.get_db(campaign_id)
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+    if not tm_list:
+        raise HTTPException(status_code=400, detail="当前剧本没有配置同行虚拟队友")
+
+    tm = next((t for t in tm_list if t.get("id") == req.teammateId.strip()), None)
+    if not tm:
+        tm = next((t for t in tm_list if t.get("status") == "following"), None) or tm_list[0]
+
+    instruction = req.instruction.strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="指挥指令不能为空")
+
+    if req.immediate:
+        busy_now = _get_campaign_busy_state(campaign_id)
+        if busy_now["busy"]:
+            raise HTTPException(status_code=409, detail=busy_now["reason"] or "当前回合尚未结束，请稍候再执行。")
+        if tm.get("status") != "following":
+            status_err = (
+                f"队友「{tm['name']}」尚未在主线中会合，暂无法出面执行主线行动"
+                if tm.get("status") == "unmet"
+                else f"队友「{tm['name']}」当前状态（{tm.get('status')}）无法出面执行现场行动"
+            )
+            raise HTTPException(status_code=400, detail=status_err)
+
+        updated_ooc = db.mark_ooc_executed(req.oocMessageId.strip()) if req.oocMessageId.strip() else None
+        if not updated_ooc:
+            updated_ooc = db.add_ooc_message(
+                role="user",
+                sender_id="player",
+                sender_name=f"指挥 {tm['name']}",
+                action_kind="directive",
+                content=instruction,
+                action_proposal=instruction,
+                attached_handout_ids=req.attachedHandoutIds,
+                executed=True,
+            )
+            await hub.broadcast(campaign_id, "teammate_ooc_message", {"message": updated_ooc})
+        else:
+            await hub.broadcast(campaign_id, "teammate_ooc_updated", {"messages": db.list_ooc_messages(80)})
+
+        # Clear any queued directive on this teammate since we are executing right now
+        for t in tm_list:
+            if t.get("id") == tm["id"]:
+                t["pendingDirective"] = None
+        db.set_kv("teammates", tm_list)
+        await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+
+        # Append player-side IC action entry and dispatch to KP with explicit default_teammate_id guidance
+        attached_ids = [str(h).strip() for h in (req.attachedHandoutIds or []) if str(h).strip()]
+        handout_suffix = ""
+        if attached_ids:
+            hmap = {str(h.get("id")): h for h in db.list_handouts()}
+            hnames = [f"《{hmap[h]['title']}》" for h in attached_ids if h in hmap]
+            if hnames:
+                handout_suffix = f"\n（随身出示/引用卷宗：{'、'.join(hnames)}）"
+
+        display_text = f"【由同行队友「{tm['name']}」出面执行】{instruction}"
+        player_entry = {
+            "id": f"pl-{uuid.uuid4().hex[:8]}",
+            "type": "player_action",
+            "timestamp": _current_time_str(campaign_id),
+            "content": display_text,
+        }
+        db.append_stream_entry(player_entry)
+        await hub.broadcast(campaign_id, "stream_entry", {"entry": player_entry})
+
+        kp_handoff_prompt = (
+            f"主调查员拍板由同行虚拟队友【{tm['name']}】（id=`{tm['id']}`，职业：{tm.get('occupation', '搭档')}，"
+            f"性格：{tm.get('personality', '')}）当面出面执行以下方案：\n"
+            f"「{instruction}」{handout_suffix}\n\n"
+            f"[KP 执行提示] 请直接在主剧情中演出【{tm['name']}】走上前按其性格与上述方案开口/行动的经过。"
+            f"若此行动需要技能检定（例如交涉类的说服/话术/魅惑/恐吓，或侦查/锁匠/急救等），"
+            f"调用 `request_player_roll` 时请务必传入 `default_teammate_id='{tm['id']}'`，让骰子卡默认切到该队友及其真实技能值由玩家掷骰确认。"
+        )
+        asyncio.create_task(_run_kp_turn(campaign_id, kp_handoff_prompt))
+        sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+        return {
+            "executed": True,
+            "teammate": tm,
+            "playerEntry": player_entry,
+            "messages": db.list_ooc_messages(80),
+        }
+
+    # Deferred directive: 0 tokens now, injected automatically into KP's next turn
+    for t in tm_list:
+        if t.get("id") == tm["id"]:
+            t["pendingDirective"] = instruction[:220]
+    db.set_kv("teammates", tm_list)
+    ooc_msg = db.add_ooc_message(
+        role="user",
+        sender_id="player",
+        sender_name=f"待执行指挥 → {tm['name']}",
+        action_kind="directive",
+        content=instruction,
+        attached_handout_ids=req.attachedHandoutIds,
+        executed=False,
+    )
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    await hub.broadcast(campaign_id, "teammate_ooc_message", {"message": ooc_msg})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"queued": True, "teammate": tm, "message": ooc_msg, "teammates": tm_list}
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/{teammate_id}/ask")
+async def ask_blind_teammate_advice(campaign_id: str, teammate_id: str, req: AskTeammateReq):
+    """Legacy convenience endpoint routing directly into the 5-layer blind OOC engine."""
+    res = await teammate_ooc_discuss(
+        campaign_id,
+        OocDiscussReq(message=req.question, targetTeammateId=teammate_id),
+    )
+    first = (res.get("replies") or [{}])[0]
+    return {"entry": first, "replies": res.get("replies") or []}
 
 
 @app.get("/api/campaigns/{campaign_id}/investigator-excel")

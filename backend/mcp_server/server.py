@@ -388,6 +388,7 @@ def request_player_roll(
     push_risk_warning: str = "",
     allow_luck: bool = True,
     allow_push: bool = True,
+    default_teammate_id: str = "",
 ) -> dict[str, Any]:
     """向玩家对话流发送一张非阻塞矩形掷骰卡片（明骰）。
 
@@ -453,10 +454,28 @@ def request_player_roll(
         "combat_defense": f"近战应对 · {attacker_name}" if attacker_name else "近战应对",
         "push_confirm": f"{raw_sk} · 孤注一掷",
     }
+    default_tm_id = ""
+    default_tm_name = ""
+    if kind == "skill" and str(default_teammate_id or "").strip():
+        tm_list_roll = _db().get_kv("teammates", []) or []
+        cand_tm = next(
+            (
+                t
+                for t in tm_list_roll
+                if isinstance(t, dict)
+                and t.get("id") == str(default_teammate_id).strip()
+                and t.get("status") == "following"
+            ),
+            None,
+        )
+        if cand_tm:
+            default_tm_id = str(cand_tm["id"])
+            default_tm_name = str(cand_tm.get("name") or "")
+
     request = {
         "id": roll_id,
         "kind": kind,
-        "title": title_map[kind],
+        "title": f"{default_tm_name} · {title_map[kind]}" if default_tm_name else title_map[kind],
         "skillName": "理智" if kind == "sanity" else raw_sk,
         "skillValue": skill_val,
         "difficulty": difficulty,
@@ -470,6 +489,8 @@ def request_player_roll(
         "attackerSuccessLevel": attacker_success_level if kind == "combat_defense" else None,
         "attackerRoll": attacker_roll_int if kind == "combat_defense" else None,
         "pushRiskWarning": str(push_risk_warning or "") or None,
+        "defaultTeammateId": default_tm_id or None,
+        "defaultTeammateName": default_tm_name or None,
     }
     _db().create_pending_roll(roll_id, request)
 
@@ -1725,6 +1746,8 @@ def dispatch_teammate_errand(
     target = next((t for t in tm_list if isinstance(t, dict) and t.get("id") == teammate_id.strip()), None)
     if not target:
         return {"ok": False, "error": f"未找到虚拟队友 `{teammate_id}`"}
+    if target.get("status") == "unmet":
+        return {"ok": False, "error": f"陌生人队友「{target.get('name')}」尚未在主线中会合，请先安排碰面并调用 `set_teammate_status` 设为 following"}
     if target.get("status") == "incapacitated":
         return {"ok": False, "error": f"队友「{target.get('name')}」当前失去行动能力，无法外派"}
 
@@ -1736,6 +1759,7 @@ def dispatch_teammate_errand(
     ret_label = f"约 {ret_hh:02d}:{ret_mm:02d}（+{max(10, int(expected_minutes or 60))} 分钟）"
 
     target["status"] = "dispatched"
+    target["dispatchedSinceSeq"] = _db().get_latest_stream_seq()
     target["dispatchedTask"] = {
         "destination": destination.strip() or "分头调查地点",
         "goal": goal.strip() or "分头调查与搜集信息",
@@ -1774,7 +1798,7 @@ def resolve_teammate_errand(
     后端会依据队友真实技能值逐项掷出真实 d100、更新其状态为归队 `following`（若 HP≤0 则为 `incapacitated`），并向聊天流插入一张紧凑的「搭档外派实骰简报」卡片。
     **KP 必须严格忠于本工具返回的真实骰点结果来叙述搭档带回的线索、残缺信息、受伤或惊动眼线的后果（如大失败/失败可顺手调 `schedule_delayed_intel`）。**
     """
-    from app.teammate_helper import lookup_teammate_skill_value
+    from app.teammate_helper import append_teammate_memory, lookup_teammate_skill_value
 
     tm_list = list(_db().get_kv("teammates", []) or [])
     target = next((t for t in tm_list if isinstance(t, dict) and t.get("id") == teammate_id.strip()), None)
@@ -1824,8 +1848,39 @@ def resolve_teammate_errand(
     if luck_delta:
         vitals["luck"] = max(0, min(99, int(vitals.get("luck", 50)) + int(luck_delta)))
     target["vitals"] = vitals
+    # Close perspective-boundary dispatch window and record Layer-5 personal memory (0 tokens)
+    start_seq = target.get("dispatchedSinceSeq")
+    if isinstance(start_seq, int) and start_seq > 0:
+        wins = list(target.get("dispatchedWindows") or [])
+        wins.append({"startSeq": start_seq, "endSeq": _db().get_latest_stream_seq()})
+        target["dispatchedWindows"] = wins[-12:]
+    target["dispatchedSinceSeq"] = None
     target["dispatchedTask"] = None
     target["status"] = "incapacitated" if int(vitals.get("hp", 1)) <= 0 else "following"
+
+    out_cn_map = {
+        "critical": "大成功",
+        "extreme": "极难成功",
+        "hard": "困难成功",
+        "regular": "成功",
+        "fail": "失败",
+        "fumble": "大失败",
+    }
+    step_brief = "；".join(
+        f"{r['step']}({r['skillName']}{out_cn_map.get(r['outcome'], r['outcome'])})"
+        for r in rolled_results
+    )
+    delta_notes: list[str] = []
+    if hp_delta:
+        delta_notes.append(f"HP {hp_delta:+d}")
+    if san_delta:
+        delta_notes.append(f"SAN {san_delta:+d}")
+    cost_suffix = f"（{'，'.join(delta_notes)}）" if delta_notes else ""
+    dest_lbl = str(prev_task.get("destination") or "分头调查")
+    mem_text = f"独自前往「{dest_lbl}」：{step_brief}{cost_suffix}"
+    if summary.strip():
+        mem_text += f" — {summary.strip()[:70]}"
+    append_teammate_memory(target, mem_text, in_game_time=_current_time_label())
 
     _db().set_kv("teammates", tm_list)
     _push_ui_event("teammates_updated", {"teammates": tm_list})
@@ -1890,8 +1945,14 @@ def update_teammate_vitals(
         vitals["luck"] = max(0, min(99, int(vitals.get("luck", 50)) + int(luck_delta)))
     target["vitals"] = vitals
 
-    if status in ("following", "dispatched", "incapacitated"):
+    from app.teammate_helper import append_teammate_memory
+
+    if status in ("unmet", "following", "dispatched", "incapacitated"):
+        prev_st = target.get("status")
         target["status"] = status
+        if prev_st == "unmet" and status == "following":
+            target["metAtSeq"] = _db().get_latest_stream_seq()
+            append_teammate_memory(target, note.strip() or "与主调查员正式碰面并结伴同行", in_game_time=_current_time_label())
         if status != "dispatched":
             target["dispatchedTask"] = None
     elif int(vitals.get("hp", 1)) <= 0:
@@ -1899,6 +1960,16 @@ def update_teammate_vitals(
 
     if madness_state in ("清醒", "临时疯狂", "不定性疯狂", "永久疯狂"):
         target["madnessState"] = madness_state
+
+    if hp_delta < 0 or san_delta <= -3:
+        shock_parts = []
+        if hp_delta < 0:
+            shock_parts.append(f"受伤 HP {hp_delta:+d}")
+        if san_delta <= -3:
+            shock_parts.append(f"理智受创 SAN {san_delta:+d}")
+        if note.strip():
+            shock_parts.append(note.strip()[:80])
+        append_teammate_memory(target, "，".join(shock_parts), in_game_time=_current_time_label())
 
     gear = list(target.get("gear") or [])
     for g in gear_add or []:
@@ -1915,6 +1986,112 @@ def update_teammate_vitals(
     _db().set_kv("teammates", tm_list)
     _push_ui_event("teammates_updated", {"teammates": tm_list})
     return {"ok": True, "teammate": target}
+
+
+@mcp.tool()
+def set_teammate_status(
+    teammate_id: str,
+    status: str,
+    meet_note: str = "",
+) -> dict[str, Any]:
+    """【虚拟队友 · 会合/状态切换】当开场处于 `unmet`（尚未会合）的陌生人队友在第一幕与主调查员自然碰面并结伴同行时，调用本工具将其设为 `following` 解锁全部协同权限。"""
+    from app.teammate_helper import append_teammate_memory, normalize_teammate
+
+    if status not in ("unmet", "following", "incapacitated"):
+        return {"ok": False, "error": "status 仅支持 'unmet' | 'following' | 'incapacitated'（分头外派请用 dispatch_teammate_errand）"}
+    tm_list = [normalize_teammate(t) for t in (_db().get_kv("teammates", []) or []) if isinstance(t, dict)]
+    target = next((t for t in tm_list if t.get("id") == teammate_id.strip()), None)
+    if not target:
+        return {"ok": False, "error": f"未找到虚拟队友 `{teammate_id}`"}
+    prev_st = target.get("status")
+    target["status"] = status
+    if prev_st == "unmet" and status == "following":
+        target["metAtSeq"] = _db().get_latest_stream_seq()
+        append_teammate_memory(
+            target,
+            meet_note.strip() or "在现场与主调查员初次碰面并决定结伴同行",
+            in_game_time=_current_time_label(),
+        )
+    if status != "dispatched":
+        target["dispatchedTask"] = None
+    _db().set_kv("teammates", tm_list)
+    _push_ui_event("teammates_updated", {"teammates": tm_list})
+    return {
+        "ok": True,
+        "teammate_id": target["id"],
+        "teammate_name": target["name"],
+        "status": target["status"],
+        "met_at_seq": target.get("metAtSeq"),
+    }
+
+
+@mcp.tool()
+def customize_teammate(
+    teammate_id: str,
+    name: str = "",
+    occupation: str = "",
+    age: int | None = None,
+    personality: str = "",
+    background: str = "",
+    relationship: str = "",
+    entry_hook: str = "",
+    ruleset_identity: dict[str, str] | None = None,
+    gear: list[str] | None = None,
+    skills: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """【虚拟队友 · 车卡期协商定制（仅 chargen 生效）】当玩家在车卡阶段与 KP 协商修改已生成的同行队友（使其姓名、职业、世界观专属身份字段、性格、与主角的关系/陌生人契机、背景、装备更契合当前剧本，或在总点数守恒前提下微调技能分配）时调用。
+
+    正式开演（active）后自动锁定不可再修改。
+    """
+    from app.teammate_helper import apply_teammate_patch, normalize_teammate
+
+    meta = _db().get_meta()
+    if meta.get("status") != "chargen":
+        return {"ok": False, "error": "仅可在车卡阶段（chargen）协商修改虚拟队友档案，正式开演后已锁定"}
+    tm_list = [normalize_teammate(t) for t in (_db().get_kv("teammates", []) or []) if isinstance(t, dict)]
+    idx = next((i for i, t in enumerate(tm_list) if t.get("id") == teammate_id.strip()), -1)
+    if idx < 0:
+        return {"ok": False, "error": f"未找到虚拟队友 `{teammate_id}`"}
+
+    patch: dict[str, Any] = {}
+    if name.strip():
+        patch["name"] = name.strip()
+    if occupation.strip():
+        patch["occupation"] = occupation.strip()
+    if age is not None:
+        patch["age"] = age
+    if personality.strip():
+        patch["personality"] = personality.strip()
+    if background.strip():
+        patch["background"] = background.strip()
+    if relationship.strip():
+        patch["relationship"] = relationship.strip()
+    if entry_hook.strip():
+        patch["entryHook"] = entry_hook.strip()
+    if isinstance(ruleset_identity, dict) and ruleset_identity:
+        patch["rulesetIdentity"] = ruleset_identity
+    if isinstance(gear, list) and gear:
+        patch["gear"] = gear
+    if isinstance(skills, list) and skills:
+        patch["skills"] = skills
+
+    try:
+        updated = apply_teammate_patch(tm_list[idx], patch, enforce_skill_budget=True)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    tm_list[idx] = updated
+    _db().set_kv("teammates", tm_list)
+    _push_ui_event("teammates_updated", {"teammates": tm_list})
+    return {
+        "ok": True,
+        "teammate_id": updated["id"],
+        "teammate_name": updated["name"],
+        "occupation": updated["occupation"],
+        "relationship": updated["relationship"],
+        "status": updated["status"],
+        "specialty": updated["specialty"],
+    }
 
 
 _BRIEFED_NPCS_THIS_SESSION: set[tuple[str, str]] = set()

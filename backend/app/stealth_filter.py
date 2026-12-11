@@ -53,6 +53,8 @@ PUBLIC_FOCUS_MAP = (
     ("dispatch_teammate_errand", "KP 正在安排搭档分头行动…"),
     ("resolve_teammate_errand", "KP 正在按搭档技能掷骰结算分头行动…"),
     ("update_teammate_vitals", "KP 正在更新搭档状态…"),
+    ("set_teammate_status", "KP 正在更新搭档会合状态…"),
+    ("customize_teammate", "KP 正在按协商定制搭档档案…"),
 )
 
 

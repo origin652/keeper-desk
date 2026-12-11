@@ -103,6 +103,7 @@ class CampaignManager:
         tutorial_track_id: str = "",
         ruleset_snapshot: dict[str, Any] | None = None,
         teammate_slots: int = 0,
+        allow_teammates: bool = False,
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -191,7 +192,16 @@ class CampaignManager:
                 "rulesetEraId": str(ruleset_era_id or ""),
                 "tutorialMode": bool(tutorial_mode),
                 "tutorialTrackId": resolved_track_id,
-                "teammateSlots": 0 if tutorial_mode else max(0, min(2, int(teammate_slots or 0))),
+                "allowTeammates": False if tutorial_mode else bool(allow_teammates or int(teammate_slots or 0) > 0),
+                "teammateSlots": (
+                    0
+                    if tutorial_mode
+                    else (
+                        max(1, min(2, int(teammate_slots or 2)))
+                        if (allow_teammates or int(teammate_slots or 0) > 0)
+                        else 0
+                    )
+                ),
             }
         )
         if isinstance(ruleset_snapshot, dict):
@@ -357,6 +367,8 @@ class CampaignManager:
         return [m for _, m in results]
 
     def get_campaign_snapshot(self, campaign_id: str) -> dict[str, Any]:
+        from app.teammate_helper import normalize_teammate, recommend_teammate_count
+
         db = self.get_db(campaign_id)
         meta = db.ensure_legacy_act_backfilled()
         sheet = db.get_kv("investigator_sheet")
@@ -364,10 +376,20 @@ class CampaignManager:
             xlsx = self.campaign_dir(campaign_id) / "investigator.xlsx"
             if xlsx.exists():
                 sheet = read_standard_excel_to_state(xlsx)
+        raw_tms = db.get_kv("teammates", []) or []
+        teammates = [normalize_teammate(t) for t in raw_tms if isinstance(t, dict)]
+        tm_enabled = bool(meta.get("allowTeammates") or int(meta.get("teammateSlots") or 0) > 0 or teammates)
+        tm_rec = (
+            recommend_teammate_count(self.campaign_dir(campaign_id), meta, len(db.list_core_npcs()))
+            if tm_enabled
+            else None
+        )
         return {
             "meta": meta,
             "investigator": sheet,
-            "teammates": db.get_kv("teammates", []),
+            "teammates": teammates,
+            "teammateRecommendation": tm_rec,
+            "teammateOocMessages": db.list_ooc_messages(80) if tm_enabled else [],
             "handouts": db.list_handouts(),
             "entries": db.list_stream_entries(),
             "notes": db.get_kv("player_notes", []),

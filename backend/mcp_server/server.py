@@ -1595,10 +1595,13 @@ def register_core_npc(
     current_plan: str = "",
     voice_profile: str = "",
     initial_presence: Literal["present", "absent"] = "present",
+    public_name: str = "",
+    public_role: str = "",
 ) -> dict[str, Any]:
     """【暗仓】登记或更新一名独立核心角色 (Tier 1) 及其声线语态档案、开局第一人称初始记忆。
 
     参数 `role`（⚠️ **玩家可见表面身份，严禁剧透！**）：`emit_npc_speech` 发言气泡可能向玩家展示该角色身份标签，因此 `role` **只能写玩家第一眼可见或角色公开自报的表面身份/职业/住址**（例如「前商事顾问」「2008室住户」「旅店老板」），**严禁把幕后首脑、主谋、真凶、教徒、卧底、伪装者、非人本体等未揭露真相写入 `role`**（所有隐藏身份、暗线立场与秘密底牌一律只写在 `initial_memory_md` 与 `truth_archive` 中）。
+    参数 `public_name` / `public_role`（可选 · 玩家视角初始对外称呼与身份）：若该角色出场时玩家尚不知其真名或真实职业（如蒙面神秘人、陌生访客、化名幕后黑手），可在此填玩家第一眼看到的代称与表面标签（如 `public_name="黑斗篷来客"`、`public_role="身份不明"`）；留空则默认沿用 `name`/`role`。随着玩家在正篇中获得线索或揭穿真相，可随时调用 `update_npc_public_identity` 逐步更新。
     参数 `voice_profile`（极重要）：写清该角色的**鲜明性格底色、情绪表达方式、说话节奏与习惯措辞**（切忌全员写成同一种“冷静克制务实人”，核心角色之间必须拉开性格反差），
     并**务必附带 2 句该角色日常会直接说出口的原声短台词示例**（用自然日常口语写，作为后续直声演出的语感锚点）。
     参数 `initial_memory_md`：用第一人称写清该角色的背景认知与立场；**若该角色确有隐瞒或私心，请在其中显式划清三档守口边界——「公开可聊的见闻」「熟络或承压后才肯露一二的顾忌」「未遇无法抵赖的铁证或当面拆穿前绝口不提的底牌」**（清白直爽的角色无需强行编造隐瞒层级）。
@@ -1620,6 +1623,8 @@ def register_core_npc(
         current_plan=current_plan if current_plan else None,
         voice_profile=voice_profile.strip() if voice_profile else None,
         presence=presence_arg,
+        public_name=public_name if public_name else None,
+        public_role=public_role if public_role else None,
     )
     return {
         "registered": True,
@@ -1627,10 +1632,80 @@ def register_core_npc(
             "npc_id": npc["npc_id"],
             "name": npc["name"],
             "role": npc["role"],
+            "public_name": npc.get("public_name", ""),
+            "public_role": npc.get("public_role", ""),
             "presence": npc.get("presence", "present"),
             "voice_profile": npc.get("voice_profile", ""),
             "current_plan": npc["current_plan"],
         },
+    }
+
+
+@mcp.tool()
+def update_npc_public_identity(
+    npc_id: str,
+    public_name: str = "",
+    public_role: str = "",
+    avatar_initials: str = "",
+    sync_character_board: bool = True,
+) -> dict[str, Any]:
+    """【玩家可见身份演进】按调查员当前已掌握的线索进度，随时更新某位核心角色对外显示的称呼与身份标签。
+
+    适用场景：
+    - 神秘人/幕后黑手初登场时玩家尚不知其真名或底细（例如最初显示「黑衣来客 · 身份不明」）；
+    - 随着玩家问出姓名、查出头衔或彻底拆穿伪装，可按阶段调用本工具逐步更新其 `public_name` 与 `public_role`（例如从「一楼门房老者」→「商行东家」→「商社幕后首脑」）；
+    - 仅更新玩家可见的发言气泡标题（`emit_npc_speech`）及已收录的人物关系板条目，**绝不影响该角色暗仓真名、独立记忆与隔离会话**。
+    - 仅传入需要修改的字段即可，留空的字段保持原状不变。
+    """
+    existing = _db().get_core_npc(npc_id)
+    if not existing:
+        return {"updated": False, "error": f"未找到核心角色 `{npc_id}`，请先用 `list_core_npcs` 核对 npc_id。"}
+
+    pub_name_arg = public_name.strip() if public_name.strip() else None
+    pub_role_arg = public_role.strip() if public_role.strip() else None
+    initials_arg = avatar_initials.strip() if avatar_initials.strip() else None
+    if pub_name_arg is None and pub_role_arg is None and initials_arg is None:
+        return {"updated": False, "error": "请至少传入 `public_name`、`public_role` 或 `avatar_initials` 之一。"}
+
+    updated = _db().update_npc_public_identity(
+        npc_id=npc_id,
+        public_name=pub_name_arg,
+        public_role=pub_role_arg,
+        avatar_initials=initials_arg,
+    )
+    if not updated:
+        return {"updated": False, "error": f"更新核心角色 `{npc_id}` 失败。"}
+
+    display_name = str(updated.get("public_name") or "").strip() or updated["name"]
+    display_role = str(updated.get("public_role") or "").strip() or updated["role"]
+
+    board_synced = False
+    if sync_character_board:
+        board = _db().get_kv("character_board", None)
+        if isinstance(board, dict) and isinstance(board.get("characters"), list):
+            chars = list(board["characters"])
+            changed = False
+            for ch in chars:
+                if isinstance(ch, dict) and str(ch.get("id") or "").strip() == npc_id:
+                    if pub_name_arg is not None:
+                        ch["name"] = display_name
+                        changed = True
+                    if pub_role_arg is not None:
+                        ch["role"] = display_role
+                        changed = True
+            if changed:
+                board["characters"] = chars
+                _db().set_kv("character_board", board)
+                _push_ui_event("character_board_updated", {"characterBoard": board})
+                board_synced = True
+
+    return {
+        "updated": True,
+        "npc_id": npc_id,
+        "display_name": display_name,
+        "display_role": display_role,
+        "avatar_initials": updated.get("avatar_initials", ""),
+        "character_board_synced": board_synced,
     }
 
 
@@ -1959,14 +2034,22 @@ def emit_npc_speech(
     5. **严禁通过 `npc_role` 剧透**：`npc_role` 仅展示玩家当前已知的表面身份，若传入非空 `npc_role` 将优先采用（并自动过滤未揭露幕后词）。
     """
     npc = _db().get_core_npc(npc_id)
-    name = npc["name"] if npc else (npc_name or npc_id)
+    pub_name = str(npc.get("public_name") or "").strip() if npc else ""
+    pub_role = str(npc.get("public_role") or "").strip() if npc else ""
+    name = npc_name.strip() or pub_name or (npc["name"] if npc else npc_id)
     if npc_role.strip():
-        raw_role = npc_role.strip()
+        role = npc_role.strip()
+    elif pub_role:
+        # Explicitly curated player-facing identity (via register_core_npc or update_npc_public_identity)
+        role = pub_role
     else:
         board_role = _lookup_public_character_role(npc_id, name)
         raw_role = board_role or (npc["role"] if npc else "在场人物")
-    role = _sanitize_public_npc_role(raw_role)
-    initials = npc["avatar_initials"] if npc else (name[0] if name else "人")
+        role = _sanitize_public_npc_role(raw_role)
+    if npc_name.strip() and npc_name.strip() != (pub_name or (npc["name"] if npc else "")):
+        initials = npc_name.strip()[0]
+    else:
+        initials = (npc["avatar_initials"] if npc else "") or (name[0] if name else "人")
     tone = npc["avatar_tone"] if npc else avatar_tone
 
     clean_diag = dialogue.strip()

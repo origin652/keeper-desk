@@ -166,6 +166,10 @@ class CampaignDB:
                 conn.execute("ALTER TABLE core_npcs ADD COLUMN proactive_cooldown_until INTEGER NOT NULL DEFAULT 0")
             if "last_offstage_min" not in cols:
                 conn.execute("ALTER TABLE core_npcs ADD COLUMN last_offstage_min INTEGER NOT NULL DEFAULT 0")
+            if "public_name" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN public_name TEXT NOT NULL DEFAULT ''")
+            if "public_role" not in cols:
+                conn.execute("ALTER TABLE core_npcs ADD COLUMN public_role TEXT NOT NULL DEFAULT ''")
 
     # --- KV Helpers ---
     def get_kv(self, key: str, default: Any = None) -> Any:
@@ -346,9 +350,22 @@ class CampaignDB:
         current_plan: str | None = None,
         voice_profile: str | None = None,
         presence: str | None = None,
+        public_name: str | None = None,
+        public_role: str | None = None,
     ) -> dict[str, Any]:
         existing = self.get_core_npc(npc_id)
-        initials = avatar_initials or (name[0] if name else "角")
+        final_pub_name = (
+            public_name.strip()
+            if public_name is not None
+            else (str(existing.get("public_name") or "") if existing else "")
+        )
+        final_pub_role = (
+            public_role.strip()
+            if public_role is not None
+            else (str(existing.get("public_role") or "") if existing else "")
+        )
+        display_for_initial = final_pub_name or name
+        initials = avatar_initials or (display_for_initial[0] if display_for_initial else "角")
         final_mem = memory_md if memory_md is not None else (existing["memory_md"] if existing else "")
         final_plan = current_plan if current_plan is not None else (existing["current_plan"] if existing else "")
         final_sub = subagent_id if subagent_id is not None else (existing["subagent_id"] if existing else None)
@@ -366,11 +383,13 @@ class CampaignDB:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO core_npcs (npc_id, name, role, avatar_initials, avatar_tone, subagent_id, voice_profile, memory_md, current_plan, presence, active, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO core_npcs (npc_id, name, role, public_name, public_role, avatar_initials, avatar_tone, subagent_id, voice_profile, memory_md, current_plan, presence, active, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(npc_id) DO UPDATE SET
                     name = excluded.name,
                     role = excluded.role,
+                    public_name = excluded.public_name,
+                    public_role = excluded.public_role,
                     avatar_initials = excluded.avatar_initials,
                     avatar_tone = excluded.avatar_tone,
                     subagent_id = excluded.subagent_id,
@@ -384,6 +403,8 @@ class CampaignDB:
                     npc_id,
                     name,
                     role,
+                    final_pub_name,
+                    final_pub_role,
                     initials,
                     avatar_tone,
                     final_sub,
@@ -395,6 +416,45 @@ class CampaignDB:
                 ),
             )
         return self.get_core_npc(npc_id)  # type: ignore[return-value]
+
+    def update_npc_public_identity(
+        self,
+        npc_id: str,
+        public_name: str | None = None,
+        public_role: str | None = None,
+        avatar_initials: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_core_npc(npc_id)
+        if not existing:
+            return None
+        next_pub_name = (
+            public_name.strip()
+            if public_name is not None
+            else str(existing.get("public_name") or "")
+        )
+        next_pub_role = (
+            public_role.strip()
+            if public_role is not None
+            else str(existing.get("public_role") or "")
+        )
+        if avatar_initials is not None and avatar_initials.strip():
+            next_initials = avatar_initials.strip()[:2]
+        elif public_name is not None and next_pub_name:
+            next_initials = next_pub_name[0]
+        else:
+            next_initials = str(existing.get("avatar_initials") or "") or (
+                (next_pub_name or existing["name"])[:1] or "角"
+            )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE core_npcs
+                SET public_name = ?, public_role = ?, avatar_initials = ?, updated_at = ?
+                WHERE npc_id = ?
+                """,
+                (next_pub_name, next_pub_role, next_initials, time.time(), npc_id),
+            )
+        return self.get_core_npc(npc_id)
 
     def get_core_npc(self, npc_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -411,7 +471,7 @@ class CampaignDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT npc_id, name, role, avatar_initials, avatar_tone, voice_profile,
+                SELECT npc_id, name, role, public_name, public_role, avatar_initials, avatar_tone, voice_profile,
                        current_plan, presence, presence_unconfirmed, last_active_turn, updated_at
                 FROM core_npcs
                 WHERE active = 1

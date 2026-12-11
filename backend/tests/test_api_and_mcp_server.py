@@ -4357,6 +4357,66 @@ def test_emit_npc_speech_sanitizes_spoiler_role_and_prefers_public_role(tmp_path
         entries = db.list_stream_entries()
         assert entries[-1]["npcRole"] == "在场人物"
 
+        # 4. Mysterious unknown figure starts masked via public_name/public_role,
+        #    then progressively updates via update_npc_public_identity as player learns clues
+        mcp_srv.register_core_npc(
+            npc_id="shadow_1",
+            name="霍尔·克莱恩",
+            role="失踪矿务督察 / 幕后操盘手",
+            public_name="黑斗篷陌生人",
+            public_role="身份不明的来客",
+        )
+        mcp_srv.emit_npc_speech(npc_id="shadow_1", dialogue="别再往下查了。")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcName"] == "黑斗篷陌生人"
+        assert entries[-1]["npcRole"] == "身份不明的来客"
+        assert entries[-1]["avatarInitials"] == "黑"
+
+        # Seed public character board entry and verify update_npc_public_identity syncs it
+        mcp_srv.update_character_board(
+            characters_upsert=[
+                {
+                    "id": "shadow_1",
+                    "name": "黑斗篷陌生人",
+                    "role": "身份不明的来客",
+                    "avatarTone": "slate",
+                    "metAt": "码头夜雾",
+                    "stance": "警惕疏离",
+                    "summary": "在栈桥边发出警告的蒙面人。",
+                }
+            ]
+        )
+        upd1 = mcp_srv.update_npc_public_identity(
+            npc_id="shadow_1",
+            public_name="霍尔",
+            public_role="前矿务督察",
+        )
+        assert upd1["updated"] is True
+        assert upd1["character_board_synced"] is True
+        mcp_srv.emit_npc_speech(npc_id="shadow_1", dialogue="你认出那枚徽章了。")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcName"] == "霍尔"
+        assert entries[-1]["npcRole"] == "前矿务督察"
+        assert entries[-1]["avatarInitials"] == "霍"
+        board_after = db.get_kv("character_board", {})
+        ch_after = next(c for c in board_after["characters"] if c["id"] == "shadow_1")
+        assert ch_after["name"] == "霍尔"
+        assert ch_after["role"] == "前矿务督察"
+
+        # Final unmasking after player uncovers truth: explicit public_role is displayed faithfully
+        upd2 = mcp_srv.update_npc_public_identity(
+            npc_id="shadow_1",
+            public_name="霍尔·克莱恩",
+            public_role="前矿务督察 / 秘社幕后首脑",
+        )
+        assert upd2["updated"] is True
+        mcp_srv.emit_npc_speech(npc_id="shadow_1", dialogue="既然你全看穿了，也没必要装了。")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcName"] == "霍尔·克莱恩"
+        assert entries[-1]["npcRole"] == "前矿务督察 / 秘社幕后首脑"
+        # Internal dark-vault name stays intact
+        assert db.get_core_npc("shadow_1")["name"] == "霍尔·克莱恩"
+
 
 
 

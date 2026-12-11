@@ -39,6 +39,7 @@ jobs:
           npm install
           npx cap add android
           python3 scripts/gen_android_icons.py
+          python3 scripts/install_android_plugins.py
           npx cap sync android
 
       - name: Build and sign Android APK (consistent release key when configured)

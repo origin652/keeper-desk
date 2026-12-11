@@ -5,7 +5,7 @@
   "description": "Keeper Desk Android WebView shell (Capacitor) wrapping the shared React frontend for E2EE remote play",
   "scripts": {
     "sync": "npm --prefix ../frontend run build && npx cap sync android",
-    "prepare:android": "npm --prefix ../frontend run build && npx cap add android && python3 scripts/gen_android_icons.py && npx cap sync android"
+    "prepare:android": "npm --prefix ../frontend run build && npx cap add android && python3 scripts/gen_android_icons.py && python3 scripts/install_android_plugins.py && npx cap sync android"
   },
   "dependencies": {
     "@capacitor/android": "^7.2.0",

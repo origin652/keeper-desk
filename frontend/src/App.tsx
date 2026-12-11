@@ -368,6 +368,35 @@ export function App() {
     }, 2800)
   }, [])
 
+  const getAndroidModuleDownloadPlugin = useCallback(() => {
+    return (
+      window as unknown as {
+        Capacitor?: {
+          Plugins?: {
+            ModuleDownload?: {
+              openModuleDownloadWindow: (opts: {
+                url: string
+                title: string
+                campaignId: string
+              }) => Promise<void>
+              closeModuleDownloadWindow: () => Promise<void>
+              readDownloadChunk: (opts: {
+                path: string
+                offset: number
+                length: number
+              }) => Promise<{ base64: string; bytesRead: number; totalSize: number; eof: boolean }>
+              cleanupDownload: (opts: { path: string }) => Promise<void>
+              addListener: (
+                eventName: string,
+                listenerFunc: (data: Record<string, unknown>) => void
+              ) => Promise<{ remove: () => Promise<void> }>
+            }
+          }
+        }
+      }
+    ).Capacitor?.Plugins?.ModuleDownload
+  }, [])
+
   const openDownloadPopup = useCallback(async (prompt: PrequelDownloadPrompt) => {
     const tauriInvoke = (
       window as unknown as {
@@ -391,8 +420,21 @@ export function App() {
         console.warn('Tauri download popup failed, falling back to browser:', err)
       }
     }
+    const androidDl = getAndroidModuleDownloadPlugin()
+    if (androidDl?.openModuleDownloadWindow) {
+      try {
+        await androidDl.openModuleDownloadWindow({
+          url: prompt.url,
+          title: prompt.title,
+          campaignId: prompt.campaignId,
+        })
+        return
+      } catch (err) {
+        console.warn('Android in-app download popup failed, falling back to browser:', err)
+      }
+    }
     window.open(prompt.url, '_blank', 'noopener,noreferrer')
-  }, [])
+  }, [getAndroidModuleDownloadPlugin])
 
   // In Desktop Remote Client mode, when the local Tauri download popup finishes saving a CNMods
   // file to the player's PC temp folder, automatically read & upload it over E2EE Relay to the
@@ -471,6 +513,90 @@ export function App() {
     }
   }, [])
 
+  // On Android APK (Capacitor), listen for native in-app WebView download completion,
+  // read the cached file in safe 1MB chunks, clean it up, and upload it over E2EE Relay.
+  useEffect(() => {
+    const androidDl = getAndroidModuleDownloadPlugin()
+    if (!androidDl?.addListener) return
+
+    let disposed = false
+    let finishHandle: { remove: () => Promise<void> } | null = null
+    let errHandle: { remove: () => Promise<void> } | null = null
+
+    void androidDl
+      .addListener('moduleDownloadFinished', (payload) => {
+        const cid = String(payload?.campaignId || '').trim()
+        const filePath = String(payload?.path || '').trim()
+        const fileName = String(payload?.fileName || 'module.zip').trim() || 'module.zip'
+        if (!cid || !filePath) return
+
+        setDownloadError('')
+        setDownloadStatusText(`已在手机端下载完成《${fileName}》，正在加密传给远端主机…`)
+        void (async () => {
+          try {
+            const parts: BlobPart[] = []
+            let offset = 0
+            const chunkSize = 1024 * 1024
+            while (true) {
+              const chunk = await androidDl.readDownloadChunk({
+                path: filePath,
+                offset,
+                length: chunkSize,
+              })
+              if (chunk.base64) {
+                const binStr = atob(chunk.base64)
+                const arr = new Uint8Array(binStr.length)
+                for (let i = 0; i < binStr.length; i++) {
+                  arr[i] = binStr.charCodeAt(i)
+                }
+                parts.push(arr.buffer)
+              }
+              offset += chunk.bytesRead
+              if (chunk.eof || chunk.bytesRead <= 0) break
+            }
+            if (parts.length === 0) {
+              throw new Error('未能读取手机端缓存的模组文件')
+            }
+            const file = new File(parts, fileName)
+            await api.uploadModuleDownload(cid, file)
+            setDownloadStatusText('已传给远端主机，正在解析模组正文…')
+          } catch (err) {
+            setDownloadStatusText('')
+            setDownloadError(
+              `手机端下载后自动回传失败：${err instanceof Error ? err.message : String(err)}（可点击「手动选择已下载文件」重试）`
+            )
+          } finally {
+            try {
+              await androidDl.cleanupDownload({ path: filePath })
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        })()
+      })
+      .then((h) => {
+        if (disposed) void h.remove()
+        else finishHandle = h
+      })
+
+    void androidDl
+      .addListener('moduleDownloadError', (payload) => {
+        const msg = String(payload?.error || '下载失败')
+        setDownloadStatusText('')
+        setDownloadError(`内置弹窗下载出错：${msg}`)
+      })
+      .then((h) => {
+        if (disposed) void h.remove()
+        else errHandle = h
+      })
+
+    return () => {
+      disposed = true
+      if (finishHandle) void finishHandle.remove()
+      if (errHandle) void errHandle.remove()
+    }
+  }, [getAndroidModuleDownloadPlugin])
+
   const openExternalDownloadUrl = useCallback(async (url: string) => {
     const tauriInvoke = (
       window as unknown as {
@@ -505,7 +631,15 @@ export function App() {
         // ignore
       }
     }
-  }, [])
+    const androidDl = getAndroidModuleDownloadPlugin()
+    if (androidDl?.closeModuleDownloadWindow) {
+      try {
+        await androidDl.closeModuleDownloadWindow()
+      } catch {
+        // ignore
+      }
+    }
+  }, [getAndroidModuleDownloadPlugin])
 
   const refreshQuota = useCallback(async (force = false) => {
     setQuotaRefreshing(true)

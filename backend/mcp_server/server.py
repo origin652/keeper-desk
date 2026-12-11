@@ -1598,6 +1598,7 @@ def register_core_npc(
 ) -> dict[str, Any]:
     """【暗仓】登记或更新一名独立核心角色 (Tier 1) 及其声线语态档案、开局第一人称初始记忆。
 
+    参数 `role`（⚠️ **玩家可见表面身份，严禁剧透！**）：`emit_npc_speech` 发言气泡可能向玩家展示该角色身份标签，因此 `role` **只能写玩家第一眼可见或角色公开自报的表面身份/职业/住址**（例如「前商事顾问」「2008室住户」「旅店老板」），**严禁把幕后首脑、主谋、真凶、教徒、卧底、伪装者、非人本体等未揭露真相写入 `role`**（所有隐藏身份、暗线立场与秘密底牌一律只写在 `initial_memory_md` 与 `truth_archive` 中）。
     参数 `voice_profile`（极重要）：写清该角色的**鲜明性格底色、情绪表达方式、说话节奏与习惯措辞**（切忌全员写成同一种“冷静克制务实人”，核心角色之间必须拉开性格反差），
     并**务必附带 2 句该角色日常会直接说出口的原声短台词示例**（用自然日常口语写，作为后续直声演出的语感锚点）。
     参数 `initial_memory_md`：用第一人称写清该角色的背景认知与立场；**若该角色确有隐瞒或私心，请在其中显式划清三档守口边界——「公开可聊的见闻」「熟络或承压后才肯露一二的顾忌」「未遇无法抵赖的铁证或当面拆穿前绝口不提的底牌」**（清白直爽的角色无需强行编造隐瞒层级）。
@@ -1866,6 +1867,79 @@ def update_map_board(
     }
 
 
+_SPOILER_ROLE_TOKENS = (
+    "幕后",
+    "首脑",
+    "主谋",
+    "黑手",
+    "真凶",
+    "凶手",
+    "凶犯",
+    "杀手",
+    "教主",
+    "邪教",
+    "教团",
+    "信徒",
+    "邪神",
+    "降神",
+    "容器",
+    "伪装",
+    "潜伏",
+    "卧底",
+    "内鬼",
+    "反派",
+    "冒充",
+    "虚影",
+    "幻象",
+    "怨灵",
+    "死灵",
+    "傀儡",
+    "拟形",
+    "真身",
+    "实为",
+    "真实身份",
+    "实际是",
+    "boss",
+)
+
+
+def _sanitize_public_npc_role(raw_role: str) -> str:
+    """Strip dark-vault spoiler clauses from a Core NPC role before displaying it on a player-visible speech bubble."""
+    txt = str(raw_role or "").strip()
+    if not txt:
+        return "在场人物"
+    parts = [p.strip() for p in re.split(r"[/|｜;；—–]+", txt) if p.strip()]
+    safe_parts: list[str] = []
+    for part in parts:
+        low = part.lower()
+        if any(tok in low for tok in _SPOILER_ROLE_TOKENS):
+            continue
+        safe_parts.append(part)
+    if not safe_parts:
+        return "在场人物"
+    return " / ".join(safe_parts)
+
+
+def _lookup_public_character_role(npc_id: str, npc_name: str) -> str:
+    """Prefer the player-facing Character Board role when already populated, so dark-vault core_npcs.role never leaks."""
+    board = _db().get_kv("character_board", None)
+    if not isinstance(board, dict):
+        return ""
+    chars = board.get("characters")
+    if not isinstance(chars, list):
+        return ""
+    for ch in chars:
+        if not isinstance(ch, dict):
+            continue
+        cid = str(ch.get("id") or "").strip()
+        cname = str(ch.get("name") or "").strip()
+        if (npc_id and cid == npc_id) or (npc_name and cname == npc_name):
+            r = str(ch.get("role") or "").strip()
+            if r:
+                return r
+    return ""
+
+
 @mcp.tool()
 def emit_npc_speech(
     npc_id: str,
@@ -1881,11 +1955,17 @@ def emit_npc_speech(
     1. **优先保留独立角色的原声台词**：先调用 `consult_core_npc(npc_id, scene_observation, mode="dialogue")` 获取该角色在独立隔离会话中自己说出的第一人称原声台词（「…」），调用本工具时**尽量直接保留其原本的语气、脾气、停顿与口语习惯**；仅在出现世界观穿帮词或越界剧透时做极轻微调，严禁重写成 KP 统一的书面腔或替角色塞进额外局势播报；
     2. **干净自然的日常口语**：除明确的古代/古典舞台外，人物一律使用流畅自然的现代日常口语（如同自然地道的影视中文字幕口语），避免陈旧过时的书面/旧白话腔调；
     3. **保留活人性格与零碎感**：允许角色按自己的真实性格带出情绪、偏见、抱怨、急躁、犹豫或跑题，哪怕检定成功松口也只按其防备与脾气自然放出一截信息，不把人物当成工整背诵全局四要素的情报播音员；
-    4. **拒绝复读静态动作与多余环境尾段**：`kp_cue` 只写本轮新出现的细微变化，未变化的静态姿态不连续复读；纯面对面交谈且 `emit_npc_speech` 已完整呈现回应时，KP 正文可以留空或只补极简 1 句承接，不硬接“窗外环境+对方静静等你回话”的凑字尾段。
+    4. **拒绝复读静态动作与多余环境尾段**：`kp_cue` 只写本轮新出现的细微变化，未变化的静态姿态不连续复读；纯面对面交谈且 `emit_npc_speech` 已完整呈现回应时，KP 正文可以留空或只补极简 1 句承接，不硬接“窗外环境+对方静静等你回话”的凑字尾段；
+    5. **严禁通过 `npc_role` 剧透**：`npc_role` 仅展示玩家当前已知的表面身份，若传入非空 `npc_role` 将优先采用（并自动过滤未揭露幕后词）。
     """
     npc = _db().get_core_npc(npc_id)
     name = npc["name"] if npc else (npc_name or npc_id)
-    role = npc["role"] if npc else (npc_role or "在场人物")
+    if npc_role.strip():
+        raw_role = npc_role.strip()
+    else:
+        board_role = _lookup_public_character_role(npc_id, name)
+        raw_role = board_role or (npc["role"] if npc else "在场人物")
+    role = _sanitize_public_npc_role(raw_role)
     initials = npc["avatar_initials"] if npc else (name[0] if name else "人")
     tone = npc["avatar_tone"] if npc else avatar_tone
 

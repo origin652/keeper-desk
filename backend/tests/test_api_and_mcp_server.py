@@ -4324,6 +4324,41 @@ def test_ruleset_force_world_adapt_core_sources_locks_reskin_mode(tmp_path: Path
     assert meta_up["moduleMode"] == "faithful"
 
 
+def test_emit_npc_speech_sanitizes_spoiler_role_and_prefers_public_role(tmp_path: Path):
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="防剧透角色标签测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    cdir = cm.campaign_dir(cid)
+
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        mcp_srv.register_core_npc(
+            npc_id="boss_1",
+            name="阿尔伯特",
+            role="旧码头商行东家 / 秘社幕后首脑",
+        )
+        # 1. Without explicit npc_role or character board, spoiler segment is stripped
+        mcp_srv.emit_npc_speech(npc_id="boss_1", dialogue="欢迎光临。")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcRole"] == "旧码头商行东家"
+        assert "幕后" not in entries[-1]["npcRole"]
+        assert "首脑" not in entries[-1]["npcRole"]
+
+        # 2. Explicit clean npc_role overrides dark-vault role
+        mcp_srv.emit_npc_speech(npc_id="boss_1", dialogue="请进。", npc_role="一楼门房老者")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcRole"] == "一楼门房老者"
+
+        # 3. Pure spoiler role falls back cleanly to generic label
+        mcp_srv.register_core_npc(npc_id="killer_1", name="无名客", role="真凶与邪教主谋")
+        mcp_srv.emit_npc_speech(npc_id="killer_1", dialogue="晚上好。")
+        entries = db.list_stream_entries()
+        assert entries[-1]["npcRole"] == "在场人物"
+
+
+
 
 
 

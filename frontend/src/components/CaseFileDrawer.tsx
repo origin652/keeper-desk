@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   Upload,
+  Download,
   Link2,
   Check,
   Newspaper,
@@ -43,6 +44,7 @@ import type {
   StashedItem,
 } from '../types/trpg'
 import { api } from '../services/api'
+import { relayTransport } from '../services/relayTransport'
 import { evalRulesetWhen } from '../utils/rulesetEval'
 import { MarkdownContent } from './MarkdownContent'
 import { CharacterBoardView } from './CharacterBoardView'
@@ -81,6 +83,7 @@ interface CaseFileDrawerProps {
   onFocusComposerWithHandouts: () => void
   onToggleHandoutPossession: (id: string, next: 'held' | 'returned') => void
   onOpenLocalFile: (relativePath: string) => void
+  onDownloadExcel?: () => void
   onImportExcel: (file: File) => void
   onOpenLinkInvestigator: () => void
   onAddFreeNote: (text: string) => void
@@ -328,6 +331,7 @@ export function CaseFileDrawer({
   onFocusComposerWithHandouts,
   onToggleHandoutPossession,
   onOpenLocalFile,
+  onDownloadExcel,
   onImportExcel,
   onOpenLinkInvestigator,
   onAddFreeNote,
@@ -1317,30 +1321,44 @@ export function CaseFileDrawer({
       ) : (
         <div className="aux-body">
           {campaignStatus === 'chargen' && !tutorialMode && (
-            <>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".xlsx"
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  const f = e.target.files?.[0]
-                  if (f) onImportExcel(f)
-                  e.target.value = ''
-                }}
-              />
-              <div className="sheet-actions">
-                <button
-                  className="btn-secondary"
-                  onClick={() => onOpenLocalFile(investigator.excelFileName)}
-                >
-                  <FileSpreadsheet size={14} />
-                  在 Excel 中打开
-                </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".xlsx"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) onImportExcel(f)
+                e.target.value = ''
+              }}
+            />
+          )}
+          <div className="sheet-actions">
+            {onDownloadExcel && (
+              <button
+                className="btn-secondary"
+                onClick={onDownloadExcel}
+                title="将当前最新角色卡 .xlsx 下载到本机「下载」文件夹"
+              >
+                <Download size={14} />
+                下载 .xlsx
+              </button>
+            )}
+            {!relayTransport.isRemoteMode() && (
+              <button
+                className="btn-secondary"
+                onClick={() => onOpenLocalFile(investigator.excelFileName)}
+              >
+                <FileSpreadsheet size={14} />
+                在 Excel 中打开
+              </button>
+            )}
+            {campaignStatus === 'chargen' && !tutorialMode && (
+              <>
                 <button
                   className="btn-secondary"
                   onClick={onOpenLinkInvestigator}
-                  title="从本机已有存档中关联调查员 .xlsx 交由 KP 审阅适配性"
+                  title="从已有存档中关联调查员 .xlsx 交由 KP 审阅适配性"
                 >
                   <Link2 size={14} />
                   关联已有车卡
@@ -1352,9 +1370,9 @@ export function CaseFileDrawer({
                   <Upload size={14} />
                   上传 .xlsx
                 </button>
-              </div>
-            </>
-          )}
+              </>
+            )}
+          </div>
 
           <div
             style={{

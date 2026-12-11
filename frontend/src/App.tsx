@@ -1890,9 +1890,31 @@ export function App() {
     setPrequelState((prev) => ({ ...prev, running: false }))
   }
 
+  const handleDownloadExcel = async () => {
+    if (!isLiveCampaign || !activeCampaignId) {
+      showToast('请先开启真实对局后再下载角色卡 .xlsx')
+      return
+    }
+    try {
+      const fallback = `${investigator.name && investigator.name !== '待车卡' ? investigator.name : 'investigator'}.xlsx`
+      const res = await api.downloadInvestigatorExcel(activeCampaignId, fallback)
+      if (res.savedPath) {
+        showToast(`已下载角色卡到本地：${res.savedPath}`)
+      } else {
+        showToast(`已开始下载角色卡：${res.fileName}`)
+      }
+    } catch (err) {
+      showToast(`下载 .xlsx 失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const handleOpenLocalFile = async (relativePath: string) => {
     if (!isLiveCampaign) {
       showToast(`当前为离线演示存档；开启真实对局后将直接打开 ${relativePath}`)
+      return
+    }
+    if (relayTransport.isRemoteMode() && relativePath.toLowerCase().endsWith('.xlsx')) {
+      await handleDownloadExcel()
       return
     }
     try {
@@ -3502,6 +3524,7 @@ export function App() {
         onFocusComposerWithHandouts={handleFocusComposerWithHandouts}
         onToggleHandoutPossession={(id, next) => void handleToggleHandoutPossession(id, next)}
         onOpenLocalFile={handleOpenLocalFile}
+        onDownloadExcel={isLiveCampaign ? () => void handleDownloadExcel() : undefined}
         onImportExcel={handleImportExcel}
         onOpenLinkInvestigator={() => {
           if (!isLiveCampaign) {

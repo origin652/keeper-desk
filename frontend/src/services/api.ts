@@ -886,6 +886,77 @@ export const api = {
     return res.json() as Promise<{ uploaded: boolean; fileName: string }>
   },
 
+  downloadInvestigatorExcel: async (
+    campaignId: string,
+    fallbackFileName = 'investigator.xlsx'
+  ): Promise<{ fileName: string; savedPath?: string }> => {
+    const res = await apiFetch(`/api/campaigns/${campaignId}/investigator-excel`)
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { detail?: string }
+        if (j.detail) detail = j.detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+
+    const headerName = res.headers.get('x-download-filename')
+    let fileName = fallbackFileName
+    if (headerName) {
+      try {
+        fileName = decodeURIComponent(headerName)
+      } catch {
+        fileName = headerName
+      }
+    }
+    if (!fileName.toLowerCase().endsWith('.xlsx')) {
+      fileName = `${fileName}.xlsx`
+    }
+
+    const buf = await res.arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    if (bytes.byteLength === 0) {
+      throw new Error('下载到的 .xlsx 文件为空')
+    }
+
+    // Desktop Tauri shell: save directly to the user's Downloads folder and return exact path
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+        }
+      }
+    ).__TAURI__?.core?.invoke
+    if (tauriInvoke) {
+      const savedPath = String(
+        await tauriInvoke('save_file_to_downloads', {
+          fileName,
+          bytes: Array.from(bytes),
+        })
+      )
+      return { fileName, savedPath }
+    }
+
+    // Web / Mobile browser fallback: trigger native Blob download
+    const blob = new Blob([bytes], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    const url = URL.createObjectURL(blob)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = fileName
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+    }
+    return { fileName }
+  },
+
   // --- Tier-B E2EE Cloud Sync API ---
   getSyncStatus: () => apiJson<SyncStatusResponse>('/api/sync/status'),
   generateSyncKey: () => apiJson<{ syncKey: string }>('/api/sync/generate-key', { method: 'POST' }),

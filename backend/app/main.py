@@ -5414,6 +5414,63 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
     return {"linked": True, "fileName": safe_name, "playerEntry": player_entry}
 
 
+@app.get("/api/campaigns/{campaign_id}/investigator-excel")
+async def download_investigator_excel(campaign_id: str):
+    """Sync latest SQLite investigator state into `.xlsx` and stream it to the client (works over local HTTP and E2EE Relay)."""
+    from urllib.parse import quote as _url_quote
+
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    meta = db.get_meta()
+    sheet = db.get_kv("investigator_sheet") or {}
+    excel_name = Path(str(sheet.get("excelFileName") or "investigator.xlsx").strip() or "investigator.xlsx").name
+    if not excel_name.lower().endswith(".xlsx"):
+        excel_name = "investigator.xlsx"
+    xlsx_path = cdir / excel_name
+
+    # Keep the exported workbook strictly up to date with latest SQLite sheet state
+    try:
+        if sheet:
+            await asyncio.to_thread(
+                sync_state_to_excel,
+                sheet,
+                xlsx_path,
+                template_path=campaign_mgr.template_xlsx,
+            )
+    except Exception:
+        if not xlsx_path.is_file():
+            fallback = cdir / "investigator.xlsx"
+            if fallback.is_file():
+                xlsx_path = fallback
+
+    if not xlsx_path.is_file():
+        raise HTTPException(status_code=404, detail="当前存档尚未生成有效的 .xlsx 角色卡文件")
+
+    inv_name = re.sub(r'[\\/:*?"<>|\r\n]+', "", str(sheet.get("name") or "").strip())
+    camp_title = re.sub(r'[\\/:*?"<>|\r\n]+', "", str(meta.get("title") or "").strip())
+    if inv_name and inv_name != "待车卡":
+        dl_name = f"{inv_name}_{camp_title}.xlsx" if camp_title else f"{inv_name}_角色卡.xlsx"
+    elif camp_title:
+        dl_name = f"{camp_title}_角色卡.xlsx"
+    else:
+        dl_name = excel_name
+    dl_name = dl_name[:96]
+    if not dl_name.lower().endswith(".xlsx"):
+        dl_name += ".xlsx"
+
+    encoded = _url_quote(dl_name)
+    raw = xlsx_path.read_bytes()
+    return Response(
+        content=raw,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"investigator.xlsx\"; filename*=UTF-8''{encoded}",
+            "X-Download-Filename": encoded,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.post("/api/campaigns/{campaign_id}/import-excel")
 async def import_excel_sheet(campaign_id: str, file: UploadFile = File(...)):
     db_check = campaign_mgr.get_db(campaign_id)

@@ -4418,6 +4418,29 @@ def test_emit_npc_speech_sanitizes_spoiler_role_and_prefers_public_role(tmp_path
         assert db.get_core_npc("shadow_1")["name"] == "霍尔·克莱恩"
 
 
+def test_download_investigator_excel_endpoint(tmp_path: Path, monkeypatch):
+    from urllib.parse import unquote
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    meta = cm.create_campaign(preference="下载角色卡测试")
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"title": "测试孤岛"})
+    sheet = db.get_kv("investigator_sheet") or {}
+    sheet["name"] = "林雾"
+    db.set_kv("investigator_sheet", sheet)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    client = TestClient(app_main.app)
+    res = client.get(f"/api/campaigns/{cid}/investigator-excel")
+    assert res.status_code == 200, res.text
+    assert res.content[:2] == b"PK"
+    fname = unquote(res.headers.get("x-download-filename", ""))
+    assert fname == "林雾_测试孤岛.xlsx"
+
+
 
 
 

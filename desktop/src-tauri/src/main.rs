@@ -458,6 +458,70 @@ async fn read_and_cleanup_remote_module_download(path: String) -> Result<tauri::
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[tauri::command]
+async fn save_file_to_downloads(file_name: String, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("导出文件内容为空".into());
+    }
+    if bytes.len() > 50 * 1024 * 1024 {
+        return Err("导出文件超过 50 MB 限制".into());
+    }
+    let dl_dir = {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Downloads"))
+                .unwrap_or_else(|_| std::env::temp_dir())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::env::var("HOME")
+                .map(|p| PathBuf::from(p).join("Downloads"))
+                .unwrap_or_else(|_| std::env::temp_dir())
+        }
+    };
+    std::fs::create_dir_all(&dl_dir).map_err(|e| format!("无法访问下载目录：{e}"))?;
+
+    let raw_name = PathBuf::from(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("investigator.xlsx")
+        .to_string();
+    let cleaned: String = raw_name
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n'))
+        .collect();
+    let safe_name = if cleaned.trim().is_empty() {
+        "investigator.xlsx".to_string()
+    } else {
+        cleaned.trim().to_string()
+    };
+
+    let mut target = dl_dir.join(&safe_name);
+    if target.exists() {
+        let stem = PathBuf::from(&safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("investigator")
+            .to_string();
+        let ext = PathBuf::from(&safe_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        for n in 1..=999 {
+            let cand = dl_dir.join(format!("{stem} ({n}){ext}"));
+            if !cand.exists() {
+                target = cand;
+                break;
+            }
+        }
+    }
+
+    std::fs::write(&target, &bytes).map_err(|e| format!("保存文件失败：{e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
 fn main() {
     let port = pick_local_port();
     let data_dir = standard_data_dir();
@@ -469,6 +533,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             open_module_download_window,
             read_and_cleanup_remote_module_download,
+            save_file_to_downloads,
             close_module_download_window,
             open_external_url,
             set_app_theme

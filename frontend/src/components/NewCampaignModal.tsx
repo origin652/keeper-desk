@@ -289,7 +289,12 @@ export function NewCampaignModal({
     : sourceTab === 'original'
       ? 'original'
       : moduleSource
-  const isFaithfulModule = sourceTab === 'module' && moduleMode === 'faithful'
+  const forceWorldAdaptCore =
+    sourceTab === 'module' &&
+    Boolean(selectedRuleset.moduleSources?.forceWorldAdaptCoreSources) &&
+    (moduleSource === 'cnmods' || moduleSource === 'online_free')
+  const effectiveModuleMode: ModuleMode = forceWorldAdaptCore ? 'reskin' : moduleMode
+  const isFaithfulModule = sourceTab === 'module' && effectiveModuleMode === 'faithful'
   const canStart = isTutorial
     ? true
     : !uploadingMod &&
@@ -841,22 +846,46 @@ export function NewCampaignModal({
                 </div>
               )}
 
-              <div className="field-group">
-                <label className="field-label">模组改编模式</label>
-                <div className="scope-grid" role="radiogroup" aria-label="模组改编模式">
-                  {MODULE_MODE_OPTS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`scope-option ${moduleMode === opt.value ? 'active' : ''}`}
-                      onClick={() => setModuleMode(opt.value)}
-                    >
-                      <strong>{opt.label}</strong>
-                      <span>{opt.desc}</span>
-                    </button>
-                  ))}
+              {forceWorldAdaptCore ? (
+                <div className="field-group">
+                  <label className="field-label">模组改编模式（规则包已锁定）</label>
+                  <div
+                    style={{
+                      padding: '9px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'color-mix(in srgb, var(--accent) 8%, var(--bg-canvas))',
+                      border: '1px solid color-mix(in srgb, var(--accent) 28%, var(--border-subtle))',
+                      fontSize: 12,
+                      lineHeight: 1.6,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <strong style={{ color: 'var(--text-primary)' }}>
+                      强制世界观换貌（保真原模组诡计）
+                    </strong>
+                    ：保留原模组的核心谜题、线索链与人物张力，彻底剥离原地球/人类设定，强制重铸为「
+                    {selectedRuleset.shortName || selectedRuleset.name}
+                    」的世界观、种族、时代器物与规则数值。
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="field-group">
+                  <label className="field-label">模组改编模式</label>
+                  <div className="scope-grid" role="radiogroup" aria-label="模组改编模式">
+                    {MODULE_MODE_OPTS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`scope-option ${moduleMode === opt.value ? 'active' : ''}`}
+                        onClick={() => setModuleMode(opt.value)}
+                      >
+                        <strong>{opt.label}</strong>
+                        <span>{opt.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1116,7 +1145,7 @@ export function NewCampaignModal({
                   archiveRegion,
                   kpDirective: isTutorial ? '' : kpDirective.trim(),
                   moduleOrigin: effectiveOrigin,
-                  moduleMode,
+                  moduleMode: effectiveModuleMode,
                   stagedModuleToken: effectiveOrigin === 'upload' ? stagedModule?.token || '' : '',
                   cnmodsKeyId:
                     effectiveOrigin === 'cnmods' && cnmodsPickMode === 'search'
@@ -1144,11 +1173,13 @@ export function NewCampaignModal({
               {isTutorial
                 ? '立即开始新手引导短团'
                 : sourceTab === 'module'
-                  ? moduleMode === 'faithful'
-                    ? '载入原模组开团'
-                    : moduleMode === 'reskin'
-                      ? '换貌重构开团'
-                      : '启动模组前传演化'
+                  ? forceWorldAdaptCore
+                    ? '世界观重铸开团'
+                    : effectiveModuleMode === 'faithful'
+                      ? '载入原模组开团'
+                      : effectiveModuleMode === 'reskin'
+                        ? '换貌重构开团'
+                        : '启动模组前传演化'
                   : '开始世界演化'}
             </button>
           </div>

@@ -229,6 +229,7 @@ export function App() {
   const [prequelDiscarding, setPrequelDiscarding] = useState(false)
   const [downloadPrompt, setDownloadPrompt] = useState<PrequelDownloadPrompt | null>(null)
   const [downloadError, setDownloadError] = useState('')
+  const [downloadStatusText, setDownloadStatusText] = useState('')
   const lastAutoOpenedDownloadRef = useRef('')
   const [toast, setToast] = useState<string | null>(null)
   const [actMenuOpen, setActMenuOpen] = useState(false)
@@ -363,12 +364,15 @@ export function App() {
         }
       }
     ).__TAURI__?.core?.invoke
+    const isRemote = relayTransport.isRemoteMode()
     if (tauriInvoke) {
       try {
         await tauriInvoke('open_module_download_window', {
           url: prompt.url,
           title: prompt.title,
-          targetDir: prompt.targetDir,
+          targetDir: isRemote ? '' : prompt.targetDir,
+          useLocalTemp: isRemote,
+          campaignId: prompt.campaignId,
         })
         return
       } catch (err) {
@@ -376,6 +380,83 @@ export function App() {
       }
     }
     window.open(prompt.url, '_blank', 'noopener,noreferrer')
+  }, [])
+
+  // In Desktop Remote Client mode, when the local Tauri download popup finishes saving a CNMods
+  // file to the player's PC temp folder, automatically read & upload it over E2EE Relay to the
+  // remote Linux/desktop host so the user never has to locate or manually upload the file.
+  useEffect(() => {
+    const tauriGlobal = (
+      window as unknown as {
+        __TAURI__?: {
+          core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+          event?: {
+            listen?: (
+              event: string,
+              handler: (ev: {
+                payload: { campaignId?: string; path?: string; fileName?: string }
+              }) => void
+            ) => Promise<() => void>
+          }
+        }
+      }
+    ).__TAURI__
+    const listen = tauriGlobal?.event?.listen
+    const invoke = tauriGlobal?.core?.invoke
+    if (!listen || !invoke) return
+
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    void listen('module-download-finished', (ev) => {
+      if (!relayTransport.isRemoteMode()) return
+      const payload = ev?.payload
+      const cid = String(payload?.campaignId || '').trim()
+      const filePath = String(payload?.path || '').trim()
+      const fileName = String(payload?.fileName || 'module.bin').trim() || 'module.bin'
+      if (!cid || !filePath) return
+
+      setDownloadError('')
+      setDownloadStatusText(`已在本机下载完成《${fileName}》，正在加密传给远端主机…`)
+      void (async () => {
+        try {
+          const raw = await invoke('read_and_cleanup_remote_module_download', { path: filePath })
+          const bytes =
+            raw instanceof ArrayBuffer
+              ? new Uint8Array(raw)
+              : ArrayBuffer.isView(raw)
+                ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                : Array.isArray(raw)
+                  ? new Uint8Array(raw as number[])
+                  : null
+          if (!bytes || bytes.byteLength === 0) {
+            throw new Error('未能读取本机下载的模组文件')
+          }
+          const fileBuf = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength
+          ) as ArrayBuffer
+          const file = new File([fileBuf], fileName)
+          await api.uploadModuleDownload(cid, file)
+          setDownloadStatusText('已传给远端主机，正在解析模组正文…')
+        } catch (err) {
+          setDownloadStatusText('')
+          setDownloadError(
+            `本机下载后自动回传远端主机失败：${err instanceof Error ? err.message : String(err)}（可点击「手动选择已下载文件」重试）`
+          )
+        }
+      })()
+    }).then((fn) => {
+      if (disposed) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
   }, [])
 
   const openExternalDownloadUrl = useCallback(async (url: string) => {
@@ -726,6 +807,11 @@ export function App() {
           if (prompt?.url) {
             setDownloadPrompt(prompt)
             setDownloadError('')
+            setDownloadStatusText(
+              relayTransport.isRemoteMode()
+                ? '正在等待当前游玩端下载完成，下载后将自动加密回传给远端主机…'
+                : ''
+            )
             const dedupKey = `${prompt.campaignId}:${prompt.keyId ?? ''}:${prompt.url}`
             if (lastAutoOpenedDownloadRef.current !== dedupKey) {
               lastAutoOpenedDownloadRef.current = dedupKey
@@ -735,6 +821,7 @@ export function App() {
         } else if (type === 'prequel_download_resolved') {
           setDownloadPrompt(null)
           setDownloadError('')
+          setDownloadStatusText('')
           lastAutoOpenedDownloadRef.current = ''
           void closeDownloadPopup()
           const modTitle = String(payload.title ?? payload.fileName ?? '模组')
@@ -3333,6 +3420,7 @@ export function App() {
             }}
             downloadPrompt={downloadPrompt}
             downloadError={downloadError}
+            downloadStatusText={downloadStatusText}
             onReopenDownload={() => {
               if (downloadPrompt) void openDownloadPopup(downloadPrompt)
             }}
@@ -3340,7 +3428,11 @@ export function App() {
               if (downloadPrompt?.url) {
                 void closeDownloadPopup()
                 void openExternalDownloadUrl(downloadPrompt.url)
-                showToast('已在默认浏览器打开下载页，下载到系统「下载」文件夹后将自动接管')
+                showToast(
+                  relayTransport.isRemoteMode()
+                    ? '已在默认浏览器打开下载页，下载完成后请点击「手动选择已下载文件」回传给远端主机'
+                    : '已在默认浏览器打开下载页，下载到系统「下载」文件夹后将自动接管'
+                )
               }
             }}
             onManualUpload={async (file) => {

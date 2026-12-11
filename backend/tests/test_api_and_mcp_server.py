@@ -4229,6 +4229,102 @@ def test_headless_init_pairing_generates_key_and_prints_bundle(tmp_path: Path, m
     assert sm.config.device_name == "Test-Linux-Core"
 
 
+def test_ruleset_force_world_adapt_core_sources_locks_reskin_mode(tmp_path: Path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from app.ruleset_manager import RulesetManager
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    # Create a generic custom ruleset that inherits core sources with forced world adaptation
+    rm = RulesetManager(builtin_root=cm.backend_root / "templates" / "rulesets", data_dir=tmp_path)
+    pack_dir = tmp_path / "rulesets" / "clockwork_realm"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    (pack_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "id": "clockwork_realm",
+                "name": "发条纪元测试规则包",
+                "shortName": "发条纪元",
+                "version": "1.0.0",
+                "moduleSources": {
+                    "inheritCoreSources": True,
+                    "allowFreeGenerate": True,
+                    "allowLocalUpload": True,
+                    "forceWorldAdaptCoreSources": True,
+                    "worldAdaptPrompt": "必须全部转译为蒸汽发条世界观。",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+    monkeypatch.setattr(app_main, "ruleset_mgr", rm)
+
+    scheduled: list[dict] = []
+
+    async def _fake_prequel(*args, **kwargs):
+        scheduled.append({"args": args, "kwargs": kwargs})
+
+    monkeypatch.setattr(app_main, "_run_prequel_background", _fake_prequel)
+
+    client = TestClient(app_main.app)
+    # 1. cnmods with client trying to send 'faithful' MUST be forced to 'reskin'
+    res_cn = client.post(
+        "/api/campaigns",
+        json={
+            "rulesetId": "clockwork_realm",
+            "moduleOrigin": "cnmods",
+            "moduleMode": "faithful",
+            "rulesetEraId": "steam_age",
+        },
+    )
+    assert res_cn.status_code == 200, res_cn.text
+    meta_cn = res_cn.json()["campaign"]
+    assert meta_cn["moduleOrigin"] == "cnmods"
+    assert meta_cn["moduleMode"] == "reskin"
+    assert meta_cn["rulesetEraId"] == "steam_age"
+
+    # 2. online_free with client trying to send 'evolve' MUST also be forced to 'reskin'
+    res_free = client.post(
+        "/api/campaigns",
+        json={
+            "rulesetId": "clockwork_realm",
+            "moduleOrigin": "online_free",
+            "moduleMode": "evolve",
+        },
+    )
+    assert res_free.status_code == 200, res_free.text
+    meta_free = res_free.json()["campaign"]
+    assert meta_free["moduleOrigin"] == "online_free"
+    assert meta_free["moduleMode"] == "reskin"
+
+    # 3. Local upload remains unconstrained (e.g. 'faithful' allowed for native local scenarios)
+    tok = "tok_test_native_mod"
+    app_main._staged_modules[tok] = {
+        "title": "本地原生短团",
+        "fileName": "native.md",
+        "text": "一段足够长的本地原生模组正文内容。" * 10,
+    }
+    res_up = client.post(
+        "/api/campaigns",
+        json={
+            "rulesetId": "clockwork_realm",
+            "moduleOrigin": "upload",
+            "moduleMode": "faithful",
+            "stagedModuleToken": tok,
+        },
+    )
+    assert res_up.status_code == 200, res_up.text
+    meta_up = res_up.json()["campaign"]
+    assert meta_up["moduleOrigin"] == "upload"
+    assert meta_up["moduleMode"] == "faithful"
+
+
+
 
 
 

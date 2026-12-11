@@ -2448,7 +2448,17 @@ async def _run_prequel_background(
             if module_origin in {"original", "upload", "online_free", "cnmods", "ruleset_bundled", "ruleset_remote", "tutorial"}
             else "original"
         )
-        m_mode = module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin"
+        rs_manifest_active = ruleset_mgr.get_manifest(rs_id, snapshot=rs_snap)
+        ms_cfg = rs_manifest_active.get("moduleSources") or {}
+        force_world_adapt_core = bool(ms_cfg.get("forceWorldAdaptCoreSources")) and origin in {
+            "cnmods",
+            "online_free",
+        }
+        m_mode = (
+            "reskin"
+            if force_world_adapt_core
+            else (module_mode if module_mode in {"faithful", "reskin", "evolve"} else "reskin")
+        )
 
         # FAST TUTORIAL MODE BOOT: skip random prequel evolution & full-screen worldgen loader — stream opening directly into chat!
         if tutorial_mode:
@@ -2813,22 +2823,49 @@ async def _run_prequel_background(
                 "全部落盘完成后，只回复“前传归档完成”即可。"
             )
         elif origin != "original" and m_mode == "reskin":
-            prequel_prompt = (
-                "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
-                "现在开始【已有模组 · 换貌微调模式建档】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
-                f"- {pref_clause}\n"
-                f"{directive_line}"
-                f"- {scope_clause}\n"
-                f"- {real_clause}\n"
-                f"- {spark_clause}\n"
-                "请按以下流程完成换貌重构并落盘：\n"
-                "1. 调用 `read_play_history()` 检查避重记录，并调用 `read_source_module(offset=0, limit=8000)`（若 `hasMore=True` 分段读完）吃透参考模组的核心谜题骨架、线索链、人物张力与超自然核心。\n"
-                "2. **保留原模组的核心诡计骨架与真相机制，彻底更换时代、地点、人名与外壳面貌**，并按需联网核对新年代的时代特征与人物身份：\n"
-                "   - **硬性文化肌理对齐原则（严禁生搬硬套）**：新选的时代、地域、宗教信仰、行业制度与社会肌理必须与原模组骨架**天然严丝合缝**；若原模组具有强烈欧美宗教/殖民/特定机构底色，应在同文化圈内更换恰当的时代与地域，**绝不强行嫁接到文化肌理对不上的地区（例如硬把欧美教区模组生搬到中国民国）**；仅当底层机制具有普适性且能自然严丝合缝落地时，才可跨文化移栽。\n"
-                "3. 按换貌后的新人物表调用 `register_core_npc` 登记核心角色档案、专属 `voice_profile` 与初始第一人称记忆（保持原模组核心冲突清晰，不破坏原谜题结构）。\n"
-                "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘换貌后的双层真相与开局现状；调用 `update_campaign_meta(...)` 填好全新标题、时代、地点、起始游戏时间、天气、贴合新舞台的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 记录四维避重标签。\n"
-                "全部落盘完成后，只回复“前传归档完成”即可。"
+            use_cross_world_reskin = (rs_id != BUILTIN_COC7E_ID) and (
+                force_world_adapt_core or origin in {"cnmods", "online_free"}
             )
+            if use_cross_world_reskin:
+                rs_display_name = str(rs_manifest_active.get("name") or rs_id)
+                custom_adapt_prompt = str(ms_cfg.get("worldAdaptPrompt") or "").strip()
+                custom_adapt_line = f"   - **本规则包专属转译守则**：{custom_adapt_prompt}\n" if custom_adapt_prompt else ""
+                prequel_prompt = (
+                    "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+                    f"现在开始【已有模组 · 强制跨世界观重铸模式建档（目标规则包：{rs_display_name}）】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                    f"- {pref_clause}\n"
+                    f"{directive_line}"
+                    f"- {scope_clause}\n"
+                    f"- {real_clause}\n"
+                    f"- {spark_clause}\n"
+                    "请按以下流程保留原模组核心诡计骨架，并彻底重铸为当前规则包世界观：\n"
+                    "1. 调用 `read_play_history()` 检查避重记录，并调用 `read_source_module(offset=0, limit=8000)`（若 `hasMore=True` 分段读完）吃透参考模组的核心谜题骨架、线索链、时间压力、人物张力与异常机制。\n"
+                    f"2. **强制跨世界观彻底重铸（严禁残留原地球/人类设定）**：\n"
+                    "   - **保诡计骨架，彻底换骨**：完整保留原模组的核心推理诡计、真相因果链与线索闭环，但必须将原模组中的一切**人类身份、地球国家与地名、现实年代、地球宗教、热兵器枪械、现代电子通讯、地球货币与现实专有名词**彻底剥离，全部重铸为当前规则包及所选时代背景下天然自洽的本土种族、地理、组织、行业、工艺/魔法与社会肌理；\n"
+                    "   - **功能等价抽象转译（严禁生硬贴皮）**：切忌仅把人类姓名机械改成奇幻名。若原模组核心机制依赖现代手机、监控录像、热兵器或现实教派等载体，请抽离其底层信息传递/物理约束功能，改写为当前规则包世界观下顺理成章的等价造物、法术/机关或生态机制；\n"
+                    "   - **规则与数值全面对齐**：所有核心角色、生物/异象、法术、道具、技能检定与理智威胁必须对齐当前规则包的知识库与规则（不确定时主动调用 `query_ruleset_kb` 或 `search_ruleset_wiki` 核实，禁止凭记忆瞎编）；\n"
+                    f"{custom_adapt_line}"
+                    "3. 按重铸后的新人物表调用 `register_core_npc` 登记核心角色档案、贴合本世界观的专属 `voice_profile` 与初始第一人称记忆（保持原模组核心冲突清晰，不破坏原谜题结构）。\n"
+                    "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘重铸后的双层真相、线索链与开局现状（**严禁在备忘录、真相档案或人物记忆中残留原地球模组的原人名、原地名或“改编自某模组”字样**）；调用 `update_campaign_meta(...)` 填好全新标题、本规则包时代、地点、起始游戏时间、天气、贴合本世界观的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 记录避重标签。\n"
+                    "全部落盘完成后，只回复“前传归档完成”即可。"
+                )
+            else:
+                prequel_prompt = (
+                    "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
+                    "现在开始【已有模组 · 换貌微调模式建档】（本次前传会话用完即抛弃，所有成果必须完整落盘至工具数据库，**无需输出面向玩家的开局简报正文**）：\n"
+                    f"- {pref_clause}\n"
+                    f"{directive_line}"
+                    f"- {scope_clause}\n"
+                    f"- {real_clause}\n"
+                    f"- {spark_clause}\n"
+                    "请按以下流程完成换貌重构并落盘：\n"
+                    "1. 调用 `read_play_history()` 检查避重记录，并调用 `read_source_module(offset=0, limit=8000)`（若 `hasMore=True` 分段读完）吃透参考模组的核心谜题骨架、线索链、人物张力与超自然核心。\n"
+                    "2. **保留原模组的核心诡计骨架与真相机制，彻底更换时代、地点、人名与外壳面貌**，并按需联网核对新年代的时代特征与人物身份：\n"
+                    "   - **硬性文化肌理对齐原则（严禁生搬硬套）**：新选的时代、地域、宗教信仰、行业制度与社会肌理必须与原模组骨架**天然严丝合缝**；若原模组具有强烈欧美宗教/殖民/特定机构底色，应在同文化圈内更换恰当的时代与地域，**绝不强行嫁接到文化肌理对不上的地区（例如硬把欧美教区模组生搬到中国民国）**；仅当底层机制具有普适性且能自然严丝合缝落地时，才可跨文化移栽。\n"
+                    "3. 按换貌后的新人物表调用 `register_core_npc` 登记核心角色档案、专属 `voice_profile` 与初始第一人称记忆（保持原模组核心冲突清晰，不破坏原谜题结构）。\n"
+                    "4. 调用 `update_kp_memo(memo_markdown=..., truth_archive_markdown=...)` 完整落盘换貌后的双层真相与开局现状；调用 `update_campaign_meta(...)` 填好全新标题、时代、地点、起始游戏时间、天气、贴合新舞台的 `dialogue_style`，并将 `status` 设为 `'chargen'`；调用 `append_play_history(...)` 记录四维避重标签。\n"
+                    "全部落盘完成后，只回复“前传归档完成”即可。"
+                )
         elif origin != "original" and m_mode == "evolve":
             prequel_prompt = (
                 "请先阅读工作区 `.agents/skills/coc7-kp/SKILL.md` 及 `.agents/skills/coc7-kp/references/prequel_setup.md`。\n\n"
@@ -3244,7 +3281,16 @@ async def create_campaign(req: CreateCampaignReq):
             else "original"
         )
     )
-    m_mode = req.moduleMode if req.moduleMode in {"faithful", "reskin", "evolve"} else "reskin"
+    ms_cfg_create = rs_manifest.get("moduleSources") or {}
+    force_world_adapt_create = bool(ms_cfg_create.get("forceWorldAdaptCoreSources")) and origin in {
+        "cnmods",
+        "online_free",
+    }
+    m_mode = (
+        "reskin"
+        if force_world_adapt_create
+        else (req.moduleMode if req.moduleMode in {"faithful", "reskin", "evolve"} else "reskin")
+    )
     src_title = ""
     src_text = ""
     src_key = ""

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::webview::{DownloadEvent, NewWindowResponse};
-use tauri::{Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -292,12 +292,18 @@ async fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn remote_module_download_root() -> PathBuf {
+    std::env::temp_dir().join("keeper-desk-remote-dl")
+}
+
 #[tauri::command]
 async fn open_module_download_window(
     app: tauri::AppHandle,
     url: String,
     title: String,
     target_dir: String,
+    use_local_temp: Option<bool>,
+    campaign_id: Option<String>,
 ) -> Result<String, String> {
     let parsed_url: tauri::Url = url
         .trim()
@@ -308,7 +314,25 @@ async fn open_module_download_window(
         return Err("仅支持 http/https 下载链接".into());
     }
 
-    let dest_dir = PathBuf::from(target_dir.trim());
+    let is_remote_temp = use_local_temp.unwrap_or(false) || target_dir.trim().is_empty();
+    let cid_str = campaign_id.unwrap_or_default();
+    let dest_dir = if is_remote_temp {
+        let safe_cid: String = cid_str
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        let folder = if safe_cid.is_empty() {
+            "session".to_string()
+        } else {
+            safe_cid
+        };
+        let d = remote_module_download_root().join(folder);
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    } else {
+        PathBuf::from(target_dir.trim())
+    };
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
     let done_marker = dest_dir.join("_download_done.json");
     let _ = std::fs::remove_file(&done_marker);
@@ -327,6 +351,8 @@ async fn open_module_download_window(
     let dest_for_cb = dest_dir.clone();
     let marker_for_cb = done_marker.clone();
     let app_for_new_win = app.clone();
+    let app_for_emit = app.clone();
+    let cid_for_cb = cid_str;
 
     // Standard Chrome Desktop UA + clean incognito jar + native on_new_window redirect so
     // target="_blank" download links (e.g. Lanzou's iframe buttons) navigate inside this
@@ -372,12 +398,17 @@ async fn open_module_download_window(
                             .unwrap_or("")
                             .to_string();
                         let payload = serde_json::json!({
+                            "campaignId": cid_for_cb,
                             "path": saved_path.to_string_lossy().to_string(),
                             "fileName": fname,
                         });
-                        let tmp_marker = dest_for_cb.join("_download_done.tmp");
-                        if std::fs::write(&tmp_marker, payload.to_string()).is_ok() {
-                            let _ = std::fs::rename(&tmp_marker, &marker_for_cb);
+                        if is_remote_temp {
+                            let _ = app_for_emit.emit_to("main", "module-download-finished", payload);
+                        } else {
+                            let tmp_marker = dest_for_cb.join("_download_done.tmp");
+                            if std::fs::write(&tmp_marker, payload.to_string()).is_ok() {
+                                let _ = std::fs::rename(&tmp_marker, &marker_for_cb);
+                            }
                         }
                         let win = webview.window();
                         std::thread::spawn(move || {
@@ -403,6 +434,30 @@ async fn open_module_download_window(
     Ok(dest_dir.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+async fn read_and_cleanup_remote_module_download(path: String) -> Result<tauri::ipc::Response, String> {
+    let root = remote_module_download_root();
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|_| "未找到本机临时下载目录".to_string())?;
+    let canon_path = std::fs::canonicalize(PathBuf::from(path.trim()))
+        .map_err(|e| format!("读取下载文件失败：{e}"))?;
+    if !canon_path.starts_with(&canon_root) || !canon_path.is_file() {
+        return Err("非法下载文件路径".into());
+    }
+    let meta = std::fs::metadata(&canon_path).map_err(|e| format!("读取文件属性失败：{e}"))?;
+    if meta.len() == 0 {
+        let _ = std::fs::remove_file(&canon_path);
+        return Err("下载的文件为空".into());
+    }
+    if meta.len() > 50 * 1024 * 1024 {
+        let _ = std::fs::remove_file(&canon_path);
+        return Err("模组文件超过 50 MB 限制".into());
+    }
+    let bytes = std::fs::read(&canon_path).map_err(|e| format!("读取下载文件失败：{e}"))?;
+    let _ = std::fs::remove_file(&canon_path);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 fn main() {
     let port = pick_local_port();
     let data_dir = standard_data_dir();
@@ -413,6 +468,7 @@ fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             open_module_download_window,
+            read_and_cleanup_remote_module_download,
             close_module_download_window,
             open_external_url,
             set_app_theme

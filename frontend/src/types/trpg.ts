@@ -502,6 +502,8 @@ export interface RulesetManifest {
     allowLocalUpload?: boolean
     bundledScenariosDir?: string
     remoteSources?: RulesetRemoteModuleSource[]
+    forceWorldAdaptCoreSources?: boolean
+    worldAdaptPrompt?: string
   }
   ui?: {
     showRulesTab?: boolean

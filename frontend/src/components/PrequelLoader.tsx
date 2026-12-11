@@ -26,6 +26,7 @@ interface PrequelLoaderProps {
   discarding?: boolean
   downloadPrompt?: PrequelDownloadPrompt | null
   downloadError?: string
+  downloadStatusText?: string
   onReopenDownload?: () => void
   onOpenExternalBrowser?: () => void
   onManualUpload?: (file: File) => void
@@ -58,6 +59,7 @@ export function PrequelLoader({
   discarding = false,
   downloadPrompt,
   downloadError,
+  downloadStatusText,
   onReopenDownload,
   onOpenExternalBrowser,
   onManualUpload,
@@ -139,7 +141,9 @@ export function PrequelLoader({
 
             <div className="prequel-download-status">
               <Loader2 size={14} className="spin" />
-              <span>正在监听下载完成事件，获取到文件后立即续接前传演化…</span>
+              <span>
+                {downloadStatusText || '正在监听下载完成事件，获取到文件后立即续接前传演化…'}
+              </span>
             </div>
 
             {downloadError && (

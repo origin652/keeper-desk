@@ -239,7 +239,14 @@ export function MapBoardView({
     moved: boolean
     lastPos?: { x: number; y: number }
   } | null>(null)
-  const panningRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const panningRef = useRef<{
+    startX: number
+    startY: number
+    origX: number
+    origY: number
+    moved: boolean
+    tapRoomId?: string
+  } | null>(null)
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
   const pinchRef = useRef<{
     startDist: number
@@ -480,6 +487,14 @@ export function MapBoardView({
         worldMidX: (midVb.x - 410 - curP.x) / curZ + 410,
         worldMidY: (midVb.y - 260 - curP.y) / curZ + 260,
       }
+      // Capture all active pointers once a real two-finger pinch begins
+      for (const pid of activePointersRef.current.keys()) {
+        try {
+          svgEl.setPointerCapture(pid)
+        } catch {
+          // ignore
+        }
+      }
       return true
     }
 
@@ -500,18 +515,21 @@ export function MapBoardView({
 
     const onBgPointerDown = (ev: React.PointerEvent<SVGSVGElement>) => {
       activePointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
-      try {
-        ev.currentTarget.setPointerCapture(ev.pointerId)
-      } catch {
-        // ignore
-      }
       if (beginPinchIfTwoPointers(ev.currentTarget)) return
-      if ((ev.target as HTMLElement).closest?.('[data-map-node]')) return
+      const nodeEl = (ev.target as Element).closest?.('[data-map-node]')
+      const nodeId = nodeEl?.getAttribute('data-map-node') || ''
+      // On macro view, nodes manage their own pointerdown/drag/dblclick
+      if (nodeEl && !activeBuilding) return
+      // Do NOT call setPointerCapture on pointerdown — capturing immediately redirects
+      // synthesized click/dblclick events away from child <g> room elements in Chromium/WebView.
+      // Capture only once drag distance exceeds threshold in onSvgPointerMove.
       panningRef.current = {
         startX: ev.clientX,
         startY: ev.clientY,
         origX: panRef.current.x,
         origY: panRef.current.y,
+        moved: false,
+        tapRoomId: activeBuilding && nodeId ? nodeId : undefined,
       }
     }
 
@@ -544,6 +562,11 @@ export function MapBoardView({
           const dist = Math.hypot(ev.clientX - drag.startClientX, ev.clientY - drag.startClientY)
           if (dist < 4) return
           drag.moved = true
+          try {
+            ev.currentTarget.setPointerCapture(ev.pointerId)
+          } catch {
+            // ignore
+          }
         }
         const pt = clientToSvg(ev.currentTarget, ev.clientX, ev.clientY)
         const nx = Math.round(Math.max(-5000, Math.min(5000, pt.x + drag.dx)))
@@ -554,6 +577,16 @@ export function MapBoardView({
         setDragPos((prev) => ({ ...prev, [dragId]: nextPt }))
       } else if (panningRef.current) {
         const panState = panningRef.current
+        if (!panState.moved) {
+          const dist = Math.hypot(ev.clientX - panState.startX, ev.clientY - panState.startY)
+          if (dist < 5) return
+          panState.moved = true
+          try {
+            ev.currentTarget.setPointerCapture(ev.pointerId)
+          } catch {
+            // ignore
+          }
+        }
         const r = ev.currentTarget.getBoundingClientRect()
         const vbScale = Math.max(0.0001, Math.min(r.width / 820, r.height / 520))
         updateViewport(zoomRef.current, {
@@ -584,6 +617,7 @@ export function MapBoardView({
               startY: remaining.y,
               origX: panRef.current.x,
               origY: panRef.current.y,
+              moved: true,
             }
           } else {
             panningRef.current = null
@@ -605,7 +639,11 @@ export function MapBoardView({
         }
       }
       if (panningRef.current && activePointersRef.current.size === 0) {
+        const tapRoomId = !panningRef.current.moved ? panningRef.current.tapRoomId : undefined
         panningRef.current = null
+        if (tapRoomId) {
+          setSelectedId(tapRoomId)
+        }
       }
     }
 
@@ -770,11 +808,6 @@ export function MapBoardView({
                         const svgEl = ev.currentTarget.ownerSVGElement
                         if (!svgEl) return
                         activePointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY })
-                        try {
-                          svgEl.setPointerCapture(ev.pointerId)
-                        } catch {
-                          // ignore
-                        }
                         if (beginPinchIfTwoPointers(svgEl)) return
                         setSelectedId(n.id)
                         const pt = clientToSvg(svgEl, ev.clientX, ev.clientY)

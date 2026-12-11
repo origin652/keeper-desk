@@ -389,7 +389,9 @@ export function App() {
               addListener: (
                 eventName: string,
                 listenerFunc: (data: Record<string, unknown>) => void
-              ) => Promise<{ remove: () => Promise<void> }>
+              ) =>
+                | { remove: () => Promise<void> | void }
+                | Promise<{ remove: () => Promise<void> | void }>
             }
           }
         }
@@ -520,80 +522,94 @@ export function App() {
     if (!androidDl?.addListener) return
 
     let disposed = false
-    let finishHandle: { remove: () => Promise<void> } | null = null
-    let errHandle: { remove: () => Promise<void> } | null = null
+    let finishHandle: { remove: () => Promise<void> | void } | null = null
+    let errHandle: { remove: () => Promise<void> | void } | null = null
 
-    void androidDl
-      .addListener('moduleDownloadFinished', (payload) => {
-        const cid = String(payload?.campaignId || '').trim()
-        const filePath = String(payload?.path || '').trim()
-        const fileName = String(payload?.fileName || 'module.zip').trim() || 'module.zip'
-        if (!cid || !filePath) return
+    try {
+      void Promise.resolve(
+        androidDl.addListener('moduleDownloadFinished', (payload) => {
+          const cid = String(payload?.campaignId || '').trim()
+          const filePath = String(payload?.path || '').trim()
+          const fileName = String(payload?.fileName || 'module.zip').trim() || 'module.zip'
+          if (!cid || !filePath) return
 
-        setDownloadError('')
-        setDownloadStatusText(`已在手机端下载完成《${fileName}》，正在加密传给远端主机…`)
-        void (async () => {
-          try {
-            const parts: BlobPart[] = []
-            let offset = 0
-            const chunkSize = 1024 * 1024
-            while (true) {
-              const chunk = await androidDl.readDownloadChunk({
-                path: filePath,
-                offset,
-                length: chunkSize,
-              })
-              if (chunk.base64) {
-                const binStr = atob(chunk.base64)
-                const arr = new Uint8Array(binStr.length)
-                for (let i = 0; i < binStr.length; i++) {
-                  arr[i] = binStr.charCodeAt(i)
-                }
-                parts.push(arr.buffer)
-              }
-              offset += chunk.bytesRead
-              if (chunk.eof || chunk.bytesRead <= 0) break
-            }
-            if (parts.length === 0) {
-              throw new Error('未能读取手机端缓存的模组文件')
-            }
-            const file = new File(parts, fileName)
-            await api.uploadModuleDownload(cid, file)
-            setDownloadStatusText('已传给远端主机，正在解析模组正文…')
-          } catch (err) {
-            setDownloadStatusText('')
-            setDownloadError(
-              `手机端下载后自动回传失败：${err instanceof Error ? err.message : String(err)}（可点击「手动选择已下载文件」重试）`
-            )
-          } finally {
+          setDownloadError('')
+          setDownloadStatusText(`已在手机端下载完成《${fileName}》，正在加密传给远端主机…`)
+          void (async () => {
             try {
-              await androidDl.cleanupDownload({ path: filePath })
-            } catch {
-              // ignore cleanup errors
+              const parts: BlobPart[] = []
+              let offset = 0
+              const chunkSize = 1024 * 1024
+              while (true) {
+                const chunk = await androidDl.readDownloadChunk({
+                  path: filePath,
+                  offset,
+                  length: chunkSize,
+                })
+                if (chunk.base64) {
+                  const binStr = atob(chunk.base64)
+                  const arr = new Uint8Array(binStr.length)
+                  for (let i = 0; i < binStr.length; i++) {
+                    arr[i] = binStr.charCodeAt(i)
+                  }
+                  parts.push(arr.buffer)
+                }
+                offset += chunk.bytesRead
+                if (chunk.eof || chunk.bytesRead <= 0) break
+              }
+              if (parts.length === 0) {
+                throw new Error('未能读取手机端缓存的模组文件')
+              }
+              const file = new File(parts, fileName)
+              await api.uploadModuleDownload(cid, file)
+              setDownloadStatusText('已传给远端主机，正在解析模组正文…')
+            } catch (err) {
+              setDownloadStatusText('')
+              setDownloadError(
+                `手机端下载后自动回传失败：${err instanceof Error ? err.message : String(err)}（可点击「手动选择已下载文件」重试）`
+              )
+            } finally {
+              try {
+                await androidDl.cleanupDownload({ path: filePath })
+              } catch {
+                // ignore cleanup errors
+              }
             }
-          }
-        })()
-      })
-      .then((h) => {
-        if (disposed) void h.remove()
-        else finishHandle = h
-      })
+          })()
+        })
+      )
+        .then((h) => {
+          if (!h) return
+          if (disposed) void h.remove?.()
+          else finishHandle = h
+        })
+        .catch(() => {})
 
-    void androidDl
-      .addListener('moduleDownloadError', (payload) => {
-        const msg = String(payload?.error || '下载失败')
-        setDownloadStatusText('')
-        setDownloadError(`内置弹窗下载出错：${msg}`)
-      })
-      .then((h) => {
-        if (disposed) void h.remove()
-        else errHandle = h
-      })
+      void Promise.resolve(
+        androidDl.addListener('moduleDownloadError', (payload) => {
+          const msg = String(payload?.error || '下载失败')
+          setDownloadStatusText('')
+          setDownloadError(`内置弹窗下载出错：${msg}`)
+        })
+      )
+        .then((h) => {
+          if (!h) return
+          if (disposed) void h.remove?.()
+          else errHandle = h
+        })
+        .catch(() => {})
+    } catch (err) {
+      console.warn('Failed to attach Android ModuleDownload listeners:', err)
+    }
 
     return () => {
       disposed = true
-      if (finishHandle) void finishHandle.remove()
-      if (errHandle) void errHandle.remove()
+      try {
+        if (finishHandle) void finishHandle.remove?.()
+        if (errHandle) void errHandle.remove?.()
+      } catch {
+        // ignore
+      }
     }
   }, [getAndroidModuleDownloadPlugin])
 

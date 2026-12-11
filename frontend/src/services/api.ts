@@ -466,6 +466,60 @@ export const api = {
     ),
 
   uploadModuleDownload: async (campaignId: string, file: File) => {
+    // Fast path for Desktop Remote Client: extract module text locally via the PC's own
+    // sidecar so a 30MB image-heavy .zip turns into ~40KB of plain text over E2EE Relay.
+    if (relayTransport.isRemoteMode()) {
+      const localBase = getApiBase()
+      if (localBase.startsWith('http://127.0.0.1:')) {
+        try {
+          const localFd = new FormData()
+          localFd.append('file', file)
+          const localRes = await fetch(`${localBase}/api/modules/extract-text`, {
+            method: 'POST',
+            body: localFd,
+          })
+          if (localRes.ok) {
+            const extracted = (await localRes.json()) as {
+              ok?: boolean
+              fileName?: string
+              text?: string
+              charCount?: number
+            }
+            if (extracted.text && extracted.text.trim().length >= 80) {
+              return await apiJson<{ ok: boolean; fileName: string; charCount: number }>(
+                `/api/campaigns/${campaignId}/module-download/text`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    fileName: extracted.fileName || file.name,
+                    text: extracted.text,
+                  }),
+                }
+              )
+            }
+          } else {
+            let localDetail = ''
+            try {
+              const j = (await localRes.json()) as { detail?: string }
+              if (j.detail) localDetail = j.detail
+            } catch {
+              // ignore
+            }
+            // If the local sidecar already parsed the archive and explicitly found it invalid/empty,
+            // surface that actionable error immediately instead of uploading 30MB to get the same error.
+            if (localRes.status === 400 && localDetail) {
+              throw new Error(localDetail)
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && (err.message.includes('解析模组') || err.message.includes('提取出足够') || err.message.includes('超过 50 MB'))) {
+            throw err
+          }
+          // Otherwise fall back cleanly to raw binary upload over E2EE Relay
+        }
+      }
+    }
+
     const fd = new FormData()
     fd.append('file', file)
     const res = await apiFetch(`/api/campaigns/${campaignId}/module-download/upload`, {

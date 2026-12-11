@@ -2020,6 +2020,46 @@ async def module_download_action(campaign_id: str, req: ModuleDownloadActionReq)
     return {"ok": True, "action": act}
 
 
+class ModuleDownloadTextReq(BaseModel):
+    fileName: str = "module.txt"
+    text: str
+
+
+@app.post("/api/modules/extract-text")
+async def extract_module_text_local(file: UploadFile = File(...)):
+    """Extract plain module text locally (used by Desktop Remote Client to avoid uploading giant image-heavy zips)."""
+    raw_name = Path(file.filename or "module.bin").name
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="上传的文件为空")
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="模组文件不能超过 50 MB")
+    try:
+        text = await asyncio.to_thread(extract_module_file_text, data, raw_name, 80000)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析模组文件失败：{exc}")
+    if len(text.strip()) < 80:
+        raise HTTPException(status_code=400, detail="未能从该文件中提取出足够的有效正文（若为纯图片或加密压缩包请先解压/处理）")
+    return {"ok": True, "fileName": raw_name, "text": text, "charCount": len(text)}
+
+
+@app.post("/api/campaigns/{campaign_id}/module-download/text")
+async def module_download_submit_text(campaign_id: str, req: ModuleDownloadTextReq):
+    """Accept already-extracted module text from a remote desktop client over E2EE Relay."""
+    slot = _pending_module_downloads.get(campaign_id)
+    if not slot:
+        raise HTTPException(status_code=404, detail="当前没有等待中的模组下载任务")
+    text = str(req.text or "")[:80000]
+    if len(text.strip()) < 80:
+        raise HTTPException(status_code=400, detail="提取出的模组正文不足，请重新下载或手动上传文档")
+    raw_name = Path(req.fileName or "module.txt").name
+    slot["manual_text"] = text
+    slot["manual_file_name"] = raw_name
+    slot["action"] = "manual_upload"
+    slot["event"].set()
+    return {"ok": True, "fileName": raw_name, "charCount": len(text)}
+
+
 @app.post("/api/campaigns/{campaign_id}/module-download/upload")
 async def module_download_manual_upload(campaign_id: str, file: UploadFile = File(...)):
     slot = _pending_module_downloads.get(campaign_id)

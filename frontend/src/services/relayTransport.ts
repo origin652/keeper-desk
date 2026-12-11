@@ -565,6 +565,13 @@ class RemoteRelayTransport {
     const msgId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
     const total = Math.ceil(cipher.length / MAX_CHUNK_CHARS)
     for (let idx = 0; idx < total; idx++) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        throw new Error('上传过程中远程中继连接已断开，请重试')
+      }
+      // Pace large multi-chunk uploads so Cloudflare Durable Object WebSockets don't drop frames
+      while (this.ws.readyState === WebSocket.OPEN && this.ws.bufferedAmount > 1_000_000) {
+        await new Promise<void>((r) => window.setTimeout(r, 15))
+      }
       const data = cipher.slice(idx * MAX_CHUNK_CHARS, (idx + 1) * MAX_CHUNK_CHARS)
       this.ws.send(JSON.stringify({ type: 'c2h_chunk', reqId, msgId, idx, total, data }))
     }

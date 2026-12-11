@@ -363,12 +363,24 @@ class RelayHostClient:
             idx = int(frame.get("idx", -1))
             total = int(frame.get("total", 0))
             data = frame.get("data")
-            if not msg_id or idx < 0 or total <= 0 or total > 64 or not isinstance(data, str):
+            if not msg_id or idx < 0 or total <= 0 or total > 512 or not isinstance(data, str):
+                logger.warning(
+                    "Relay dropped invalid/oversized c2h_chunk (msgId=%s idx=%s total=%s)",
+                    msg_id,
+                    idx,
+                    total,
+                )
                 return
+            now = time.time()
+            # Prune stale incomplete chunk buckets older than 180s
+            stale_keys = [k for k, v in self._incoming_chunks.items() if now - float(v.get("ts", 0)) > 180.0]
+            for sk in stale_keys:
+                self._incoming_chunks.pop(sk, None)
             ckey = (client_id, msg_id)
             bucket = self._incoming_chunks.setdefault(
-                ckey, {"total": total, "parts": {}, "ts": time.time()}
+                ckey, {"total": total, "parts": {}, "ts": now}
             )
+            bucket["ts"] = now
             bucket["parts"][idx] = data
             if len(bucket["parts"]) >= total:
                 self._incoming_chunks.pop(ckey, None)

@@ -4459,6 +4459,167 @@ def test_sanitize_leaked_thought_strips_hallucinated_user_request_envelope():
     assert "隐性执业锚点" not in cleaned
 
 
+def test_virtual_teammate_full_lifecycle_coop_roll_errand_and_blind_ask(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from mcp_server import server as mcp_srv
+
+    cm = CampaignManager(Path(__file__).resolve().parents[2], data_dir=tmp_path)
+    monkeypatch.setattr(app_main, "campaign_mgr", cm)
+
+    # Create a guest-star source campaign with a completed investigator
+    src_meta = cm.create_campaign(preference="老卡来源团")
+    src_db = cm.get_db(src_meta["id"])
+    src_sheet = src_db.get_kv("investigator_sheet") or {}
+    src_sheet["name"] = "陆远航"
+    src_sheet["occupation"] = "老练海员"
+    src_db.set_kv("investigator_sheet", src_sheet)
+
+    # Create main campaign with 2 virtual teammate slots in chargen
+    meta = cm.create_campaign(preference="多人团单人模式测试", teammate_slots=2)
+    cid = meta["id"]
+    db = cm.get_db(cid)
+    db.update_meta({"status": "chargen", "title": "雾岛灯塔"})
+    db.set_kv("truth_archive", "绝密真相：灯塔守望者是深潜者混血。")
+    db.set_kv("kp_memo", "暗仓备忘：地下室藏着仪式祭坛。")
+
+    client = TestClient(app_main.app)
+
+    # 1. Auto-generate complementary teammate #1 (0 LLM tokens)
+    r_gen = client.post(f"/api/campaigns/{cid}/teammates/auto-generate")
+    assert r_gen.status_code == 200, r_gen.text
+    tm1 = r_gen.json()["teammate"]
+    assert tm1["status"] == "following"
+    assert len(r_gen.json()["teammates"]) == 1
+
+    # 2. Link existing campaign card as guest-star teammate #2
+    r_link = client.post(
+        f"/api/campaigns/{cid}/teammates/link-existing",
+        json={"sourceCampaignId": src_meta["id"]},
+    )
+    assert r_link.status_code == 200, r_link.text
+    tm2 = r_link.json()["teammate"]
+    assert tm2["name"] == "陆远航"
+    assert len(r_link.json()["teammates"]) == 2
+
+    # Slot cap enforced (max 2)
+    r_over = client.post(f"/api/campaigns/{cid}/teammates/auto-generate")
+    assert r_over.status_code == 400
+
+    # Delete #2 during chargen allowed
+    r_del = client.delete(f"/api/campaigns/{cid}/teammates/{tm2['id']}")
+    assert r_del.status_code == 200
+    assert len(r_del.json()["teammates"]) == 1
+
+    # 3. Once status switches to active, adding/deleting teammates is strictly locked!
+    db.update_meta({"status": "active"})
+    assert client.post(f"/api/campaigns/{cid}/teammates/auto-generate").status_code == 400
+    assert client.delete(f"/api/campaigns/{cid}/teammates/{tm1['id']}").status_code == 400
+
+    # 4. Co-op substitute roll uses teammate's skill value (0 extra LLM tokens)
+    roll_id = "roll-tm-01"
+    db.create_pending_roll(
+        roll_id,
+        {
+            "id": roll_id,
+            "kind": "skill",
+            "title": "医学诊断",
+            "skillName": "医学",
+            "skillValue": 5,
+            "difficulty": "regular",
+            "bonusPenalty": 0,
+            "reason": "查看伤口特征",
+            "allowLuck": True,
+            "allowPush": True,
+        },
+    )
+    r_roll = client.post(
+        f"/api/campaigns/{cid}/dice/{roll_id}/roll",
+        json={"teammateId": tm1["id"], "assistMode": "substitute"},
+    )
+    assert r_roll.status_code == 200, r_roll.text
+    prev = r_roll.json()
+    assert prev["teammateId"] == tm1["id"]
+    assert prev["assistMode"] == "substitute"
+    assert prev["skillValue"] >= 1
+
+    # 5. Split-party errand MCP tools: dispatch -> blocked from on-site roll -> resolve multi-step real rolls
+    cdir = cm.campaign_dir(cid)
+    with mcp_srv.use_campaign_context(db, cdir, cm.history_file, bridge_url=""):
+        disp = mcp_srv.dispatch_teammate_errand(
+            teammate_id=tm1["id"],
+            destination="市政档案馆",
+            goal="翻查十年前灯塔失火记录",
+            expected_minutes=45,
+        )
+        assert disp["ok"] is True
+        assert disp["status"] == "dispatched"
+
+        # While dispatched, teammate cannot substitute an on-site roll
+        db.create_pending_roll(
+            "roll-tm-02",
+            {
+                "id": "roll-tm-02",
+                "kind": "skill",
+                "title": "现场侦查",
+                "skillName": "侦查",
+                "skillValue": 50,
+                "difficulty": "regular",
+                "bonusPenalty": 0,
+                "reason": "检查门锁",
+            },
+        )
+        r_blk = client.post(
+            f"/api/campaigns/{cid}/dice/roll-tm-02/roll",
+            json={"teammateId": tm1["id"], "assistMode": "substitute"},
+        )
+        assert r_blk.status_code == 400
+
+        res_err = mcp_srv.resolve_teammate_errand(
+            teammate_id=tm1["id"],
+            steps=[
+                {"step": "查阅旧报纸缩微胶片", "skillName": "图书馆使用", "difficulty": "regular"},
+                {"step": "避开下班管理员离开", "skillName": "潜行", "difficulty": "hard"},
+            ],
+            summary="带回两页影印件，但惊动了值班员。",
+            san_delta=-1,
+        )
+        assert res_err["ok"] is True
+        assert res_err["status"] == "following"
+        assert len(res_err["rolled_steps"]) == 2
+        assert all(1 <= s["rolled"] <= 100 for s in res_err["rolled_steps"])
+        entries = db.list_stream_entries()
+        assert any(e.get("type") == "teammate_errand_report" for e in entries)
+
+    # 6. On-demand blind advice strictly isolates truth_archive & kp_memo
+    captured_blind_prompts: list[str] = []
+
+    async def _fake_create_disp(**kwargs):
+        return object()
+
+    async def _fake_send_disp(handle, prompt_text: str, suppress_stream: bool = True, timeout: float = 60):
+        captured_blind_prompts.append(prompt_text)
+        return "我觉得档案室那边肯定有人提前撕过页，要不你去盯人，我帮你把药箱准备好。"
+
+    async def _fake_close_disp(handle):
+        return None
+
+    monkeypatch.setattr(app_main.acp_mgr, "create_disposable_session", _fake_create_disp)
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_disp)
+    monkeypatch.setattr(app_main.acp_mgr, "close_disposable_session", _fake_close_disp)
+
+    r_ask = client.post(
+        f"/api/campaigns/{cid}/teammates/{tm1['id']}/ask",
+        json={"question": "你怎么看灯塔里的怪味？"},
+    )
+    assert r_ask.status_code == 200, r_ask.text
+    assert r_ask.json()["entry"]["type"] == "teammate_advice"
+    assert len(captured_blind_prompts) == 1
+    assert "深潜者混血" not in captured_blind_prompts[0]
+    assert "仪式祭坛" not in captured_blind_prompts[0]
+
+
+
 
 
 

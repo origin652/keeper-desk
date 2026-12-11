@@ -70,7 +70,14 @@ from mcp_server.archives import (
     sample_scifi_sparks_live,
     search_cnmods_coc_modules,
 )
-from mcp_server.excel_sheet import sync_state_to_excel
+from app.teammate_helper import (
+    build_blind_teammate_advice_prompt,
+    build_teammate_from_sheet,
+    format_teammates_for_kp_prompt,
+    generate_complementary_teammate,
+    lookup_teammate_skill_value,
+)
+from mcp_server.excel_sheet import read_standard_excel_to_state, sync_state_to_excel
 from mcp_server.rules.coc7_dice import (
     calculate_luck_cost,
     evaluate_roll,
@@ -1291,10 +1298,23 @@ async def _run_kp_turn(
                 )
                 act_note = db.build_act_reminder_note(current_turns=player_turns)
                 presence_note = _build_presence_anchor_note(campaign_id, db)
+                tm_list = db.get_kv("teammates", []) or []
+                tm_block = format_teammates_for_kp_prompt(tm_list) if tm_list else ""
                 text_out = (
                     f"{text_out}\n\n"
                     f"{_build_style_anchor(meta, player_turns=player_turns, act_note=act_note, presence_note=presence_note)}"
+                    + (f"\n\n{tm_block}" if tm_block else "")
                 )
+            elif meta.get("status") == "chargen" and not prompt.startswith("[系统内部指令"):
+                tm_slots = int(meta.get("teammateSlots") or 0)
+                tm_list = db.get_kv("teammates", []) or []
+                if tm_list:
+                    text_out = f"{text_out}\n\n{format_teammates_for_kp_prompt(tm_list)}"
+                elif tm_slots > 0:
+                    text_out = (
+                        f"{text_out}\n\n"
+                        f"[提示：本局已开启 {tm_slots} 位虚拟队友槽位，玩家可在右侧「角色卡」页签配置搭档，正式开演第一幕时请自然安排已配好的搭档与调查员一同入场。]"
+                    )
             return text_out
 
         was_fresh_initially = bool(handle.is_fresh_session)
@@ -1917,6 +1937,7 @@ class CreateCampaignReq(BaseModel):
     kpModel: str = ""
     kpThoughtLevel: str = ""
     npcModelTier: str = "inherit"
+    teammateSlots: int = 0  # 0 (solo) | 1 | 2 — set only at campaign creation
 
 
 class UpdateDirectiveReq(BaseModel):
@@ -3406,6 +3427,7 @@ async def create_campaign(req: CreateCampaignReq):
         tutorial_mode=tutorial_mode,
         tutorial_track_id=req.tutorialTrackId.strip() if tutorial_mode else "",
         ruleset_snapshot=rs_snapshot,
+        teammate_slots=0 if tutorial_mode else max(0, min(2, int(req.teammateSlots or 0))),
     )
     asyncio.create_task(
         _run_prequel_background(
@@ -3921,6 +3943,8 @@ async def submit_madness_choice(campaign_id: str, req: MadnessChoiceReq):
 
 class DiceRollActionReq(BaseModel):
     combatChoice: str | None = None  # 'dodge' | 'fight_back'
+    teammateId: str = ""             # Optional following teammate id for substitute/assist
+    assistMode: str = "none"         # 'none' | 'substitute' | 'assist'
 
 
 @app.post("/api/campaigns/{campaign_id}/dice/{roll_id}/roll")
@@ -3943,6 +3967,28 @@ async def execute_dice_roll(campaign_id: str, roll_id: str, req: DiceRollActionR
 
     effective_skill_name = request["skillName"]
     effective_skill_val = int(request["skillValue"])
+    difficulty = request.get("difficulty", "regular")
+    bp = int(request.get("bonusPenalty", 0))
+
+    # Optional co-op virtual teammate substitute or assist (skill checks only, 0 extra LLM tokens)
+    assist_mode = req.assistMode if req.assistMode in ("none", "substitute", "assist") else "none"
+    chosen_tm: dict[str, Any] | None = None
+    actor_name = ""
+    actor_luck = int(vitals.get("luck", 50))
+    if kind == "skill" and req.teammateId.strip() and assist_mode in ("substitute", "assist"):
+        tm_list = db.get_kv("teammates", []) or []
+        cand = next((t for t in tm_list if isinstance(t, dict) and t.get("id") == req.teammateId.strip()), None)
+        if not cand:
+            raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+        if cand.get("status") != "following":
+            raise HTTPException(status_code=400, detail=f"队友「{cand.get('name')}」当前不在现场同行，无法参与本次检定")
+        chosen_tm = cand
+        actor_name = str(cand.get("name") or "搭档")
+        if assist_mode == "substitute":
+            effective_skill_val = lookup_teammate_skill_value(cand, effective_skill_name)
+            actor_luck = int((cand.get("vitals") or {}).get("luck", 50))
+        elif assist_mode == "assist":
+            bp = min(2, bp + 1)
 
     if kind == "combat_defense" and req.combatChoice:
         effective_skill_name = "闪避" if req.combatChoice == "dodge" else "斗殴（反击）"
@@ -3952,8 +3998,6 @@ async def execute_dice_roll(campaign_id: str, roll_id: str, req: DiceRollActionR
                 effective_skill_val = int(sk["value"])
                 break
 
-    difficulty = request.get("difficulty", "regular")
-    bp = int(request.get("bonusPenalty", 0))
     roll_data = roll_d100(bp)
     rolled = int(roll_data["rolled"])
     outcome = evaluate_roll(rolled, effective_skill_val, difficulty)
@@ -3985,10 +4029,13 @@ async def execute_dice_roll(campaign_id: str, roll_id: str, req: DiceRollActionR
         **roll_data,
         "outcome": outcome,
         "luckCost": luck_cost,
-        "currentLuck": int(vitals.get("luck", 50)),
+        "currentLuck": actor_luck,
         "sanFormula": san_formula,
         "sanLossFixed": san_loss_fixed,
         "combatChoice": req.combatChoice,
+        "teammateId": chosen_tm["id"] if chosen_tm else "",
+        "actorName": actor_name,
+        "assistMode": assist_mode if chosen_tm else "none",
     }
     db.set_kv(f"roll_preview:{roll_id}", preview)
     # Persist preview onto the stream card so switching campaigns or refreshing cannot reset it!
@@ -4057,9 +4104,29 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     outcome = preview["outcome"]
     luck_spent = 0
     modifier_note = ""
+    tm_id = str(preview.get("teammateId") or "").strip()
+    tm_assist_mode = str(preview.get("assistMode") or "none")
+    tm_actor_name = str(preview.get("actorName") or "").strip()
+    tm_luck_remaining: int | None = None
+
     if req.spendLuck and preview.get("luckCost"):
         cost = int(preview["luckCost"])
-        if cost <= int(vitals["luck"]):
+        if tm_id and tm_assist_mode == "substitute":
+            tm_list = db.get_kv("teammates", []) or []
+            for t in tm_list:
+                if isinstance(t, dict) and t.get("id") == tm_id:
+                    tv = t.get("vitals") or {}
+                    cur_tl = int(tv.get("luck", 50))
+                    if cost <= cur_tl:
+                        tv["luck"] = cur_tl - cost
+                        t["vitals"] = tv
+                        tm_luck_remaining = tv["luck"]
+                        luck_spent = cost
+                        outcome = request.get("difficulty", "regular")
+                        db.set_kv("teammates", tm_list)
+                        await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+                    break
+        elif cost <= int(vitals["luck"]):
             vitals["luck"] = int(vitals["luck"]) - cost
             luck_spent = cost
             outcome = request.get("difficulty", "regular")
@@ -4194,6 +4261,11 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
     await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet})
 
     summary_parts = []
+    if tm_id and tm_actor_name:
+        if tm_assist_mode == "substitute":
+            summary_parts.append(f"由搭档「{tm_actor_name}」代投")
+        elif tm_assist_mode == "assist":
+            summary_parts.append(f"搭档「{tm_actor_name}」协助 (+1 奖励骰)")
     if luck_spent:
         summary_parts.append(f"消耗 {luck_spent} 点幸运改为成功")
     if modifier_note:
@@ -4220,6 +4292,9 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
         "sanLost": san_lost,
         "madnessTriggered": madness_triggered,
         "combatChoice": preview.get("combatChoice"),
+        "teammateId": tm_id or None,
+        "actorName": tm_actor_name or None,
+        "assistMode": tm_assist_mode if tm_id else None,
         "summary": " · ".join(summary_parts),
     }
 
@@ -4232,12 +4307,26 @@ async def commit_dice_result(campaign_id: str, roll_id: str, req: DiceCommitReq)
         await hub.broadcast(campaign_id, "stream_entry_updated", {"entry": updated_entry})
 
     # Send compact mechanical outcome back to KP via ACP
-    kp_report = (
-        f"[检定结果 #{roll_id}] {record['skillName']}：掷出 {record['rolled']} / 技能 {record['skillValue']}"
-        f"（要求 {record['difficulty']}）→ {outcome}"
-    )
+    if tm_id and tm_actor_name and tm_assist_mode == "substitute":
+        kp_report = (
+            f"[检定结果 #{roll_id}] 同行虚拟队友「{tm_actor_name}」代为执行 {record['skillName']}："
+            f"掷出 {record['rolled']} / 技能 {record['skillValue']}（要求 {record['difficulty']}）→ {outcome}"
+        )
+    elif tm_id and tm_actor_name and tm_assist_mode == "assist":
+        kp_report = (
+            f"[检定结果 #{roll_id}] 在同行虚拟队友「{tm_actor_name}」协助下（+1 奖励骰），调查员执行 {record['skillName']}："
+            f"掷出 {record['rolled']} / 技能 {record['skillValue']}（要求 {record['difficulty']}）→ {outcome}"
+        )
+    else:
+        kp_report = (
+            f"[检定结果 #{roll_id}] {record['skillName']}：掷出 {record['rolled']} / 技能 {record['skillValue']}"
+            f"（要求 {record['difficulty']}）→ {outcome}"
+        )
     if luck_spent:
-        kp_report += f"（玩家消耗了 {luck_spent} 点幸运，剩余幸运 {vitals['luck']}）"
+        if tm_luck_remaining is not None:
+            kp_report += f"（队友消耗了 {luck_spent} 点幸运，剩余幸运 {tm_luck_remaining}）"
+        else:
+            kp_report += f"（玩家消耗了 {luck_spent} 点幸运，剩余幸运 {vitals['luck']}）"
     if modifier_note:
         kp_report += f"（{modifier_note}）"
     if san_lost is not None:
@@ -5412,6 +5501,225 @@ async def link_existing_investigator(campaign_id: str, req: LinkInvestigatorReq)
         )
     asyncio.create_task(_run_kp_turn(campaign_id, kp_msg))
     return {"linked": True, "fileName": safe_name, "playerEntry": player_entry}
+
+
+class LinkTeammateReq(BaseModel):
+    sourceCampaignId: str
+
+
+class AskTeammateReq(BaseModel):
+    question: str = ""
+
+
+def _require_chargen_teammate_slot(db: Any) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    meta = db.get_meta()
+    slots = int(meta.get("teammateSlots") or 0)
+    if slots <= 0:
+        raise HTTPException(status_code=400, detail="本局未开启虚拟队友功能（仅可在新开一局时开启）")
+    if meta.get("status") != "chargen":
+        raise HTTPException(status_code=400, detail="仅可在车卡阶段配置或移除虚拟队友，正式开演后不可中途增删")
+    tm_list = list(db.get_kv("teammates", []) or [])
+    if len(tm_list) >= slots:
+        raise HTTPException(status_code=400, detail=f"本局虚拟队友槽位已满（上限 {slots} 位），请先移除已有搭档再更换")
+    return meta, tm_list, slots
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/auto-generate")
+async def auto_generate_teammate(campaign_id: str):
+    """Deterministically generate a skill-complementary virtual teammate during chargen (0 LLM tokens)."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta, tm_list, _ = _require_chargen_teammate_slot(db)
+    sheet = db.get_kv("investigator_sheet") or {}
+    rid = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+    manifest = ruleset_mgr.get_manifest(rid, snapshot=db.get_kv("ruleset_snapshot", None))
+    tm = generate_complementary_teammate(
+        sheet,
+        tm_list,
+        ruleset_manifest=manifest,
+        era_hint=str(meta.get("era") or ""),
+    )
+    tm_list.append(tm)
+    db.set_kv("teammates", tm_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"teammate": tm, "teammates": tm_list}
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/link-existing")
+async def link_existing_teammate(campaign_id: str, req: LinkTeammateReq):
+    """Copy an existing campaign's investigator sheet as a guest virtual teammate during chargen (never mutates source)."""
+    db = campaign_mgr.get_db(campaign_id)
+    _, tm_list, _ = _require_chargen_teammate_slot(db)
+    src_cid = req.sourceCampaignId.strip()
+    if not src_cid or src_cid == campaign_id:
+        raise HTTPException(status_code=400, detail="请选择其他存档的调查员作为客串搭档")
+    try:
+        src_db = campaign_mgr.get_db(src_cid)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="未找到来源存档")
+    src_sheet = src_db.get_kv("investigator_sheet")
+    if not isinstance(src_sheet, dict) or not str(src_sheet.get("name") or "").strip() or src_sheet.get("name") == "待车卡":
+        raise HTTPException(status_code=400, detail="来源存档尚未完成车卡，无法作为搭档导入")
+    src_meta = src_db.get_meta()
+    src_title = str(src_meta.get("title") or src_cid)
+    used_tones = {str(t.get("avatarTone") or "") for t in tm_list if isinstance(t, dict)}
+    tm = build_teammate_from_sheet(
+        src_sheet,
+        source_label=f"老卡客串（《{src_title}》）",
+        existing_tones=used_tones,
+    )
+    tm_list.append(tm)
+    db.set_kv("teammates", tm_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"teammate": tm, "teammates": tm_list}
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/import-excel")
+async def import_excel_teammate(campaign_id: str, file: UploadFile = File(...)):
+    """Import an external `.xlsx` character sheet as a virtual teammate during chargen."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta, tm_list, _ = _require_chargen_teammate_slot(db)
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的角色卡文件")
+    raw = await file.read()
+    if not raw or len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="无效或过大的 .xlsx 文件")
+
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    tmp_path = cdir / ".internal" / f"tm_import_{uuid.uuid4().hex[:8]}.xlsx"
+    tmp_path.write_bytes(raw)
+    try:
+        rid = str(meta.get("rulesetId") or BUILTIN_COC7E_ID)
+        snap = db.get_kv("ruleset_snapshot", None)
+        excel_mapping = (snap or {}).get("excelMapping") if isinstance(snap, dict) else None
+        if not excel_mapping and rid != BUILTIN_COC7E_ID:
+            excel_mapping = ruleset_mgr.get_excel_mapping(rid)
+        if excel_mapping:
+            from mcp_server.excel_sheet import read_mapped_excel_to_state
+
+            parsed = await asyncio.to_thread(read_mapped_excel_to_state, tmp_path, excel_mapping)
+        else:
+            parsed = await asyncio.to_thread(read_standard_excel_to_state, tmp_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析 .xlsx 角色卡失败：{exc}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    used_tones = {str(t.get("avatarTone") or "") for t in tm_list if isinstance(t, dict)}
+    tm = build_teammate_from_sheet(
+        parsed,
+        source_label=f"导入车卡（{Path(file.filename).name}）",
+        existing_tones=used_tones,
+    )
+    tm_list.append(tm)
+    db.set_kv("teammates", tm_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"teammate": tm, "teammates": tm_list}
+
+
+@app.delete("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
+async def delete_teammate(campaign_id: str, teammate_id: str):
+    """Remove a configured virtual teammate during chargen only."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    if meta.get("status") != "chargen":
+        raise HTTPException(status_code=400, detail="正式开演后不可移除虚拟队友")
+    tm_list = list(db.get_kv("teammates", []) or [])
+    new_list = [t for t in tm_list if not (isinstance(t, dict) and t.get("id") == teammate_id)]
+    if len(new_list) == len(tm_list):
+        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+    db.set_kv("teammates", new_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": new_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"deleted": True, "teammates": new_list}
+
+
+def _pick_lightweight_model_id() -> str:
+    """Choose the cheapest fast model (`flash_lite` -> `flash`) for stateless blind teammate advice."""
+    if getattr(acp_mgr, "engine_mode", "acp") == "openai_api":
+        return ""
+    cached = getattr(acp_mgr, "_cached_models", None) or []
+    if not cached:
+        for h in list(acp_mgr.sessions.values()):
+            avail = getattr(h, "available_models", None) or []
+            if avail:
+                cached = avail
+                break
+    for kw in ("flash-lite", "flash_lite", "flash"):
+        for m in cached:
+            mid = str(m.get("modelId") or m.get("value") or "").strip()
+            if kw in mid.lower():
+                return mid
+    return ""
+
+
+@app.post("/api/campaigns/{campaign_id}/teammates/{teammate_id}/ask")
+async def ask_blind_teammate_advice(campaign_id: str, teammate_id: str, req: AskTeammateReq):
+    """On-demand low-token blind reasoning from a following virtual teammate.
+
+    Strictly isolated from `kp_memo` and `truth_archive` (stateless zero-MCP disposable call).
+    """
+    db = campaign_mgr.get_db(campaign_id)
+    cdir = campaign_mgr.campaign_dir(campaign_id)
+    meta = db.get_meta()
+    tm_list = list(db.get_kv("teammates", []) or [])
+    tm = next((t for t in tm_list if isinstance(t, dict) and t.get("id") == teammate_id), None)
+    if not tm:
+        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+    if tm.get("status") == "dispatched":
+        raise HTTPException(status_code=400, detail=f"队友「{tm.get('name')}」当前外出执行任务中，无法当面商量")
+    if tm.get("status") == "incapacitated":
+        raise HTTPException(status_code=400, detail=f"队友「{tm.get('name')}」当前失去行动能力，无法回应")
+
+    prompt = build_blind_teammate_advice_prompt(
+        tm,
+        meta,
+        db.list_handouts(),
+        db.list_stream_entries(),
+        question=req.question,
+    )
+
+    handle = None
+    try:
+        light_model = _pick_lightweight_model_id()
+        handle = await acp_mgr.create_disposable_session(
+            campaign_id=campaign_id,
+            campaign_dir=cdir,
+            model_id=light_model,
+            thought_level="low",
+            role_label="keeper-desk-teammate",
+        )
+        raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=60)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"询问搭档失败：{exc}")
+    finally:
+        if handle is not None:
+            try:
+                await acp_mgr.close_disposable_session(handle)
+            except Exception:
+                pass
+
+    cleaned = sanitize_leaked_thought_text(raw_reply).strip()
+    if not cleaned:
+        raise HTTPException(status_code=502, detail="搭档暂时没有给出回应，请稍后再试")
+
+    entry = {
+        "id": f"tmadv-{uuid.uuid4().hex[:8]}",
+        "type": "teammate_advice",
+        "timestamp": _current_time_str(campaign_id),
+        "teammateId": tm["id"],
+        "teammateName": tm["name"],
+        "teammateOccupation": tm.get("occupation", "同行搭档"),
+        "avatarTone": tm.get("avatarTone", "teal"),
+        "question": req.question.strip() or None,
+        "content": cleaned,
+    }
+    db.append_stream_entry(entry)
+    await hub.broadcast(campaign_id, "stream_entry", {"entry": entry})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=3.0)
+    return {"entry": entry}
 
 
 @app.get("/api/campaigns/{campaign_id}/investigator-excel")

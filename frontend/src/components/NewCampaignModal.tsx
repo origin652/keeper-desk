@@ -54,6 +54,7 @@ export interface NewCampaignOptions {
   rulesetScenarioFile: string
   rulesetRemoteModuleUrl: string
   rulesetRemoteModuleTitle: string
+  teammateSlots: number
 }
 
 interface NewCampaignModalProps {
@@ -187,6 +188,7 @@ export function NewCampaignModal({
   const [kpModel, setKpModel] = useState('')
   const [kpThoughtLevel, setKpThoughtLevel] = useState('high')
   const [npcModelTier, setNpcModelTier] = useState('inherit')
+  const [teammateSlots, setTeammateSlots] = useState<0 | 1 | 2>(0)
 
   const modelOptions = acpStatus?.modelOptions ?? []
   const thoughtOptions =
@@ -957,6 +959,34 @@ export function NewCampaignModal({
               </div>
 
               <div className="field-group">
+                <label className="field-label">
+                  虚拟队友（多人团单人模式 · 仅开团时开启，开演后不可中途增删）
+                </label>
+                <div
+                  className="scope-grid"
+                  style={{ gridTemplateColumns: '1fr 1fr 1fr' }}
+                  role="radiogroup"
+                  aria-label="虚拟队友数量"
+                >
+                  {[
+                    { value: 0 as const, label: '关闭（单人独行）', desc: '经典单人调查员体验' },
+                    { value: 1 as const, label: '1 位同行搭档', desc: '补齐短板、可代投/分头实骰/盲推' },
+                    { value: 2 as const, label: '2 位同行搭档', desc: '小队分工跑多人团更从容' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`scope-option ${teammateSlots === opt.value ? 'active' : ''}`}
+                      onClick={() => setTeammateSlots(opt.value)}
+                    >
+                      <strong>{opt.label}</strong>
+                      <span>{opt.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field-group">
                 <label className="field-label">规则体验模式（开局后也可随时在顶栏切换）</label>
                 <div
                   className="scope-grid"
@@ -1166,6 +1196,7 @@ export function NewCampaignModal({
                       : '',
                   rulesetRemoteModuleTitle:
                     effectiveOrigin === 'ruleset_remote' ? selectedRemoteItem?.title || '' : '',
+                  teammateSlots: isTutorial ? 0 : teammateSlots,
                 })
               }}
             >

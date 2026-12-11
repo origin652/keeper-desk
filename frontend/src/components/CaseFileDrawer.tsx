@@ -42,6 +42,7 @@ import type {
   RulesetKbItem,
   RulesetManifest,
   StashedItem,
+  VirtualTeammate,
 } from '../types/trpg'
 import { api } from '../services/api'
 import { relayTransport } from '../services/relayTransport'
@@ -75,6 +76,16 @@ interface CaseFileDrawerProps {
   streamingMapMsg: { id: string; text: string } | null
   mapLoading: boolean
   investigator: InvestigatorSheet
+  teammates?: VirtualTeammate[]
+  teammateSlots?: number
+  teammateBusy?: boolean
+  availableGuestCampaigns?: CampaignSummary[]
+  onAutoGenerateTeammate?: () => Promise<void> | void
+  onLinkExistingTeammate?: (sourceCampaignId: string) => Promise<void> | void
+  onImportExcelTeammate?: (file: File) => Promise<void> | void
+  onDeleteTeammate?: (teammateId: string) => Promise<void> | void
+  onAskTeammate?: (teammateId: string, question?: string) => Promise<void> | void
+  onPrefillDispatchTeammate?: (teammateName: string) => void
   onClose: () => void
   onTabChange: (tab: AuxTabKey) => void
   onSelectHandout: (id: string) => void
@@ -323,6 +334,16 @@ export function CaseFileDrawer({
   streamingMapMsg,
   mapLoading,
   investigator,
+  teammates = [],
+  teammateSlots = 0,
+  teammateBusy = false,
+  availableGuestCampaigns = [],
+  onAutoGenerateTeammate,
+  onLinkExistingTeammate,
+  onImportExcelTeammate,
+  onDeleteTeammate,
+  onAskTeammate,
+  onPrefillDispatchTeammate,
   onClose,
   onTabChange,
   onSelectHandout,
@@ -360,6 +381,10 @@ export function CaseFileDrawer({
   const [backfillOpen, setBackfillOpen] = useState(false)
   const [backfillHint, setBackfillHint] = useState('')
   const [skillQuery, setSkillQuery] = useState('')
+  const [sheetViewSlot, setSheetViewSlot] = useState<'main' | number>('main')
+  const [guestSourceId, setGuestSourceId] = useState('')
+  const [askDraft, setAskDraft] = useState('')
+  const tmFileInputRef = useRef<HTMLInputElement>(null)
   const [freeNoteText, setFreeNoteText] = useState('')
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
   const [editingComment, setEditingComment] = useState('')
@@ -1320,6 +1345,380 @@ export function CaseFileDrawer({
         </div>
       ) : (
         <div className="aux-body">
+          {(teammateSlots > 0 || teammates.length > 0) && (
+            <div
+              style={{
+                display: 'flex',
+                gap: 5,
+                padding: 3,
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--bg-canvas)',
+                border: '1px solid var(--border-subtle)',
+                marginBottom: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setSheetViewSlot('main')}
+                style={{
+                  flex: 1,
+                  minWidth: 72,
+                  padding: '5px 8px',
+                  borderRadius: 'calc(var(--radius-sm) - 2px)',
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  fontWeight: sheetViewSlot === 'main' ? 600 : 500,
+                  background: sheetViewSlot === 'main' ? 'var(--bg-surface)' : 'transparent',
+                  color: sheetViewSlot === 'main' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  boxShadow: sheetViewSlot === 'main' ? 'var(--shadow-sm)' : 'none',
+                }}
+              >
+                主卡 · {investigator.name}
+              </button>
+              {Array.from({ length: Math.max(teammateSlots, teammates.length) }).map((_, idx) => {
+                const tm = teammates[idx]
+                const active = sheetViewSlot === idx
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => setSheetViewSlot(idx)}
+                    style={{
+                      flex: 1,
+                      minWidth: 72,
+                      padding: '5px 8px',
+                      borderRadius: 'calc(var(--radius-sm) - 2px)',
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: 12,
+                      fontWeight: active ? 600 : 500,
+                      background: active ? 'var(--bg-surface)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      boxShadow: active ? 'var(--shadow-sm)' : 'none',
+                    }}
+                  >
+                    {tm
+                      ? `${tm.name}${tm.status === 'dispatched' ? ' · 外派' : ''}`
+                      : `搭档 ${idx + 1}（未配置）`}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {typeof sheetViewSlot === 'number' ? (() => {
+            const tm = teammates[sheetViewSlot] ?? null
+            const canEditTeammate = campaignStatus === 'chargen' && !tutorialMode && teammateSlots > 0
+            if (!tm) {
+              return (
+                <div
+                  style={{
+                    padding: '14px 13px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    配置同行虚拟队友（搭档 {sheetViewSlot + 1}）
+                  </div>
+                  <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                    {canEditTeammate
+                      ? '仅在车卡阶段可配置虚拟队友，正式开演后将锁定编队。支持一键按主卡短板互补生成（0 Token）、从老存档拉老卡客串，或上传外部 .xlsx 车卡。'
+                      : '当前已过车卡阶段，本槽位未配置虚拟队友（正式开演后不可中途增删）。'}
+                  </p>
+                  {canEditTeammate && (
+                    <>
+                      <input
+                        ref={tmFileInputRef}
+                        type="file"
+                        accept=".xlsx"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0]
+                          if (f && onImportExcelTeammate) void onImportExcelTeammate(f)
+                          e.target.value = ''
+                        }}
+                      />
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm"
+                          disabled={teammateBusy}
+                          onClick={() => onAutoGenerateTeammate && void onAutoGenerateTeammate()}
+                        >
+                          <Sparkles size={13} />
+                          {teammateBusy ? '正在生成…' : '一键按主卡短板互补生成（0 Token）'}
+                        </button>
+                        {availableGuestCampaigns.length > 0 && onLinkExistingTeammate && (
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <select
+                              className="field-input"
+                              style={{ flex: 1, fontSize: 12 }}
+                              value={guestSourceId || availableGuestCampaigns[0]?.id || ''}
+                              onChange={(e) => setGuestSourceId(e.target.value)}
+                            >
+                              {availableGuestCampaigns.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.investigatorName} · 《{c.title}》
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn-secondary btn-sm"
+                              disabled={teammateBusy}
+                              onClick={() => {
+                                const sid = guestSourceId || availableGuestCampaigns[0]?.id
+                                if (sid) void onLinkExistingTeammate(sid)
+                              }}
+                            >
+                              <Link2 size={13} />
+                              老卡客串
+                            </button>
+                          </div>
+                        )}
+                        {onImportExcelTeammate && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            disabled={teammateBusy}
+                            onClick={() => tmFileInputRef.current?.click()}
+                          >
+                            <Upload size={13} />
+                            上传外部 .xlsx 作为搭档
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )
+            }
+
+            const statusBadge =
+              tm.status === 'dispatched'
+                ? { text: '外派执行任务中', color: 'var(--warn)' }
+                : tm.status === 'incapacitated'
+                  ? { text: '重伤 / 失去行动能力', color: 'var(--danger)' }
+                  : { text: '同行中', color: 'var(--ok)' }
+            const tmIdentityEntries = Object.entries(tm.rulesetIdentity ?? {}).filter(([, v]) => Boolean(v))
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div
+                  style={{
+                    padding: '11px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-subtle)',
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong>
+                      {tm.name} · {tm.age}岁
+                    </strong>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: statusBadge.color }}>
+                      ● {statusBadge.text}
+                    </span>
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
+                    {tm.occupation}
+                    {tm.sourceLabel ? ` · ${tm.sourceLabel}` : ''}
+                  </div>
+                  {tmIdentityEntries.length > 0 && (
+                    <div className="sheet-identity-row" style={{ marginTop: 5 }}>
+                      {tmIdentityEntries.map(([k, v]) => (
+                        <span key={k} className="sheet-identity-pill">
+                          {v}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(4, 1fr)',
+                      gap: 6,
+                      marginTop: 9,
+                      paddingTop: 8,
+                      borderTop: '1px solid var(--border-subtle)',
+                      textAlign: 'center',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>HP</div>
+                      <strong className="tabular">
+                        {tm.vitals.hp}/{tm.vitals.hpMax}
+                      </strong>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>SAN</div>
+                      <strong className="tabular">
+                        {tm.vitals.san}/{tm.vitals.sanMax}
+                      </strong>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>MP</div>
+                      <strong className="tabular">
+                        {tm.vitals.mp}/{tm.vitals.mpMax}
+                      </strong>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>幸运</div>
+                      <strong className="tabular">{tm.vitals.luck}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {tm.status === 'dispatched' && tm.dispatchedTask && (
+                  <div
+                    style={{
+                      padding: '9px 11px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-canvas))',
+                      border: '1px solid color-mix(in srgb, var(--warn) 32%, var(--border-subtle))',
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    <strong>当前外派：</strong>
+                    {tm.dispatchedTask.destination} — {tm.dispatchedTask.goal}
+                    {tm.dispatchedTask.expectedReturn && (
+                      <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                        预计汇合：{tm.dispatchedTask.expectedReturn}（归队时 KP 将按真实技能多步掷骰结算）
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {campaignStatus === 'active' && tm.status === 'following' && (
+                  <div
+                    style={{
+                      padding: '10px 11px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                      搭档互动（极低 Token / 按需触发）
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        className="field-input"
+                        style={{ flex: 1, fontSize: 12 }}
+                        placeholder="留空让搭档自由盲推，或输入想问的问题…"
+                        value={askDraft}
+                        onChange={(e) => setAskDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        disabled={teammateBusy}
+                        onClick={() => {
+                          if (!onAskTeammate) return
+                          const q = askDraft.trim()
+                          setAskDraft('')
+                          void onAskTeammate(tm.id, q)
+                        }}
+                      >
+                        <Sparkles size={12} />
+                        {teammateBusy ? '思考中…' : '问问搭档'}
+                      </button>
+                    </div>
+                    {onPrefillDispatchTeammate && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        onClick={() => onPrefillDispatchTeammate(tm.name)}
+                        title="在输入框填入分头行动指令，由 KP 按技能多步实骰结算"
+                      >
+                        <Compass size={13} />
+                        安排 {tm.name} 分头行动（KP 多步实骰）
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-subtle)',
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: 'var(--text-primary)' }}>特长：</strong>
+                    {tm.specialty}
+                  </div>
+                  <div style={{ marginTop: 4 }}>
+                    <strong style={{ color: 'var(--text-primary)' }}>性格：</strong>
+                    {tm.personality}
+                  </div>
+                  {tm.background && (
+                    <div style={{ marginTop: 4 }}>
+                      <strong style={{ color: 'var(--text-primary)' }}>背景：</strong>
+                      {tm.background}
+                    </div>
+                  )}
+                </div>
+
+                <div className="sheet-block">
+                  <div className="sheet-block-title">主要技能</div>
+                  <div className="skills-grid">
+                    {[...tm.skills]
+                      .sort((a, b) => b.value - a.value)
+                      .map((sk) => (
+                        <div key={sk.name} className="skill-pill">
+                          <span>{sk.name}</span>
+                          <strong className="tabular">{sk.value}</strong>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+
+                {tm.gear.length > 0 && (
+                  <div className="sheet-block">
+                    <div className="sheet-block-title">随身装备</div>
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                      {tm.gear.map((g, i) => (
+                        <li key={i}>{g}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {canEditTeammate && onDeleteTeammate && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    disabled={teammateBusy}
+                    onClick={() => void onDeleteTeammate(tm.id)}
+                    style={{ color: 'var(--danger)', alignSelf: 'flex-start' }}
+                  >
+                    <Trash2 size={13} />
+                    移除此搭档
+                  </button>
+                )}
+              </div>
+            )
+          })() : (
+            <>
           {campaignStatus === 'chargen' && !tutorialMode && (
             <input
               ref={fileInputRef}
@@ -2148,6 +2547,8 @@ export function CaseFileDrawer({
               ))}
             </div>
           </div>
+            </>
+          )}
         </div>
       )}
 

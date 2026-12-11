@@ -18,7 +18,6 @@ import type {
   RulesetManifest,
   StreamEntry,
   UndoStatus,
-  VirtualTeammate,
 } from '../types/trpg'
 import { formatRollNum, getRollCandidates, getThreshold, outcomeLabel } from '../utils/coc7Dice'
 import { InlineDiceCard } from './InlineDiceCard'
@@ -34,7 +33,6 @@ interface ChatStreamProps {
   dodgeValue: number
   brawlValue: number
   investigator?: InvestigatorSheet
-  teammates?: VirtualTeammate[]
   rulesetManifest?: RulesetManifest | null
   undoStatus?: UndoStatus | null
   undoing?: boolean
@@ -69,7 +67,6 @@ export function ChatStream({
   dodgeValue,
   brawlValue,
   investigator,
-  teammates,
   rulesetManifest,
   undoStatus,
   undoing,
@@ -346,7 +343,6 @@ export function ChatStream({
                   dodgeValue={dodgeValue}
                   brawlValue={brawlValue}
                   investigator={investigator}
-                  teammates={teammates}
                   rulesetManifest={rulesetManifest}
                   onComplete={onDiceComplete}
                   onRequestPush={onRequestPush}
@@ -419,146 +415,6 @@ export function ChatStream({
                   </span>
                   <span className="inline-dice-resolved-summary">{record.summary}</span>
                 </div>
-              </div>
-            )
-          }
-
-          if (entry.type === 'teammate_advice') {
-            return (
-              <div
-                key={entry.id}
-                className="npc-speech-row animate-entry"
-                data-entry-id={entry.id}
-              >
-                <div className={`npc-avatar ${entry.avatarTone || 'teal'}`}>
-                  {(entry.teammateName || '搭')[0]}
-                </div>
-                <div className="npc-speech-content">
-                  <div className="npc-speech-meta">
-                    <strong>{entry.teammateName}</strong>
-                    <span>{entry.teammateOccupation}</span>
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        padding: '1px 6px',
-                        borderRadius: 999,
-                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                        color: 'var(--accent)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      搭档盲推 · 仅供参考
-                    </span>
-                    <span className="tabular" style={{ marginLeft: 'auto' }}>
-                      {entry.timestamp}
-                    </span>
-                  </div>
-                  {entry.question && (
-                    <div
-                      style={{
-                        fontSize: 11.5,
-                        color: 'var(--text-muted)',
-                        marginBottom: 4,
-                      }}
-                    >
-                      问：{entry.question}
-                    </div>
-                  )}
-                  <div className="npc-bubble">
-                    <p>{entry.content}</p>
-                  </div>
-                </div>
-              </div>
-            )
-          }
-
-          if (entry.type === 'teammate_errand_report') {
-            const d = entry.deltas
-            const deltaBadges: string[] = []
-            if (d?.hp) deltaBadges.push(`HP ${d.hp > 0 ? `+${d.hp}` : d.hp}`)
-            if (d?.san) deltaBadges.push(`SAN ${d.san > 0 ? `+${d.san}` : d.san}`)
-            if (d?.mp) deltaBadges.push(`MP ${d.mp > 0 ? `+${d.mp}` : d.mp}`)
-            if (d?.luck) deltaBadges.push(`幸运 ${d.luck > 0 ? `+${d.luck}` : d.luck}`)
-            return (
-              <div
-                key={entry.id}
-                className="inline-dice-card resolved animate-entry"
-                data-entry-id={entry.id}
-                style={{ padding: '10px 13px' }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    marginBottom: 7,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-                    <Dices size={14} style={{ color: 'var(--accent)' }} />
-                    <strong>
-                      搭档外派实骰简报 · {entry.teammateName}（{entry.destination}）
-                    </strong>
-                  </span>
-                  <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                    {deltaBadges.length > 0 ? `${deltaBadges.join(' · ')} · ` : ''}
-                    {entry.timestamp}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  {(entry.steps ?? []).map((st, idx) => {
-                    const tone =
-                      st.outcome === 'critical'
-                        ? 'crit'
-                        : st.outcome === 'fail' || st.outcome === 'fumble'
-                          ? 'fail'
-                          : 'ok'
-                    return (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          fontSize: 12,
-                          padding: '4px 8px',
-                          borderRadius: 'var(--radius-sm)',
-                          background: 'var(--bg-canvas)',
-                        }}
-                      >
-                        <span style={{ color: 'var(--text-primary)' }}>
-                          {idx + 1}. {st.step}
-                          <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
-                            [{st.skillName}]
-                          </span>
-                        </span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                          <span className="tabular" style={{ color: 'var(--text-secondary)' }}>
-                            {formatRollNum(st.rolled)}/{st.skillValue}
-                          </span>
-                          <span className={`dice-outcome-tag ${tone}`}>
-                            {outcomeLabel(st.outcome)}
-                          </span>
-                        </span>
-                      </div>
-                    )
-                  })}
-                </div>
-                {entry.summary && (
-                  <p
-                    style={{
-                      margin: '7px 0 0',
-                      fontSize: 12,
-                      color: 'var(--text-secondary)',
-                      lineHeight: 1.55,
-                    }}
-                  >
-                    {entry.summary}
-                  </p>
-                )}
               </div>
             )
           }

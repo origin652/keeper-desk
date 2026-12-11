@@ -102,7 +102,6 @@ class CampaignManager:
         tutorial_mode: bool = False,
         tutorial_track_id: str = "",
         ruleset_snapshot: dict[str, Any] | None = None,
-        teammate_slots: int = 0,
     ) -> dict[str, Any]:
         cid = f"camp-{uuid.uuid4().hex[:8]}"
         cdir = self.campaign_dir(cid)
@@ -191,7 +190,6 @@ class CampaignManager:
                 "rulesetEraId": str(ruleset_era_id or ""),
                 "tutorialMode": bool(tutorial_mode),
                 "tutorialTrackId": resolved_track_id,
-                "teammateSlots": 0 if tutorial_mode else max(0, min(2, int(teammate_slots or 0))),
             }
         )
         if isinstance(ruleset_snapshot, dict):
@@ -308,7 +306,6 @@ class CampaignManager:
                 blank_sheet["vitals"]["mp"] = blank_sheet["vitals"]["mpMax"]
                 blank_sheet["vitals"]["hp"] = blank_sheet["vitals"]["hpMax"]
         db.set_kv("investigator_sheet", blank_sheet)
-        db.set_kv("teammates", [])
         if tutorial_mode:
             db.append_stream_entry(
                 {
@@ -367,7 +364,6 @@ class CampaignManager:
         return {
             "meta": meta,
             "investigator": sheet,
-            "teammates": db.get_kv("teammates", []),
             "handouts": db.list_handouts(),
             "entries": db.list_stream_entries(),
             "notes": db.get_kv("player_notes", []),

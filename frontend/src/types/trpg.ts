@@ -50,58 +50,7 @@ export interface DiceRollRecord {
   sanLost?: number
   madnessTriggered?: string
   combatChoice?: 'dodge' | 'fight_back'
-  teammateId?: string | null
-  actorName?: string | null
-  assistMode?: 'none' | 'substitute' | 'assist' | null
   summary: string
-}
-
-export interface TeammateErrandStep {
-  step: string
-  skillName: string
-  skillValue: number
-  difficulty: CheckDifficulty
-  bonusPenalty?: number
-  rolled: number
-  outcome: RollOutcome
-  note?: string
-}
-
-export interface VirtualTeammate {
-  id: string
-  name: string
-  occupation: string
-  age: number
-  era?: string
-  residence?: string
-  avatarTone: 'amber' | 'slate' | 'teal' | 'rose'
-  personality: string
-  specialty: string
-  background: string
-  sourceLabel?: string
-  status: 'following' | 'dispatched' | 'incapacitated'
-  dispatchedTask?: {
-    destination: string
-    goal: string
-    dispatchedAt: string
-    expectedReturn?: string
-  } | null
-  vitals: {
-    hp: number
-    hpMax: number
-    mp: number
-    mpMax: number
-    san: number
-    sanMax: number
-    luck: number
-    mov: number
-  }
-  characteristics: Record<'STR' | 'CON' | 'SIZ' | 'DEX' | 'APP' | 'INT' | 'POW' | 'EDU', number>
-  skills: Array<{ name: string; value: number; category?: string }>
-  gear: string[]
-  madnessState: '清醒' | '临时疯狂' | '不定性疯狂' | '永久疯狂'
-  rulesetIdentity?: Record<string, string>
-  notes?: string
 }
 
 export type HandoutCategory = 'newspaper' | 'letter' | 'ledger' | 'sketch'
@@ -217,10 +166,6 @@ export type StreamEntry =
         sanFormula: string | null
         sanLossFixed: number | null
         combatChoice: 'dodge' | 'fight_back' | null
-        teammateId?: string
-        actorName?: string
-        assistMode?: 'none' | 'substitute' | 'assist'
-        currentLuck?: number
       }
       record?: DiceRollRecord
       skipNote?: string
@@ -264,30 +209,6 @@ export type StreamEntry =
       timestamp?: string
       topic: string
       content: string
-    }
-  | {
-      id: string
-      type: 'teammate_advice'
-      timestamp: string
-      teammateId: string
-      teammateName: string
-      teammateOccupation: string
-      avatarTone: 'amber' | 'slate' | 'teal' | 'rose'
-      question?: string | null
-      content: string
-    }
-  | {
-      id: string
-      type: 'teammate_errand_report'
-      timestamp: string
-      teammateId: string
-      teammateName: string
-      avatarTone: 'amber' | 'slate' | 'teal' | 'rose'
-      destination: string
-      goal?: string
-      steps: TeammateErrandStep[]
-      summary?: string
-      deltas?: { hp: number; san: number; mp: number; luck: number }
     }
 
 export interface ActRecord {
@@ -757,5 +678,4 @@ export interface CampaignSummary {
   rulesetEraId?: string
   tutorialMode?: boolean
   tutorialTrackId?: string
-  teammateSlots?: number
 }

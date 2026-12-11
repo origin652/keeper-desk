@@ -13,7 +13,6 @@ import type {
   StashedItem,
   StreamEntry,
   UndoStatus,
-  VirtualTeammate,
 } from '../types/trpg'
 
 export interface SelectOption {
@@ -100,7 +99,6 @@ export interface PrequelStatusSnapshot {
 export interface CampaignSnapshot {
   meta: CampaignSummary
   investigator: InvestigatorSheet
-  teammates?: VirtualTeammate[]
   handouts: HandoutItem[]
   entries: StreamEntry[]
   notes?: PlayerNote[]
@@ -168,9 +166,6 @@ export interface ServerDicePreview {
   sanFormula: string | null
   sanLossFixed: number | null
   combatChoice: 'dodge' | 'fight_back' | null
-  teammateId?: string
-  actorName?: string
-  assistMode?: 'none' | 'substitute' | 'assist'
 }
 
 export interface SyncConfigPublic {
@@ -405,7 +400,6 @@ export const api = {
       rulesetScenarioFile?: string
       rulesetRemoteModuleUrl?: string
       rulesetRemoteModuleTitle?: string
-      teammateSlots?: number
     }
   ) =>
     apiJson<{ campaign: CampaignSummary }>('/api/campaigns', {
@@ -432,7 +426,6 @@ export const api = {
         rulesetScenarioFile: rulesetOpts?.rulesetScenarioFile ?? '',
         rulesetRemoteModuleUrl: rulesetOpts?.rulesetRemoteModuleUrl ?? '',
         rulesetRemoteModuleTitle: rulesetOpts?.rulesetRemoteModuleTitle ?? '',
-        teammateSlots: rulesetOpts?.teammateSlots ?? 0,
       }),
     }),
 
@@ -699,19 +692,10 @@ export const api = {
       body: JSON.stringify({ choiceSetId, choiceIndex }),
     }),
 
-  rollDice: (
-    id: string,
-    rollId: string,
-    combatChoice?: 'dodge' | 'fight_back',
-    teammateOpts?: { teammateId?: string; assistMode?: 'none' | 'substitute' | 'assist' }
-  ) =>
+  rollDice: (id: string, rollId: string, combatChoice?: 'dodge' | 'fight_back') =>
     apiJson<ServerDicePreview>(`/api/campaigns/${id}/dice/${rollId}/roll`, {
       method: 'POST',
-      body: JSON.stringify({
-        combatChoice: combatChoice ?? null,
-        teammateId: teammateOpts?.teammateId ?? '',
-        assistMode: teammateOpts?.assistMode ?? 'none',
-      }),
+      body: JSON.stringify({ combatChoice: combatChoice ?? null }),
     }),
 
   rollSanLoss: (id: string, rollId: string) =>
@@ -972,57 +956,6 @@ export const api = {
     }
     return { fileName }
   },
-
-  // --- Virtual Teammate APIs ---
-  autoGenerateTeammate: (campaignId: string) =>
-    apiJson<{ teammate: VirtualTeammate; teammates: VirtualTeammate[] }>(
-      `/api/campaigns/${campaignId}/teammates/auto-generate`,
-      { method: 'POST' }
-    ),
-
-  linkExistingTeammate: (campaignId: string, sourceCampaignId: string) =>
-    apiJson<{ teammate: VirtualTeammate; teammates: VirtualTeammate[] }>(
-      `/api/campaigns/${campaignId}/teammates/link-existing`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ sourceCampaignId }),
-      }
-    ),
-
-  importExcelTeammate: async (campaignId: string, file: File) => {
-    const fd = new FormData()
-    fd.append('file', file)
-    const res = await apiFetch(`/api/campaigns/${campaignId}/teammates/import-excel`, {
-      method: 'POST',
-      body: fd,
-    })
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`
-      try {
-        const j = (await res.json()) as { detail?: string }
-        if (j.detail) detail = j.detail
-      } catch {
-        // ignore
-      }
-      throw new Error(detail)
-    }
-    return (await res.json()) as { teammate: VirtualTeammate; teammates: VirtualTeammate[] }
-  },
-
-  deleteTeammate: (campaignId: string, teammateId: string) =>
-    apiJson<{ deleted: boolean; teammates: VirtualTeammate[] }>(
-      `/api/campaigns/${campaignId}/teammates/${teammateId}`,
-      { method: 'DELETE' }
-    ),
-
-  askTeammateAdvice: (campaignId: string, teammateId: string, question = '') =>
-    apiJson<{ entry: StreamEntry }>(
-      `/api/campaigns/${campaignId}/teammates/${teammateId}/ask`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ question }),
-      }
-    ),
 
   // --- Tier-B E2EE Cloud Sync API ---
   getSyncStatus: () => apiJson<SyncStatusResponse>('/api/sync/status'),

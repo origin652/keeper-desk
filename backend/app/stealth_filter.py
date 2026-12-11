@@ -50,9 +50,6 @@ PUBLIC_FOCUS_MAP = (
     ("present_madness_choices", "理智正在动摇…"),
     ("madness_check", "KP 正在结算疯狂症状…"),
     ("development_phase", "KP 正在结算幕间成长…"),
-    ("dispatch_teammate_errand", "KP 正在安排搭档分头行动…"),
-    ("resolve_teammate_errand", "KP 正在按搭档技能掷骰结算分头行动…"),
-    ("update_teammate_vitals", "KP 正在更新搭档状态…"),
 )
 
 

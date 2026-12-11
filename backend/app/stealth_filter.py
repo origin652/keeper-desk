@@ -131,14 +131,39 @@ _THOUGHT_LEAK_RE = re.compile(
 )
 
 
+_HALLUCINATED_TURN_RE = re.compile(
+    r"(?:<USER_REQUEST>|\[隐性执业锚点|<ADDITIONAL_METADATA>)[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_hallucinated_turn_envelope(raw: str) -> str:
+    """Truncate hallucinated next-turn prompt envelopes (e.g. `<USER_REQUEST>` / `[隐性执业锚点`)
+    if an upstream model accidentally continues generating a synthetic user turn."""
+    m = _HALLUCINATED_TURN_RE.search(raw)
+    if not m:
+        return raw
+    tail = raw[m.start() :]
+    before = raw[: m.start()].rstrip()
+    # If the model echoed a fake first-person player action line right before `<USER_REQUEST>`,
+    # and the same text appears after `调查员行动：` inside the hallucinated envelope, strip that line too.
+    act_m = re.search(r"调查员行动[：:]\s*([^\n]+)", tail)
+    if act_m and before:
+        fake_act = act_m.group(1).strip()
+        lines = before.splitlines()
+        if lines and fake_act and (lines[-1].strip() == fake_act or fake_act.startswith(lines[-1].strip()[:12])):
+            before = "\n".join(lines[:-1]).rstrip()
+    return before
+
+
 def sanitize_leaked_thought_text(text: str) -> str:
-    """Conservatively strip unmistakable upstream English reasoning-chain leaks from Chinese KP narration.
+    """Conservatively strip unmistakable upstream reasoning-chain or prompt-envelope leaks from KP narration.
 
     Never touches ordinary in-world English names, places, or quotations.
     If the model drafted Chinese prose, slipped into English meta-self-check, and then rewrote the
     same Chinese prose right after the leak, keep the clean final rewrite without duplicating it.
     """
-    raw = (text or "").strip()
+    raw = _strip_hallucinated_turn_envelope((text or "").strip())
     if not raw:
         return raw
     m = _THOUGHT_LEAK_RE.search(raw)

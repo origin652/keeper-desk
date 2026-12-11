@@ -4441,6 +4441,24 @@ def test_download_investigator_excel_endpoint(tmp_path: Path, monkeypatch):
     assert fname == "林雾_测试孤岛.xlsx"
 
 
+def test_sanitize_leaked_thought_strips_hallucinated_user_request_envelope():
+    from app.stealth_filter import sanitize_leaked_thought_text
+
+    leaked = (
+        "敞开的木门后是一间淡橙色的木屋，空气中飘着苦艾的干草暖香。\n"
+        "走进来之后，我四处看了一眼，“老板来三支鼻吸筒。”\n"
+        "<USER_REQUEST>\n"
+        "调查员行动：走进来之后，我四处看了一眼，“老板来三支鼻吸筒。”\n\n"
+        "[隐性执业锚点 · 勿向玩家提及：测试锚点]\n"
+        "</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-11T14:32:07Z.\n</ADDITIONAL_METADATA>"
+    )
+    cleaned = sanitize_leaked_thought_text(leaked)
+    assert cleaned == "敞开的木门后是一间淡橙色的木屋，空气中飘着苦艾的干草暖香。"
+    assert "<USER_REQUEST>" not in cleaned
+    assert "隐性执业锚点" not in cleaned
+
+
 
 
 

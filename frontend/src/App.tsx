@@ -36,6 +36,7 @@ import {
   Monitor,
   Wifi,
   WifiOff,
+  Users,
 } from 'lucide-react'
 import { Sidebar } from './components/Sidebar'
 import { RemoteConnectScreen } from './components/RemoteConnectScreen'
@@ -96,6 +97,7 @@ import type {
   StreamEntry,
   ThemeMode,
   UndoStatus,
+  VirtualTeammate,
 } from './types/trpg'
 
 const EMPTY_CHARACTER_BOARD: CharacterBoard = { characters: [], relations: [] }
@@ -240,6 +242,8 @@ export function App() {
   const [lastReadyNovelId, setLastReadyNovelId] = useState<string | null>(null)
   const [directiveModalOpen, setDirectiveModalOpen] = useState(false)
   const [linkInvModalOpen, setLinkInvModalOpen] = useState(false)
+  const [teammates, setTeammates] = useState<VirtualTeammate[]>([])
+  const [teammateBusy, setTeammateBusy] = useState(false)
   const chargenUploadRef = useRef<HTMLInputElement>(null)
   const [directiveDraft, setDirectiveDraft] = useState('')
   const [savingDirective, setSavingDirective] = useState(false)
@@ -537,6 +541,7 @@ export function App() {
       setNovelProgress(null)
       setLastReadyNovelId(null)
       if (snap.investigator) setInvestigator(snap.investigator)
+      setTeammates(snap.teammates ?? [])
       setActiveRulesetManifest(snap.rulesetManifest ?? null)
       if (!snap.rulesetManifest?.ui?.showRulesTab && !snap.rulesetManifest?.hasKnowledgeBase) {
         setAuxTab((prev) => (prev === 'ruleset' ? 'handouts' : prev))
@@ -737,6 +742,9 @@ export function App() {
         } else if (type === 'sheet_updated') {
           const inv = payload.investigator as InvestigatorSheet
           if (inv) setInvestigator(inv)
+        } else if (type === 'teammates_updated') {
+          const tms = payload.teammates as VirtualTeammate[] | undefined
+          if (Array.isArray(tms)) setTeammates(tms)
         } else if (type === 'madness_bout_updated') {
           setMadnessBout((payload.madnessBout as MadnessBoutState | null) ?? null)
           setMadnessSubmitting(false)
@@ -942,6 +950,7 @@ export function App() {
               )
             }
             if (snap.investigator) setInvestigator(snap.investigator)
+      setTeammates(snap.teammates ?? [])
             setHandouts(snap.handouts ?? [])
             setEntries(snap.entries ?? [])
             setNotes(snap.notes ?? [])
@@ -1026,6 +1035,7 @@ export function App() {
                 setBackendBusy(snap.busyState)
               }
               if (snap.investigator) setInvestigator(snap.investigator)
+      setTeammates(snap.teammates ?? [])
               setHandouts(snap.handouts ?? [])
               setEntries(snap.entries ?? [])
               setUndoStatus(snap.undoStatus ?? null)
@@ -1080,6 +1090,7 @@ export function App() {
               prev.map((c) => (c.id === activeCampaignId ? { ...c, ...snap.meta } : c))
             )
             if (snap.investigator) setInvestigator(snap.investigator)
+      setTeammates(snap.teammates ?? [])
             setEntries(snap.entries ?? [])
             setHandouts(snap.handouts ?? [])
             setPrequelState((prev) => ({ ...prev, running: false }))
@@ -1764,6 +1775,7 @@ export function App() {
             rulesetScenarioFile: opts.rulesetScenarioFile,
             rulesetRemoteModuleUrl: opts.rulesetRemoteModuleUrl,
             rulesetRemoteModuleTitle: opts.rulesetRemoteModuleTitle,
+            teammateSlots: opts.teammateSlots,
           }
         )
         setDownloadPrompt(null)
@@ -1775,6 +1787,7 @@ export function App() {
         const chosenRs = rulesets.find((r) => r.id === opts.rulesetId) ?? null
         setActiveRulesetManifest(chosenRs)
         setEntries([])
+        setTeammates([])
         setHandouts([])
         setSelectedHandoutIdsForSend([])
         setNotes([])
@@ -1923,6 +1936,87 @@ export function App() {
     } catch (err) {
       showToast(`打开失败：${String(err)}`)
     }
+  }
+
+  const handleAutoGenerateTeammate = async () => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.autoGenerateTeammate(activeCampaignId)
+      setTeammates(res.teammates)
+      showToast(`已互补生成搭档：${res.teammate.name}（${res.teammate.occupation}）`)
+    } catch (err) {
+      showToast(`生成搭档失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handleLinkExistingTeammate = async (sourceCampaignId: string) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.linkExistingTeammate(activeCampaignId, sourceCampaignId)
+      setTeammates(res.teammates)
+      showToast(`已邀请老卡客串搭档：${res.teammate.name}`)
+    } catch (err) {
+      showToast(`拉取老卡失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handleImportExcelTeammate = async (file: File) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.importExcelTeammate(activeCampaignId, file)
+      setTeammates(res.teammates)
+      showToast(`已导入搭档车卡：${res.teammate.name}`)
+    } catch (err) {
+      showToast(`导入搭档车卡失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handleDeleteTeammate = async (teammateId: string) => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.deleteTeammate(activeCampaignId, teammateId)
+      setTeammates(res.teammates)
+      showToast('已移除该虚拟队友')
+    } catch (err) {
+      showToast(`移除搭档失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handleAskTeammate = async (teammateId: string, question = '') => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    setTeammateBusy(true)
+    try {
+      const res = await api.askTeammateAdvice(activeCampaignId, teammateId, question)
+      setEntries((prev) =>
+        prev.some((e) => e.id === res.entry.id) ? prev : [...prev, res.entry]
+      )
+    } catch (err) {
+      showToast(`询问搭档失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTeammateBusy(false)
+    }
+  }
+
+  const handlePrefillDispatchTeammate = (teammateName: string) => {
+    setInputText((prev) =>
+      prev.trim()
+        ? `${prev.trim()}；同时让${teammateName}分头去`
+        : `让${teammateName}分头去`
+    )
+    setAuxOpen(false)
+    window.setTimeout(() => textareaRef.current?.focus(), 60)
   }
 
   const handleImportExcel = async (file: File) => {
@@ -2993,6 +3087,7 @@ export function App() {
             investigator.skills.find((s) => s.name === '斗殴')?.value ?? 25
           }
           investigator={investigator}
+          teammates={teammates}
           rulesetManifest={activeRulesetManifest}
           undoStatus={undoStatus}
           undoing={undoing}
@@ -3372,6 +3467,24 @@ export function App() {
                       <Minimize2 size={11} />
                       {compacting ? '整理中…' : '整理记忆'}
                     </button>
+                    {activeCampaign.status === 'active' &&
+                      teammates.some((t) => t.status === 'following') && (
+                        <button
+                          type="button"
+                          className="context-compact-btn"
+                          disabled={teammateBusy}
+                          onClick={() => {
+                            const first = teammates.find((t) => t.status === 'following')
+                            if (first) void handleAskTeammate(first.id, '')
+                          }}
+                          title="按需用极轻模型让同行搭档基于已知公开线索给 2~4 句盲推意见（绝不剧透）"
+                        >
+                          <Users size={11} />
+                          {teammateBusy
+                            ? '搭档思考中…'
+                            : `问搭档（${teammates.find((t) => t.status === 'following')?.name ?? ''}）`}
+                        </button>
+                      )}
                     {activeQuotaGroup && activeQuotaGroup.buckets.length > 0 && (
                       <button
                         type="button"
@@ -3516,6 +3629,22 @@ export function App() {
         streamingMapMsg={streamingMapMsg}
         mapLoading={mapLoading}
         investigator={investigator}
+        teammates={teammates}
+        teammateSlots={activeCampaign.teammateSlots ?? 0}
+        teammateBusy={teammateBusy}
+        availableGuestCampaigns={campaigns.filter(
+          (c) =>
+            c.id !== activeCampaignId &&
+            c.investigatorName &&
+            c.investigatorName !== '待车卡' &&
+            !c.id.startsWith('demo-')
+        )}
+        onAutoGenerateTeammate={handleAutoGenerateTeammate}
+        onLinkExistingTeammate={handleLinkExistingTeammate}
+        onImportExcelTeammate={handleImportExcelTeammate}
+        onDeleteTeammate={handleDeleteTeammate}
+        onAskTeammate={handleAskTeammate}
+        onPrefillDispatchTeammate={handlePrefillDispatchTeammate}
         onClose={() => setAuxOpen(false)}
         onTabChange={setAuxTab}
         onSelectHandout={openHandout}

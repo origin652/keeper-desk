@@ -15,6 +15,7 @@ import type {
   PendingDiceRequest,
   RollOutcome,
   RulesetManifest,
+  VirtualTeammate,
 } from '../types/trpg'
 import { isRollModifierAvailable } from '../utils/rulesetEval'
 import {
@@ -41,6 +42,34 @@ interface InitialRollPreview {
   sanFormula: string | null
   sanLossFixed: number | null
   combatChoice: 'dodge' | 'fight_back' | null
+  teammateId?: string
+  actorName?: string
+  assistMode?: 'none' | 'substitute' | 'assist'
+  currentLuck?: number
+}
+
+function lookupLocalTeammateSkill(tm: VirtualTeammate, skillName: string): number {
+  const target = (skillName || '').trim()
+  if (!target) return 25
+  if (target === '幸运' || target.toLowerCase() === 'luck') return tm.vitals.luck
+  if (target === '理智' || target.toLowerCase() === 'san') return tm.vitals.san
+  const charMap: Record<string, keyof VirtualTeammate['characteristics']> = {
+    力量: 'STR',
+    体质: 'CON',
+    体型: 'SIZ',
+    敏捷: 'DEX',
+    外貌: 'APP',
+    智力: 'INT',
+    灵感: 'INT',
+    意志: 'POW',
+    教育: 'EDU',
+  }
+  if (charMap[target]) return tm.characteristics[charMap[target]] ?? 50
+  const exact = tm.skills.find((s) => s.name === target)
+  if (exact) return exact.value
+  const fuzzy = tm.skills.find((s) => target.startsWith(s.name) || s.name.startsWith(target))
+  if (fuzzy) return fuzzy.value
+  return 15
 }
 
 interface InlineDiceCardProps {
@@ -56,6 +85,7 @@ interface InlineDiceCardProps {
   dodgeValue: number
   brawlValue: number
   investigator?: InvestigatorSheet
+  teammates?: VirtualTeammate[]
   rulesetManifest?: RulesetManifest | null
   onComplete: (requestId: string, record: DiceRollRecord) => void
   onRequestPush: (request: PendingDiceRequest, failedRoll: number) => void
@@ -74,6 +104,7 @@ export function InlineDiceCard({
   dodgeValue,
   brawlValue,
   investigator,
+  teammates,
   rulesetManifest,
   onComplete,
   onRequestPush,
@@ -81,6 +112,17 @@ export function InlineDiceCard({
   const [combatChoice, setCombatChoice] = useState<'dodge' | 'fight_back'>(
     initialPreview?.combatChoice ?? 'dodge'
   )
+  const [selectedTeammateId, setSelectedTeammateId] = useState<string>(
+    initialPreview?.teammateId ?? ''
+  )
+  const [assistMode, setAssistMode] = useState<'none' | 'substitute' | 'assist'>(
+    initialPreview?.assistMode ?? 'none'
+  )
+  const followingTeammates = (teammates ?? []).filter((t) => t.status === 'following')
+  const activeTeammate =
+    followingTeammates.find((t) => t.id === selectedTeammateId) ??
+    (teammates ?? []).find((t) => t.id === selectedTeammateId) ??
+    null
   const [rolling, setRolling] = useState(false)
   const [committing, setCommitting] = useState(false)
   const [displayNumber, setDisplayNumber] = useState<number | null>(
@@ -117,7 +159,19 @@ export function InlineDiceCard({
       ? combatChoice === 'dodge'
         ? dodgeValue
         : brawlValue
-      : request.skillValue
+      : request.kind === 'skill' && activeTeammate && assistMode === 'substitute'
+        ? lookupLocalTeammateSkill(activeTeammate, request.skillName)
+        : request.skillValue
+
+  const effectiveBonusPenalty =
+    request.kind === 'skill' && activeTeammate && assistMode === 'assist'
+      ? Math.min(2, (request.bonusPenalty ?? 0) + 1)
+      : request.bonusPenalty ?? 0
+
+  const effectiveActorLuck =
+    request.kind === 'skill' && activeTeammate && assistMode === 'substitute'
+      ? activeTeammate.vitals.luck
+      : currentLuck
 
   const targetThreshold =
     request.kind === 'sanity'
@@ -277,14 +331,17 @@ export function InlineDiceCard({
     if (rolling) return
     setRolling(true)
     setErrorMsg(null)
-    const expectedDiceCount = 1 + Math.abs(request.bonusPenalty ?? 0)
+    const expectedDiceCount = 1 + Math.abs(effectiveBonusPenalty)
 
     if (liveMode) {
       try {
         const preview = await api.rollDice(
           campaignId,
           request.id,
-          request.kind === 'combat_defense' ? combatChoice : undefined
+          request.kind === 'combat_defense' ? combatChoice : undefined,
+          request.kind === 'skill' && activeTeammate && assistMode !== 'none'
+            ? { teammateId: activeTeammate.id, assistMode }
+            : undefined
         )
         const candCount = Math.max(expectedDiceCount, preview.tens_candidates?.length ?? 1)
         animateToResult(preview.rolled, candCount, () => {
@@ -298,11 +355,14 @@ export function InlineDiceCard({
           }
 
           // Auto-commit cleanly when no secondary decision (Luck / Upgrade Modifier / Push / SAN loss die) is needed
+          const luckPool = preview.currentLuck ?? effectiveActorLuck
           const hasLuckChoice =
             preview.luckCost !== null &&
             preview.luckCost > 0 &&
-            preview.luckCost <= currentLuck
-          const hasUpgradeChoice = computeAvailableUpgradeModifiers(preview.rolled).length > 0
+            preview.luckCost <= luckPool
+          const hasUpgradeChoice =
+            !(activeTeammate && assistMode === 'substitute') &&
+            computeAvailableUpgradeModifiers(preview.rolled).length > 0
           const hasPushChoice =
             preview.outcome === 'fail' &&
             request.kind === 'skill' &&
@@ -393,7 +453,7 @@ export function InlineDiceCard({
       ? calculateLuckNeeded(rolled, effectiveSkillValue, request.difficulty)
       : null
 
-  const canSpendLuck = luckCost !== null && luckCost > 0 && luckCost <= currentLuck
+  const canSpendLuck = luckCost !== null && luckCost > 0 && luckCost <= effectiveActorLuck
 
   const needSanDiceClick =
     request.kind === 'sanity' &&
@@ -401,7 +461,10 @@ export function InlineDiceCard({
     sanFormulaUsed !== null &&
     sanLossRolled === null
 
-  const availableUpgradeModifiers = computeAvailableUpgradeModifiers(rolled)
+  const availableUpgradeModifiers =
+    activeTeammate && assistMode === 'substitute'
+      ? []
+      : computeAvailableUpgradeModifiers(rolled)
 
   const handleConfirm = async (spendLuck: boolean, modifierId = '') => {
     if (rolled === null || outcome === null || committing) return
@@ -497,23 +560,73 @@ export function InlineDiceCard({
               ? `SAN ≤ ${effectiveSkillValue} · 损失 ${request.sanLossSuccess ?? '0'}/${request.sanLossFail ?? '1d6'}`
               : `${difficultyLabel(request.difficulty)} · 目标 ≤ ${targetThreshold}`}
           </span>
-          {request.bonusPenalty !== 0 && (
+          {effectiveBonusPenalty !== 0 && (
             <span
-              className={`inline-dice-badge ${request.bonusPenalty > 0 ? 'bonus' : 'penalty'}`}
+              className={`inline-dice-badge ${effectiveBonusPenalty > 0 ? 'bonus' : 'penalty'}`}
             >
-              {request.bonusPenalty > 0
-                ? `奖励骰 +${request.bonusPenalty}`
-                : `惩罚骰 ${request.bonusPenalty}`}
+              {effectiveBonusPenalty > 0
+                ? `奖励骰 +${effectiveBonusPenalty}`
+                : `惩罚骰 ${effectiveBonusPenalty}`}
             </span>
           )}
         </div>
         <span className="tabular inline-dice-meta">
-          {request.kind === 'sanity' ? 'SC' : `技能 ${effectiveSkillValue}`}
+          {request.kind === 'sanity'
+            ? 'SC'
+            : activeTeammate && assistMode === 'substitute'
+              ? `${activeTeammate.name} ${effectiveSkillValue}`
+              : `技能 ${effectiveSkillValue}`}
         </span>
       </div>
 
       <div className="inline-dice-body">
         {request.reason && <p className="inline-dice-reason">{request.reason}</p>}
+
+        {request.kind === 'skill' && rolled === null && followingTeammates.length > 0 && (
+          <div className="inline-choice-row" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            <button
+              type="button"
+              className={`inline-choice-btn ${assistMode === 'none' ? 'selected' : ''}`}
+              onClick={() => {
+                setAssistMode('none')
+                setSelectedTeammateId('')
+              }}
+            >
+              主卡自投 ({request.skillValue})
+            </button>
+            {followingTeammates.map((tm) => {
+              const tmVal = lookupLocalTeammateSkill(tm, request.skillName)
+              const subActive = assistMode === 'substitute' && selectedTeammateId === tm.id
+              const helpActive = assistMode === 'assist' && selectedTeammateId === tm.id
+              return (
+                <span key={tm.id} style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`inline-choice-btn ${subActive ? 'selected' : ''}`}
+                    onClick={() => {
+                      setAssistMode('substitute')
+                      setSelectedTeammateId(tm.id)
+                    }}
+                    title={`由同行搭档 ${tm.name} 按其真实技能值 (${tmVal}) 代为投掷`}
+                  >
+                    {tm.name} 代投 ({tmVal})
+                  </button>
+                  <button
+                    type="button"
+                    className={`inline-choice-btn ${helpActive ? 'selected' : ''}`}
+                    onClick={() => {
+                      setAssistMode('assist')
+                      setSelectedTeammateId(tm.id)
+                    }}
+                    title={`由 ${tm.name} 协同协助，为主卡本次检定附加 +1 奖励骰`}
+                  >
+                    {tm.name} 协助 (+1奖)
+                  </button>
+                </span>
+              )
+            })}
+          </div>
+        )}
 
         {request.kind === 'push_confirm' && request.pushRiskWarning && (
           <div className="inline-dice-warning">
@@ -633,10 +746,10 @@ export function InlineDiceCard({
               <Dices size={14} />
               {rolling
                 ? '掷骰中…'
-                : request.bonusPenalty > 0
-                  ? `投掷 1d100 · ${request.bonusPenalty} 奖励骰（${effectiveSkillName}）`
-                  : request.bonusPenalty < 0
-                    ? `投掷 1d100 · ${Math.abs(request.bonusPenalty)} 惩罚骰（${effectiveSkillName}）`
+                : effectiveBonusPenalty > 0
+                  ? `投掷 1d100 · ${effectiveBonusPenalty} 奖励骰（${effectiveSkillName}）`
+                  : effectiveBonusPenalty < 0
+                    ? `投掷 1d100 · ${Math.abs(effectiveBonusPenalty)} 惩罚骰（${effectiveSkillName}）`
                     : `投掷 1d100（${effectiveSkillName}）`}
             </button>
           ) : needSanDiceClick ? (
@@ -653,7 +766,7 @@ export function InlineDiceCard({
                   onClick={() => handleConfirm(true)}
                 >
                   <Sparkles size={13} />
-                  消耗 {luckCost} 点幸运（余 {currentLuck - luckCost}）
+                  消耗 {luckCost} 点幸运（余 {effectiveActorLuck - luckCost}）
                 </button>
               )}
 

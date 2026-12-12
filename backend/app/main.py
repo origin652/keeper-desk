@@ -1509,6 +1509,8 @@ async def _run_kp_turn(
         and not has_pending_dice
         and not is_reaction_beat
         and not prompt.startswith("[系统内部指令")
+        and meta.get("status") != "chargen"
+        and not re.search(r"免检定|无需检定|不需要.{0,6}检定|不用.{0,6}检定", cleaned_full)
         and re.search(r"点击下方|掷骰卡|检定卡|投掷.*卡片|下方.*检定", cleaned_full)
     ):
         draft_now = db.get_kv("pending_ability_draft", None)
@@ -3693,41 +3695,128 @@ async def send_player_message(campaign_id: str, req: PlayerMessageReq):
             comp_diff = "regular"
         diff_cn_map = {"regular": "常规", "hard": "困难", "extreme": "极难"}
         comp_diff_cn = diff_cn_map.get(comp_diff, "常规")
-        db.set_kv(
-            "pending_ability_draft",
-            {
-                "sectionId": comp_sec_id,
+
+        rid_comp = str(meta_check.get("rulesetId") or BUILTIN_COC7E_ID)
+        manifest_comp = ruleset_mgr.get_manifest(rid_comp, snapshot=db.get_kv("ruleset_snapshot", None))
+        composer_cfg = ((manifest_comp or {}).get("mechanics") or {}).get("modularComposer") or {}
+        skip_check_chargen_downtime = bool(composer_cfg.get("skipCheckInChargenAndDowntime"))
+        is_chargen_compose = meta_check.get("status") == "chargen"
+
+        if skip_check_chargen_downtime and is_chargen_compose:
+            # Chargen free-compose: auto-enroll immediately without any skill check!
+            sheet_comp = db.get_kv("investigator_sheet") or {}
+            rs_data_c = dict(sheet_comp.get("rulesetData") or {})
+            secs_c = dict(rs_data_c.get("sections") or {})
+            prev_sec_list = copy.deepcopy(secs_c.get(comp_sec_id)) if isinstance(secs_c.get(comp_sec_id), list) else []
+            cur_list_c = list(prev_sec_list)
+            sec_def_c = None
+            if isinstance(manifest_comp, dict):
+                for s in (manifest_comp.get("sheet") or {}).get("customSections") or []:
+                    if isinstance(s, dict) and s.get("id") == comp_sec_id:
+                        sec_def_c = s
+                        break
+            slot_key_c = str((sec_def_c or {}).get("slotResourceKey") or "").strip()
+            raw_lim_c = (rs_data_c.get("extraResources") or {}).get(slot_key_c) if slot_key_c else None
+            prep_cnt_c = sum(1 for it in cur_list_c if isinstance(it, dict) and it.get("prepared", True) is not False)
+            will_prep_c = True
+            if raw_lim_c is not None:
+                try:
+                    will_prep_c = prep_cnt_c < int(raw_lim_c)
+                except (TypeError, ValueError):
+                    will_prep_c = True
+            new_item_c = {
+                "name": comp_name,
+                "components": comp_str,
+                "cost": comp_cost,
+                "effect": comp_eff,
+                "prepared": will_prep_c,
+            }
+            cur_list_c = [
+                it
+                for it in cur_list_c
+                if not (isinstance(it, dict) and str(it.get("name") or "").strip() == comp_name)
+            ]
+            cur_list_c.append(new_item_c)
+            secs_c[comp_sec_id] = cur_list_c
+            rs_data_c["sections"] = secs_c
+            sheet_comp["rulesetData"] = rs_data_c
+            db.set_kv("investigator_sheet", sheet_comp)
+            db.set_kv("pending_ability_draft", None)
+            try:
+                sync_state_to_excel(
+                    sheet_comp,
+                    campaign_mgr.campaign_dir(campaign_id) / sheet_comp.get("excelFileName", "investigator.xlsx"),
+                    template_path=campaign_mgr.template_xlsx,
+                )
+            except Exception:
+                pass
+            await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet_comp})
+            compose_rollback_meta = {
+                "hadDraft": True,
+                "prevDraft": prev_pending_draft,
+                "autoEnrolledSectionId": comp_sec_id,
+                "prevSectionList": prev_sec_list,
+            }
+            compose_entry_meta = {
+                "name": comp_name,
+                "cost": comp_cost,
+                "components": comp_str,
+                "checkSkill": "",
+                "difficulty": comp_diff,
+                "difficultyLabel": "开团前免检定",
+            }
+            slot_hint_c = "已装入空槽位" if will_prep_c else "已存入备用列表（槽位已满）"
+            compose_kp_block = (
+                f"\n\n【开团前车卡阶段 · 模块化构筑已免检定自动入卡（严禁发起检定！）】\n"
+                f"- 构筑名称：「{comp_name}」（总复杂度 / 消耗：{comp_cost}，{slot_hint_c}）\n"
+                + (f"- 组件构成：{comp_str}\n" if comp_str else "")
+                + (f"- 预期效果：{comp_eff}\n" if comp_eff else "")
+                + "- 裁定指引：按规则包设定，第一幕开始前（车卡阶段）使用已掌握组件构筑无需任何检定！**严禁调用 `request_player_roll` 要求构筑检定**。你只需核对组件掌握是否合法（若含开放式限制/触发条款且玩家未写明细则，可顺手拟定一句细则并用 `update_investigator_ruleset_data` 追加进该条目的 `effect` 中），否则直接确认入卡即可。"
+            )
+        else:
+            db.set_kv(
+                "pending_ability_draft",
+                {
+                    "sectionId": comp_sec_id,
+                    "checkSkill": comp_skill,
+                    "difficulty": comp_diff,
+                    "item": {
+                        "name": comp_name,
+                        "components": comp_str,
+                        "cost": comp_cost,
+                        "effect": comp_eff,
+                    },
+                },
+            )
+            compose_rollback_meta = {"hadDraft": True, "prevDraft": prev_pending_draft}
+            compose_entry_meta = {
+                "name": comp_name,
+                "cost": comp_cost,
+                "components": comp_str,
                 "checkSkill": comp_skill,
                 "difficulty": comp_diff,
-                "item": {
-                    "name": comp_name,
-                    "components": comp_str,
-                    "cost": comp_cost,
-                    "effect": comp_eff,
-                },
-            },
-        )
-        compose_rollback_meta = {"hadDraft": True, "prevDraft": prev_pending_draft}
-        compose_entry_meta = {
-            "name": comp_name,
-            "cost": comp_cost,
-            "components": comp_str,
-            "checkSkill": comp_skill,
-            "difficulty": comp_diff,
-            "difficultyLabel": comp_diff_cn,
-        }
-        compose_kp_block = (
-            f"\n\n【玩家提交了模块化构筑申请（尚未写入角色卡；检定成功后系统将自动入卡）】\n"
-            f"- 构筑名称：「{comp_name}」（总复杂度 / 消耗：{comp_cost}）\n"
-            + (f"- 组件构成：{comp_str}\n" if comp_str else "")
-            + (f"- 预期效果：{comp_eff}\n" if comp_eff else "")
-            + (
-                f"- 建议构筑检定：`{comp_skill}`（按最高阶组件要求：**{comp_diff_cn}** 难度 `{comp_diff}`）\n"
-                if comp_skill
-                else ""
+                "difficultyLabel": comp_diff_cn,
+            }
+            if skip_check_chargen_downtime:
+                guidance_line = (
+                    "- 裁定指引（休整期免检定规则）：请先判断当前是否处于**安全休整期**（如长休、安稳据点/旅馆空闲、无危机干扰与紧迫时限）。"
+                    "若当前为安全休整期且所用组件均已掌握，按规则**无需进行任何检定——严禁调用 `request_player_roll`**，核对限制条款后请直接调用 `update_investigator_ruleset_data` 将此构筑追加写入角色卡（保留原有条目）；"
+                    "仅在紧张现场/危机压力下临时现拼，或研习含未掌握组件的新条目时，才调用 `request_player_roll` 发起检定（检定成功后系统会自动写入角色卡）。"
+                )
+            else:
+                guidance_line = "- 裁定指引：请结合当前场景判断是否允许构筑及有无环境奖惩骰；若允许，请调用 `request_player_roll` 发起检定。一旦该检定成功，系统会自动把此构筑写入角色卡槽位/备用区，你无需重复写入。"
+            compose_kp_block = (
+                f"\n\n【玩家提交了模块化构筑申请（尚未写入角色卡）】\n"
+                f"- 构筑名称：「{comp_name}」（总复杂度 / 消耗：{comp_cost}）\n"
+                + (f"- 组件构成：{comp_str}\n" if comp_str else "")
+                + (f"- 预期效果：{comp_eff}\n" if comp_eff else "")
+                + (
+                    f"- 现场构筑检定参考：`{comp_skill}`（按最高阶组件要求：**{comp_diff_cn}** 难度 `{comp_diff}`）\n"
+                    if comp_skill
+                    else ""
+                )
+                + guidance_line
             )
-            + "- 裁定指引：请结合当前场景判断是否允许构筑及有无环境奖惩骰；若允许，请调用 `request_player_roll` 发起检定。一旦该检定成功，系统会自动把此构筑写入角色卡槽位/备用区，你无需重复写入。"
-        )
 
     player_entry: dict[str, Any] = {
         "id": f"player-{uuid.uuid4().hex[:8]}",
@@ -7126,6 +7215,26 @@ async def undo_last_turn(campaign_id: str):
         comp_rb = guard.get("composeRollback")
         if isinstance(comp_rb, dict) and comp_rb.get("hadDraft"):
             db.set_kv("pending_ability_draft", comp_rb.get("prevDraft"))
+            auto_sec = str(comp_rb.get("autoEnrolledSectionId") or "").strip()
+            if auto_sec and isinstance(comp_rb.get("prevSectionList"), list):
+                sheet_rb2 = db.get_kv("investigator_sheet")
+                if isinstance(sheet_rb2, dict):
+                    rs_rb2 = dict(sheet_rb2.get("rulesetData") or {})
+                    secs_rb2 = dict(rs_rb2.get("sections") or {})
+                    secs_rb2[auto_sec] = comp_rb["prevSectionList"]
+                    rs_rb2["sections"] = secs_rb2
+                    sheet_rb2["rulesetData"] = rs_rb2
+                    db.set_kv("investigator_sheet", sheet_rb2)
+                    try:
+                        sync_state_to_excel(
+                            sheet_rb2,
+                            campaign_mgr.campaign_dir(campaign_id)
+                            / sheet_rb2.get("excelFileName", "investigator.xlsx"),
+                            template_path=campaign_mgr.template_xlsx,
+                        )
+                    except Exception:
+                        pass
+                    await hub.broadcast(campaign_id, "sheet_updated", {"investigator": sheet_rb2})
 
     db.set_kv("last_turn_guard", None)
 

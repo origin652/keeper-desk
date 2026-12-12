@@ -386,6 +386,7 @@ class OpenAIApiSessionManager:
         base_url: str | None = None,
         api_key: str | None = None,
         proxy_url: str | None = None,
+        timeout: float = 15.0,
     ) -> list[dict[str, str]]:
         url = normalize_openai_base_url(base_url if base_url is not None else self.base_url)
         key = (api_key if api_key is not None else self.api_key).strip()
@@ -393,7 +394,7 @@ class OpenAIApiSessionManager:
         if not url or not key:
             raise ValueError("请先填写 API 地址和 API 密钥")
         kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(15.0, connect=10.0),
+            "timeout": httpx.Timeout(timeout, connect=min(timeout, 10.0)),
             "follow_redirects": True,
             "headers": {
                 "Authorization": f"Bearer {key}",
@@ -421,27 +422,29 @@ class OpenAIApiSessionManager:
         models_out = list(self._cached_models)
         connected = False
         err = ""
+        warning = ""
         if self.base_url and self.api_key:
+            connected = bool(self.model)
+            if not self.model:
+                err = "请填写或选择模型名称"
             try:
-                fetched = await self.fetch_models()
+                fetched = await self.fetch_models(timeout=8.0)
                 if fetched:
                     models_out = fetched
-                connected = bool(self.model)
                 if not self.model:
                     err = "连接成功，请填写或选择模型名称"
             except Exception as exc:
-                # Some relays don't expose /v1/models even though /chat/completions works;
-                # only mark disconnected on clear auth/network errors.
+                # Never block switching to custom API just because GET /models failed:
+                # many relays/providers disable or restrict /models while /chat/completions works fine.
                 msg = str(exc)
-                if "401" in msg or "403" in msg:
-                    connected = False
-                    err = f"API 鉴权失败（{msg[:120]}）"
-                elif "404" in msg or "405" in msg:
-                    connected = bool(self.model)
-                    err = "" if connected else "请填写模型名称"
+                if self.model:
+                    connected = True
+                    err = ""
+                    warning = f"未能获取模型列表（{msg[:120]}），已按手动填写的模型「{self.model}」直接启用；如实际对话报错请检查地址、密钥或代理"
                 else:
                     connected = False
-                    err = f"API 连接失败：{msg[:140]}"
+                    err = "请先手动填写模型名称（未能自动拉取模型列表）"
+                    warning = f"未能获取模型列表：{msg[:120]}"
         else:
             err = "请填写 API 地址、密钥与模型名称"
 
@@ -469,6 +472,7 @@ class OpenAIApiSessionManager:
             "currentThoughtLevel": "",
             "subscriptionTier": f"API · {self.model}" if self.model else "自定义 API",
             "subscriptionTierId": "openai_api",
+            "warning": warning or None,
             "error": err or None,
         }
 

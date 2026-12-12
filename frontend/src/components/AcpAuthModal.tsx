@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { X, ShieldCheck, Terminal, CheckCircle2, RefreshCw, KeyRound, Eye, EyeOff, Wifi, Monitor } from 'lucide-react'
+import { X, ShieldCheck, Terminal, CheckCircle2, AlertTriangle, RefreshCw, KeyRound, Eye, EyeOff, Wifi, Monitor } from 'lucide-react'
 import { api, type AcpAuthStatus, type AcpQuotaResponse, type RuntimeConfigPayload } from '../services/api'
 import { isDesktopCapableRuntime, relayTransport } from '../services/relayTransport'
 import { formatResetCountdown, quotaTone } from '../utils/quotaFormat'
@@ -72,7 +72,7 @@ export function AcpAuthModal({
 
   const [probingModels, setProbingModels] = useState(false)
   const [probedModels, setProbedModels] = useState<string[]>([])
-  const [probeMsg, setProbeMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [probeMsg, setProbeMsg] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null)
   const [applyingRuntime, setApplyingRuntime] = useState(false)
 
   useEffect(() => {
@@ -184,11 +184,11 @@ export function AcpAuthModal({
 
   const handleProbeModels = async () => {
     if (!apiBaseUrl.trim()) {
-      setProbeMsg({ ok: false, text: '请先填写 API 地址（例如 https://api.openai.com/v1）' })
+      setProbeMsg({ tone: 'err', text: '请先填写 API 地址（例如 https://api.openai.com/v1）' })
       return
     }
     if (!apiKey.trim() && !status?.apiHasKey) {
-      setProbeMsg({ ok: false, text: '请先填写 API 密钥' })
+      setProbeMsg({ tone: 'err', text: '请先填写 API 密钥' })
       return
     }
     setProbingModels(true)
@@ -199,17 +199,29 @@ export function AcpAuthModal({
         apiKey: apiKey.trim() || undefined,
         proxyUrl,
       })
+      if (!res.ok) {
+        setProbeMsg({
+          tone: 'warn',
+          text:
+            res.warning ||
+            '未能获取模型列表——不影响切换使用，请直接手动填写模型名并点击下方按钮保存切换。',
+        })
+        return
+      }
       const ids = (res.models || []).map((m) => m.modelId).filter(Boolean)
       setProbedModels(ids)
       if (ids.length > 0 && !apiModel.trim()) {
         setApiModel(ids[0])
       }
       setProbeMsg({
-        ok: true,
+        tone: 'ok',
         text: ids.length > 0 ? `连接成功，发现 ${ids.length} 个可用模型` : '连接成功（服务端未返回模型列表，可手动填写模型名）',
       })
     } catch (err) {
-      setProbeMsg({ ok: false, text: String(err) })
+      setProbeMsg({
+        tone: 'warn',
+        text: `未能获取模型列表（${String(err)}）——不影响切换使用，请手动填写模型名并直接保存切换。`,
+      })
     } finally {
       setProbingModels(false)
     }
@@ -474,21 +486,43 @@ export function AcpAuthModal({
               <span style={{ color: 'var(--text-muted)' }}>连接状态</span>
               <span
                 style={{
-                  color: connected ? 'var(--ok)' : 'var(--danger)',
+                  color: connected
+                    ? status?.warning
+                      ? 'var(--warn, #d97706)'
+                      : 'var(--ok)'
+                    : 'var(--danger)',
                   fontWeight: 600,
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 5,
                 }}
               >
-                <CheckCircle2 size={13} />
+                {connected && status?.warning ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}
                 {connected
                   ? activeEngine === 'openai_api'
-                    ? 'API 就绪'
+                    ? status?.warning
+                      ? 'API 已启用（模型列表未拉通）'
+                      : 'API 就绪'
                     : 'ACP 握手就绪'
                   : status?.error || '未就绪'}
               </span>
             </div>
+            {connected && activeEngine === 'openai_api' && status?.warning && (
+              <div
+                style={{
+                  marginTop: 4,
+                  padding: '6px 9px',
+                  borderRadius: 6,
+                  fontSize: 11.5,
+                  lineHeight: 1.5,
+                  background: 'rgba(217, 119, 6, 0.1)',
+                  border: '1px solid rgba(217, 119, 6, 0.28)',
+                  color: 'var(--warn, #b45309)',
+                }}
+              >
+                {status.warning}
+              </div>
+            )}
             {connected && activeEngine === 'acp' && status?.subscriptionTier && (
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-muted)' }}>当前订阅</span>
@@ -592,7 +626,12 @@ export function AcpAuthModal({
                     style={{
                       marginTop: 5,
                       fontSize: 11.5,
-                      color: probeMsg.ok ? 'var(--ok)' : 'var(--danger)',
+                      color:
+                        probeMsg.tone === 'ok'
+                          ? 'var(--ok)'
+                          : probeMsg.tone === 'warn'
+                            ? 'var(--warn, #d97706)'
+                            : 'var(--danger)',
                     }}
                   >
                     {probeMsg.text}
@@ -649,11 +688,11 @@ export function AcpAuthModal({
                 style={{ width: '100%' }}
               >
                 {applyingRuntime
-                  ? '正在保存并检测 API 连接…'
+                  ? '正在保存并切换 API 配置…'
                   : activeEngine === 'openai_api'
                     ? apiDirty
                       ? '保存 API 配置'
-                      : '重新检测 API 连接'
+                      : '重新检测模型列表'
                     : '保存并切换到自定义 API 模式'}
               </button>
 

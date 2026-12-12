@@ -4413,8 +4413,10 @@ export function App() {
             if (cfg.engineMode === 'openai_api') {
               showToast(
                 st.connected
-                  ? `已切换至自定义 API（${st.apiModel || cfg.apiModel}）`
-                  : `API 配置已保存（${st.error || '请检查地址或密钥'}）`
+                  ? st.warning
+                    ? `已切换至自定义 API（${st.apiModel || cfg.apiModel}），提示：未能获取模型列表，已按手动模型直接启用`
+                    : `已切换至自定义 API（${st.apiModel || cfg.apiModel}）`
+                  : `API 配置已保存（${st.error || '请检查地址、密钥或模型名'}）`
               )
             } else {
               showToast(

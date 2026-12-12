@@ -47,6 +47,7 @@ export interface AcpAuthStatus {
   currentThoughtLevel?: string
   subscriptionTier?: string | null
   subscriptionTierId?: string | null
+  warning?: string | null
   error?: string
 }
 
@@ -371,7 +372,11 @@ export const api = {
     }),
 
   probeApiModels: (cfg: { apiBaseUrl: string; apiKey?: string; proxyUrl?: string }) =>
-    apiJson<{ ok: boolean; models: Array<{ modelId: string; name: string }> }>(
+    apiJson<{
+      ok: boolean
+      models: Array<{ modelId: string; name: string }>
+      warning?: string
+    }>(
       '/api/auth/api-models',
       {
         method: 'POST',

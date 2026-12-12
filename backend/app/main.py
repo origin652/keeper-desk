@@ -1951,7 +1951,12 @@ async def probe_openai_api_models(req: ApiModelsProbeReq):
         )
         return {"ok": True, "models": models}
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"拉取模型列表失败：{exc}")
+        # Non-blocking warning: many relays don't expose /models while /chat/completions works fine.
+        return {
+            "ok": False,
+            "models": [],
+            "warning": f"未能获取模型列表（{exc}）——不影响切换使用，请直接手动填写模型名并点击下方保存切换。",
+        }
 
 
 # =========================================================================

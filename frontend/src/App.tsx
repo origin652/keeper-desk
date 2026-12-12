@@ -2253,15 +2253,43 @@ export function App() {
     })
   }
 
-  const handleChangeTeammateModelTier = async (tier: 'flash_lite' | 'flash' | 'inherit') => {
+  const handleChangeTeammateModel = async (payload: {
+    modelId?: string
+    modelTier?: 'flash_lite' | 'flash' | 'inherit'
+  }) => {
     if (!isLiveCampaign || !activeCampaignId) return
     try {
-      const res = await api.updateTeammateSettings(activeCampaignId, tier)
+      const res = await api.updateTeammateSettings(activeCampaignId, payload)
       setCampaigns((prev) =>
-        prev.map((c) => (c.id === activeCampaignId ? { ...c, ...res.meta, teammateModelTier: tier } : c))
+        prev.map((c) =>
+          c.id === activeCampaignId
+            ? {
+                ...c,
+                ...res.meta,
+                teammateModelId: res.teammateModelId,
+                teammateModelTier: res.teammateModelTier,
+              }
+            : c
+        )
       )
-      const label =
-        tier === 'inherit' ? '跟随 KP（最强）' : tier === 'flash' ? 'Flash（均衡）' : 'Flash Lite（最省）'
+      let label = ''
+      if (payload.modelId !== undefined) {
+        if (!payload.modelId) {
+          label = '自动轻量（默认）'
+        } else if (payload.modelId === 'inherit') {
+          label = '跟随 KP'
+        } else {
+          const hit = (acpStatus?.availableModels ?? []).find((m) => m.modelId === payload.modelId)
+          label = hit?.name || payload.modelId
+        }
+      } else {
+        label =
+          payload.modelTier === 'inherit'
+            ? '跟随 KP'
+            : payload.modelTier === 'flash'
+              ? '中思考（均衡）'
+              : '低思考（省流）'
+      }
       showToast(`虚拟搭档模型已切换为：${label}`)
     } catch (err) {
       showToast(`切换搭档模型失败：${err instanceof Error ? err.message : String(err)}`)
@@ -4066,8 +4094,11 @@ export function App() {
               messages={teammateOocMessages}
               handouts={handouts}
               campaignBusy={Boolean(focusStatus) || Boolean(streamingKp) || Boolean(backendBusy?.busy)}
+              availableModels={acpStatus?.availableModels ?? []}
+              currentKpModelId={acpStatus?.currentModelId ?? ''}
+              selectedModelId={activeCampaign.teammateModelId ?? ''}
               modelTier={activeCampaign.teammateModelTier ?? 'flash_lite'}
-              onChangeModelTier={handleChangeTeammateModelTier}
+              onChangeModel={handleChangeTeammateModel}
               onClose={() => setTeammateOocOpen(false)}
               onDiscuss={handleOocDiscuss}
               onDirective={handleOocDirective}

@@ -810,5 +810,6 @@ export interface CampaignSummary {
   tutorialTrackId?: string
   allowTeammates?: boolean
   teammateSlots?: number
+  teammateModelId?: string
   teammateModelTier?: 'flash_lite' | 'flash' | 'inherit'
 }

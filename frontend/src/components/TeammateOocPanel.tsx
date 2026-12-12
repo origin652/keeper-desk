@@ -23,8 +23,11 @@ interface TeammateOocPanelProps {
   messages: TeammateOocMessage[]
   handouts: HandoutItem[]
   campaignBusy: boolean
+  availableModels?: Array<{ modelId: string; name: string }>
+  currentKpModelId?: string
+  selectedModelId?: string
   modelTier?: 'flash_lite' | 'flash' | 'inherit'
-  onChangeModelTier?: (tier: 'flash_lite' | 'flash' | 'inherit') => Promise<void> | void
+  onChangeModel?: (payload: { modelId?: string; modelTier?: 'flash_lite' | 'flash' | 'inherit' }) => Promise<void> | void
   onClose: () => void
   onDiscuss: (payload: {
     message: string
@@ -60,8 +63,11 @@ export function TeammateOocPanel({
   messages,
   handouts,
   campaignBusy,
+  availableModels = [],
+  currentKpModelId = '',
+  selectedModelId = '',
   modelTier = 'flash_lite',
-  onChangeModelTier,
+  onChangeModel,
   onClose,
   onDiscuss,
   onDirective,
@@ -465,40 +471,91 @@ export function TeammateOocPanel({
             </button>
           )
         })}
-        {onChangeModelTier && (
-          <label
-            style={{
-              marginLeft: 'auto',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-              fontSize: 11,
-              color: 'var(--text-muted)',
-            }}
-            title="选择虚拟搭档在 OOC 商量与 KP 现场唤醒时使用的模型档位"
-          >
-            <span>模型</span>
-            <select
-              value={modelTier}
-              onChange={(e) =>
-                void onChangeModelTier(e.target.value as 'flash_lite' | 'flash' | 'inherit')
-              }
+        {onChangeModel && (() => {
+          const hasAcpList = availableModels.length > 0
+          const kpEntry = availableModels.find((m) => m.modelId === currentKpModelId)
+          const kpShortLabel = kpEntry?.name || currentKpModelId
+          const effectiveAcpVal =
+            selectedModelId === 'inherit' || (!selectedModelId && modelTier === 'inherit')
+              ? 'inherit'
+              : selectedModelId
+          const hasMissingSaved =
+            Boolean(effectiveAcpVal) &&
+            effectiveAcpVal !== 'inherit' &&
+            !availableModels.some((m) => m.modelId === effectiveAcpVal)
+
+          return (
+            <label
               style={{
+                marginLeft: 'auto',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
                 fontSize: 11,
-                padding: '2px 6px',
-                borderRadius: 6,
-                border: '1px solid var(--border-subtle, rgba(255,255,255,0.14))',
-                background: 'var(--bg-canvas)',
-                color: 'var(--text-primary)',
-                cursor: 'pointer',
+                color: 'var(--text-muted)',
+                minWidth: 0,
               }}
+              title="选择虚拟搭档在 OOC 商量与 KP 现场唤醒时使用的模型（与 KP 主会话隔离，不会影响 KP 模型）"
             >
-              <option value="flash_lite">Flash Lite（最省）</option>
-              <option value="flash">Flash（均衡）</option>
-              <option value="inherit">跟随 KP（最强）</option>
-            </select>
-          </label>
-        )}
+              <span style={{ flexShrink: 0 }}>模型</span>
+              {hasAcpList ? (
+                <select
+                  value={effectiveAcpVal}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    void onChangeModel({ modelId: val })
+                  }}
+                  style={{
+                    fontSize: 11,
+                    padding: '2px 6px',
+                    borderRadius: 6,
+                    border: '1px solid var(--border-subtle, rgba(255,255,255,0.14))',
+                    background: 'var(--bg-canvas)',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                    maxWidth: 196,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  <option value="">自动轻量（默认）</option>
+                  <option value="inherit">
+                    跟随 KP{kpShortLabel ? `（${kpShortLabel}）` : ''}
+                  </option>
+                  {hasMissingSaved && (
+                    <option value={effectiveAcpVal}>{effectiveAcpVal}</option>
+                  )}
+                  {availableModels.map((m) => (
+                    <option key={m.modelId} value={m.modelId}>
+                      {m.name || m.modelId}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  value={modelTier}
+                  onChange={(e) =>
+                    void onChangeModel({
+                      modelTier: e.target.value as 'flash_lite' | 'flash' | 'inherit',
+                    })
+                  }
+                  style={{
+                    fontSize: 11,
+                    padding: '2px 6px',
+                    borderRadius: 6,
+                    border: '1px solid var(--border-subtle, rgba(255,255,255,0.14))',
+                    background: 'var(--bg-canvas)',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <option value="flash_lite">低思考（省流）</option>
+                  <option value="flash">中思考（均衡）</option>
+                  <option value="inherit">跟随 KP</option>
+                </select>
+              )}
+            </label>
+          )
+        })()}
       </div>
 
       {/* Pending directives banner if any */}

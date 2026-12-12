@@ -1130,13 +1130,17 @@ export const api = {
 
   updateTeammateSettings: (
     campaignId: string,
-    modelTier: 'flash_lite' | 'flash' | 'inherit'
+    payload: { modelId?: string; modelTier?: 'flash_lite' | 'flash' | 'inherit' }
   ) =>
-    apiJson<{ meta: CampaignSummary; teammateModelTier: 'flash_lite' | 'flash' | 'inherit' }>(
+    apiJson<{
+      meta: CampaignSummary
+      teammateModelId: string
+      teammateModelTier: 'flash_lite' | 'flash' | 'inherit'
+    }>(
       `/api/campaigns/${campaignId}/teammates/settings`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ modelTier }),
+        body: JSON.stringify(payload),
       }
     ),
 

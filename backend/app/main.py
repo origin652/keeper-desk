@@ -505,6 +505,27 @@ async def _ensure_campaign_session(campaign_id: str):
     )
     if handle.session_id and handle.session_id != saved_sid:
         db.update_meta({"acpSessionId": handle.session_id})
+
+    # Re-apply saved KP model / thought level when session starts or resumes after restart
+    if getattr(acp_mgr, "engine_mode", "acp") != "openai_api":
+        saved_kp_model = str(meta.get("kpModel") or "").strip()
+        saved_kp_thought = str(meta.get("kpThoughtLevel") or "").strip()
+        cur_opts = {
+            c.get("id"): str(c.get("currentValue") or "").strip()
+            for c in (getattr(handle, "config_options", None) or [])
+            if isinstance(c, dict)
+        }
+        if saved_kp_model and cur_opts.get("model") != saved_kp_model:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "model", saved_kp_model)
+            except Exception:
+                pass
+        if saved_kp_thought and cur_opts.get("thought_level") != saved_kp_thought:
+            try:
+                await acp_mgr.set_config_option(campaign_id, "thought_level", saved_kp_thought)
+            except Exception:
+                pass
+
     return handle
 
 
@@ -5884,30 +5905,53 @@ async def import_excel_teammate(
 
 
 class TeammateSettingsReq(BaseModel):
-    modelTier: str = "flash_lite"  # 'flash_lite' | 'flash' | 'inherit'
+    modelId: str | None = None    # "" / "inherit" = follow KP, or exact ACP modelId
+    modelTier: str | None = None  # backward-compatible: 'flash_lite' | 'flash' | 'inherit'
 
 
 def _resolve_teammate_model_and_thought(
     tier: str = "flash_lite",
     meta: dict[str, Any] | None = None,
+    campaign_id: str = "",
 ) -> tuple[str, str]:
     """Resolve `(model_id, thought_level)` for stateless blind virtual teammate calls."""
+    meta_dict = meta or {}
+    explicit_id = str(meta_dict.get("teammateModelId") or "").strip()
     t = str(tier or "flash_lite").strip().lower()
     if t not in ("flash_lite", "flash", "inherit"):
         t = "flash_lite"
+
     if getattr(acp_mgr, "engine_mode", "acp") == "openai_api":
+        if explicit_id and explicit_id.lower() != "inherit":
+            return (explicit_id, "medium")
         return ("", "low" if t == "flash_lite" else "medium")
 
-    if t == "inherit":
-        kp_mid = str((meta or {}).get("kpModel") or "").strip()
+    # 1. Exact ACP modelId explicitly selected by player from availableModels
+    if explicit_id and explicit_id.lower() != "inherit":
+        # Empty thought_level so ACP honors the exact combined modelId (e.g. *-low / *-medium / *-high)
+        return (explicit_id, "")
+
+    # 2. Explicitly following KP ("inherit")
+    if explicit_id.lower() == "inherit" or t == "inherit":
+        kp_mid = ""
+        if campaign_id:
+            h_cur = acp_mgr.sessions.get(campaign_id)
+            if h_cur is not None:
+                kp_mid = str(getattr(h_cur, "current_model_id", "") or "").strip()
         if not kp_mid:
             for h in list(acp_mgr.sessions.values()):
                 cur = str(getattr(h, "current_model_id", "") or "").strip()
                 if cur:
                     kp_mid = cur
                     break
-        return (kp_mid, "medium")
+        if kp_mid:
+            return (kp_mid, "")
+        return (
+            str(meta_dict.get("kpModel") or "").strip(),
+            str(meta_dict.get("kpThoughtLevel") or "high").strip(),
+        )
 
+    # 3. Auto lightweight fallback when player hasn't picked a specific ACP model yet
     cached = getattr(acp_mgr, "_cached_models", None) or []
     if not cached:
         for h in list(acp_mgr.sessions.values()):
@@ -5924,30 +5968,60 @@ def _resolve_teammate_model_and_thought(
         return ""
 
     if t == "flash":
-        mid = _find_model(lambda s: "flash" in s and "lite" not in s) or _find_model(lambda s: "flash" in s)
-        return (mid, "medium")
+        mid = (
+            _find_model(lambda s: "carbon" in s and "medium" in s)
+            or _find_model(lambda s: "carbon" in s)
+            or _find_model(lambda s: "flash" in s and "lite" not in s)
+            or _find_model(lambda s: "flash" in s)
+        )
+        return (mid, "" if mid else "medium")
 
-    # Default: flash_lite (cheapest)
+    # Default: lightest available model (hydrogen-low / flash-lite / flash)
     mid = (
-        _find_model(lambda s: "flash-lite" in s or "flash_lite" in s)
+        _find_model(lambda s: "hydrogen" in s and "low" in s)
+        or _find_model(lambda s: "hydrogen" in s)
+        or _find_model(lambda s: "flash-lite" in s or "flash_lite" in s)
         or _find_model(lambda s: "flash" in s)
     )
-    return (mid, "low")
+    return (mid, "" if mid else "low")
 
 
 # IMPORTANT: Static `/teammates/settings` route MUST be declared BEFORE
 # `/teammates/{teammate_id}`, otherwise FastAPI captures "settings" as `teammate_id`.
 @app.patch("/api/campaigns/{campaign_id}/teammates/settings")
 async def update_teammate_settings(campaign_id: str, req: TeammateSettingsReq):
-    """Persist the player's chosen model tier (`flash_lite` | `flash` | `inherit`) for virtual teammates."""
-    tier = str(req.modelTier or "flash_lite").strip().lower()
-    if tier not in ("flash_lite", "flash", "inherit"):
-        raise HTTPException(status_code=400, detail="无效的搭档模型档位（仅支持 flash_lite / flash / inherit）")
+    """Persist the player's chosen model (`teammateModelId` from ACP or fallback `teammateModelTier`) for virtual teammates."""
     db = campaign_mgr.get_db(campaign_id)
-    meta = db.update_meta({"teammateModelTier": tier})
+    patch: dict[str, Any] = {}
+    if req.modelId is not None:
+        raw_id = str(req.modelId).strip()
+        if len(raw_id) > 120:
+            raise HTTPException(status_code=400, detail="模型名称过长")
+        if raw_id == "" or raw_id.lower() == "auto":
+            patch["teammateModelId"] = ""
+            patch["teammateModelTier"] = "flash_lite"
+        elif raw_id.lower() == "inherit":
+            patch["teammateModelId"] = "inherit"
+            patch["teammateModelTier"] = "inherit"
+        else:
+            patch["teammateModelId"] = raw_id
+    elif req.modelTier is not None:
+        tier = str(req.modelTier or "flash_lite").strip().lower()
+        if tier not in ("flash_lite", "flash", "inherit"):
+            raise HTTPException(status_code=400, detail="无效的搭档模型档位（仅支持 flash_lite / flash / inherit）")
+        patch["teammateModelTier"] = tier
+        patch["teammateModelId"] = "inherit" if tier == "inherit" else ""
+    else:
+        raise HTTPException(status_code=400, detail="请提供 modelId 或 modelTier")
+
+    meta = db.update_meta(patch)
     await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
-    return {"meta": meta, "teammateModelTier": tier}
+    return {
+        "meta": meta,
+        "teammateModelId": str(meta.get("teammateModelId") or ""),
+        "teammateModelTier": str(meta.get("teammateModelTier") or "flash_lite"),
+    }
 
 
 @app.patch("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
@@ -6054,6 +6128,7 @@ async def teammate_ooc_discuss(campaign_id: str, req: OocDiscussReq):
         tm_model_id, tm_thought = _resolve_teammate_model_and_thought(
             str(meta.get("teammateModelTier") or "flash_lite"),
             meta=meta,
+            campaign_id=campaign_id,
         )
         handle = await acp_mgr.create_disposable_session(
             campaign_id=campaign_id,
@@ -6486,6 +6561,7 @@ async def internal_teammate_consult(req: TeammateConsultReq):
         tm_model_id, tm_thought = _resolve_teammate_model_and_thought(
             str(meta.get("teammateModelTier") or "flash_lite"),
             meta=meta,
+            campaign_id=req.campaign_id,
         )
         handle = await acp_mgr.create_disposable_session(
             campaign_id=req.campaign_id,

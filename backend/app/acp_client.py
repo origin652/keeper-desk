@@ -1175,7 +1175,19 @@ class AcpSessionManager:
                         timeout=15,
                     )
                 except Exception:
-                    pass
+                    try:
+                        await self._rpc(
+                            handle,
+                            "session/set_config_option",
+                            {
+                                "sessionId": handle.session_id,
+                                "configId": "model",
+                                "value": model_id.strip(),
+                            },
+                            timeout=12,
+                        )
+                    except Exception:
+                        pass
             if thought_level.strip():
                 try:
                     await self._rpc(

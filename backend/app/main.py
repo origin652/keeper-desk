@@ -1306,7 +1306,16 @@ async def _run_kp_turn(
                 act_note = db.build_act_reminder_note(current_turns=player_turns)
                 presence_note = _build_presence_anchor_note(campaign_id, db)
                 tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
-                tm_block = format_teammates_for_kp_prompt(tm_list, is_chargen=False) if tm_list else ""
+                tm_block = (
+                    format_teammates_for_kp_prompt(
+                        tm_list,
+                        is_chargen=False,
+                        current_day=int(meta.get("day", 1) or 1),
+                        current_clock_minutes=int(meta.get("clockMinutes", 540) or 540),
+                    )
+                    if tm_list
+                    else ""
+                )
                 if any(t.get("pendingDirective") for t in tm_list):
                     for t in tm_list:
                         t["pendingDirective"] = None

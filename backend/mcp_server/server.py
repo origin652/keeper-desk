@@ -1753,10 +1753,16 @@ def dispatch_teammate_errand(
 
     meta = _db().get_meta()
     now_label = _current_time_label()
+    cur_day = max(1, int(meta.get("day", 1) or 1))
     cur_min = int(meta.get("clockMinutes", 540) or 540)
-    ret_min = cur_min + max(10, min(int(expected_minutes or 60), 720))
-    ret_hh, ret_mm = (ret_min % 1440) // 60, ret_min % 60
-    ret_label = f"约 {ret_hh:02d}:{ret_mm:02d}（+{max(10, int(expected_minutes or 60))} 分钟）"
+    exp_min = max(10, min(int(expected_minutes or 60), 720))
+    ret_abs = (cur_day - 1) * 1440 + cur_min + exp_min
+    ret_day = (ret_abs // 1440) + 1
+    ret_hh, ret_mm = (ret_abs % 1440) // 60, ret_abs % 60
+    if ret_day > cur_day:
+        ret_label = f"第 {ret_day} 日 约 {ret_hh:02d}:{ret_mm:02d}（+{exp_min} 分钟）"
+    else:
+        ret_label = f"约 {ret_hh:02d}:{ret_mm:02d}（+{exp_min} 分钟）"
 
     target["status"] = "dispatched"
     target["dispatchedSinceSeq"] = _db().get_latest_stream_seq()
@@ -1764,7 +1770,10 @@ def dispatch_teammate_errand(
         "destination": destination.strip() or "分头调查地点",
         "goal": goal.strip() or "分头调查与搜集信息",
         "dispatchedAt": now_label,
+        "dispatchedDay": cur_day,
+        "expectedMinutes": exp_min,
         "expectedReturn": ret_label,
+        "expectedReturnAbsMin": ret_abs,
     }
     _db().set_kv("teammates", tm_list)
     _push_ui_event("teammates_updated", {"teammates": tm_list})

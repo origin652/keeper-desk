@@ -612,16 +612,56 @@ def apply_teammate_patch(
     return normalize_teammate(tm)
 
 
+def _compute_errand_delta_minutes(
+    dt: dict[str, Any],
+    current_day: int | None,
+    current_clock_minutes: int | None,
+) -> int | None:
+    """Return `current_abs - expected_abs` in minutes (negative=early/remaining, >=0=due/overdue)."""
+    if current_clock_minutes is None:
+        return None
+    cur_day = max(1, int(current_day or 1))
+    cur_abs = (cur_day - 1) * 1440 + int(current_clock_minutes)
+
+    exp_abs_raw = dt.get("expectedReturnAbsMin")
+    if isinstance(exp_abs_raw, (int, float)) and exp_abs_raw > 0:
+        return cur_abs - int(exp_abs_raw)
+
+    # Fallback for legacy/already-running dispatched tasks that only store `expectedReturn` ("约 10:10（+25 分钟）")
+    exp_str = str(dt.get("expectedReturn") or "")
+    m_ret = re.search(r"(\d{1,2}):(\d{2})", exp_str)
+    if not m_ret:
+        return None
+    ret_min = int(m_ret.group(1)) * 60 + int(m_ret.group(2))
+    m_day = re.search(r"第\s*(\d+)\s*日", exp_str)
+    if m_day:
+        ret_day = max(1, int(m_day.group(1)))
+    else:
+        disp_day = dt.get("dispatchedDay")
+        ret_day = max(1, int(disp_day)) if isinstance(disp_day, (int, float)) else cur_day
+        m_disp = re.search(r"(\d{1,2}):(\d{2})", str(dt.get("dispatchedAt") or ""))
+        if m_disp:
+            disp_min = int(m_disp.group(1)) * 60 + int(m_disp.group(2))
+            if ret_min < disp_min:
+                ret_day += 1
+    exp_abs = (ret_day - 1) * 1440 + ret_min
+    return cur_abs - exp_abs
+
+
 def format_teammates_for_kp_prompt(
     teammates: list[dict[str, Any]],
     *,
     is_chargen: bool = False,
+    current_day: int | None = None,
+    current_clock_minutes: int | None = None,
 ) -> str:
     """Compact block injected into KP turn context ONLY when teammates exist."""
     if not teammates:
         return ""
     lines = ["【玩家同行虚拟队友（副调查员卡 · 站玩家阵营）】"]
     has_unmet = False
+    has_dispatched_early = False
+    has_dispatched_overdue = False
     for raw_tm in teammates:
         tm = normalize_teammate(raw_tm)
         v = tm.get("vitals") or {}
@@ -637,7 +677,22 @@ def format_teammates_for_kp_prompt(
             st_label = "尚未会合（陌生人队友，待开场/第一幕自然碰面结伴）"
         elif st == "dispatched":
             dt = tm.get("dispatchedTask") or {}
-            st_label = f"外派中（前往：{dt.get('destination', '未知')}｜任务：{dt.get('goal', '')}）"
+            exp_ret = str(dt.get("expectedReturn") or "").strip()
+            delta = _compute_errand_delta_minutes(dt, current_day, current_clock_minutes)
+            time_note = ""
+            if exp_ret:
+                time_note = f"｜预计汇合：{exp_ret}"
+            if delta is not None:
+                if delta < 0:
+                    has_dispatched_early = True
+                    time_note += f"｜距预计完成还剩约 {-delta} 分钟"
+                elif delta == 0:
+                    has_dispatched_overdue = True
+                    time_note += "｜⏰ 已到预计汇合时间"
+                else:
+                    has_dispatched_overdue = True
+                    time_note += f"｜⏰ 已超预计汇合时间 +{delta} 分钟"
+            st_label = f"外派中（前往：{dt.get('destination', '未知')}｜任务：{dt.get('goal', '')}{time_note}）"
         elif st == "incapacitated":
             st_label = "失去行动能力/重伤"
         else:
@@ -665,6 +720,14 @@ def format_teammates_for_kp_prompt(
         if has_unmet:
             lines.append(
                 "- 陌生人队友汇合守则：对标记为 `unmet`（尚未会合）的队友，请按其入局契机在开场或第一幕安排自然碰面；一旦双方正式搭上话并结伴同行，立刻调用 `set_teammate_status(teammate_id=..., status='following')` 解锁其协同行动权限。"
+            )
+        if has_dispatched_overdue:
+            lines.append(
+                "- ⏰ 外派到点/超时提醒：已有外派搭档到达或超过预计汇合时间。请视当前场景与搭档性格自然处理（如其办完事主动寻来敲门、在门外/约定处久候，或玩家耽搁过久时先留字条/自行推进下一步），并在其归队汇报或碰面时务必调用 `resolve_teammate_errand` 按真实技能多步掷骰结算，不可口胡结果。"
+            )
+        if has_dispatched_early:
+            lines.append(
+                "- ⏳ 外派早到/中途碰面守则：尚有未到预计完成时间的外派搭档。若玩家提前赶到外派地点，说明搭档大概率仍在办事中途——可自然演出玩家撞见其中途进度（按已完成环节调用 `resolve_teammate_errand` 提前收束，或顺势让玩家直接介入后半段）；若玩家提前抵达约定汇合点而搭档未归，则如实说明尚需等待片刻（可由玩家选择等候推进时间或先办他事）。"
             )
         lines.append(
             "- 协同与自主唤醒守则：平时常规回合不必每轮替队友长篇抢戏（0 额外开销）；仅在以下 3 种时机调用 `consult_virtual_teammate(teammate_id, trigger_reason, scene_cue)` 唤醒同行队友自主临场决策台词与动作（每回合最多 1 次）：① 玩家在主剧情里明确把球传给队友（如指了指队友让他开口交涉/由他处理/问他意见）；② 在场 NPC 明确直接点名向队友发问或施压；③ 主调查员重伤/失能/疯狂发作需队友救场。唤醒后系统会自动在右侧插入队友发言气泡，你只需顺势演出 NPC 反应，若队友尝试了需检定的交涉/技能动作，调用 `request_player_roll` 时务必传入 `default_teammate_id='<队友id>'` 由玩家掷骰确认。若玩家安排其分头外派，调 `dispatch_teammate_errand` 与 `resolve_teammate_errand` 多步实骰推演；状态变化用 `update_teammate_vitals` 同步。"

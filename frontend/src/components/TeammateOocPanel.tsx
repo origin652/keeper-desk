@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   Check,
   ChevronDown,
   ChevronUp,
   FileText,
+  GripHorizontal,
   Loader2,
   MessageSquare,
   Play,
@@ -14,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import type { HandoutItem, TeammateOocMessage, VirtualTeammate } from '../types/trpg'
+import { MarkdownContent } from './MarkdownContent'
 
 interface TeammateOocPanelProps {
   open: boolean
@@ -68,6 +70,125 @@ export function TeammateOocPanel({
   const [submitting, setSubmitting] = useState<'discuss' | 'directive' | string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
+  const panelRef = useRef<HTMLElement | null>(null)
+
+  const [panelSize, setPanelSize] = useState<{ w: number; h: number }>(() => {
+    try {
+      const raw = localStorage.getItem('keeper-desk-ooc-panel-size')
+      if (raw) {
+        const parsed = JSON.parse(raw) as { w?: number; h?: number }
+        if (parsed.w && parsed.h) {
+          return {
+            w: Math.max(310, Math.min(760, Number(parsed.w))),
+            h: Math.max(300, Math.min(820, Number(parsed.h))),
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { w: 410, h: 520 }
+  })
+  const [panelPos, setPanelPos] = useState<{ right: number; bottom: number }>({
+    right: 16,
+    bottom: 164,
+  })
+  const [isDragging, setIsDragging] = useState(false)
+
+  const beginDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (window.innerWidth <= 900) return
+    if ((e.target as HTMLElement).closest('button')) return
+    e.preventDefault()
+    const startX = e.clientX
+    const startY = e.clientY
+    const origRight = panelPos.right
+    const origBottom = panelPos.bottom
+    const parentRect = panelRef.current?.parentElement?.getBoundingClientRect()
+    const curW = panelRef.current?.offsetWidth ?? panelSize.w
+    const curH = panelRef.current?.offsetHeight ?? panelSize.h
+    setIsDragging(true)
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      const maxRight = parentRect ? Math.max(12, parentRect.width - curW - 12) : 800
+      const maxBottom = parentRect ? Math.max(12, parentRect.height - curH - 56) : 600
+      setPanelPos({
+        right: Math.max(8, Math.min(maxRight, Math.round(origRight - dx))),
+        bottom: Math.max(12, Math.min(maxBottom, Math.round(origBottom - dy))),
+      })
+    }
+    const onUp = () => {
+      setIsDragging(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  const beginResize = (edge: 'left' | 'top' | 'top-left' | 'bottom-right') => (
+    e: ReactPointerEvent<HTMLDivElement>
+  ) => {
+    if (window.innerWidth <= 900) return
+    e.preventDefault()
+    e.stopPropagation()
+    const startX = e.clientX
+    const startY = e.clientY
+    const origW = panelRef.current?.offsetWidth ?? panelSize.w
+    const origH = panelRef.current?.offsetHeight ?? panelSize.h
+    const origRight = panelPos.right
+    const origBottom = panelPos.bottom
+    const parentRect = panelRef.current?.parentElement?.getBoundingClientRect()
+    const maxW = parentRect ? Math.max(320, Math.floor(parentRect.width - 24)) : 760
+    const maxH = parentRect ? Math.max(300, Math.floor(parentRect.height - 84)) : 820
+    let latestW = origW
+    let latestH = origH
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      let nextW = origW
+      let nextH = origH
+      let nextRight = origRight
+      let nextBottom = origBottom
+
+      if (edge === 'left' || edge === 'top-left') {
+        nextW = Math.max(310, Math.min(maxW, Math.round(origW - dx)))
+      }
+      if (edge === 'top' || edge === 'top-left') {
+        nextH = Math.max(280, Math.min(maxH, Math.round(origH - dy)))
+      }
+      if (edge === 'bottom-right') {
+        const dw = Math.round(dx)
+        const dh = Math.round(dy)
+        nextW = Math.max(310, Math.min(maxW, origW + dw))
+        nextH = Math.max(280, Math.min(maxH, origH + dh))
+        nextRight = Math.max(8, origRight - (nextW - origW))
+        nextBottom = Math.max(12, origBottom - (nextH - origH))
+      }
+      latestW = nextW
+      latestH = nextH
+      setPanelSize({ w: nextW, h: nextH })
+      if (edge === 'bottom-right') {
+        setPanelPos({ right: nextRight, bottom: nextBottom })
+      }
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      try {
+        localStorage.setItem(
+          'keeper-desk-ooc-panel-size',
+          JSON.stringify({ w: latestW, h: latestH })
+        )
+      } catch {
+        // ignore
+      }
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
 
   const activeTeammates = useMemo(() => teammates ?? [], [teammates])
 
@@ -178,46 +299,80 @@ export function TeammateOocPanel({
     }
   }
 
+  const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 900
+
   return (
     <aside
-      className="teammate-ooc-panel"
+      ref={panelRef}
+      className="teammate-ooc-panel animate-entry"
       aria-label="同行队友 OOC 讨论栏"
-      style={{
-        position: 'fixed',
-        right: 16,
-        bottom: 16,
-        top: 64,
-        width: 'min(420px, calc(100vw - 24px))',
-        zIndex: 65,
-        display: 'flex',
-        flexDirection: 'column',
-        borderRadius: 'var(--radius-lg, 14px)',
-        background: 'var(--bg-surface, #16181d)',
-        border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))',
-        boxShadow: '0 20px 56px rgba(0, 0, 0, 0.45)',
-        overflow: 'hidden',
-      }}
+      style={
+        isMobileViewport
+          ? undefined
+          : {
+              width: panelSize.w,
+              height: panelSize.h,
+              right: panelPos.right,
+              bottom: panelPos.bottom,
+              top: 'auto',
+              maxHeight: 'calc(100% - 76px)',
+              maxWidth: 'calc(100% - 24px)',
+            }
+      }
     >
-      {/* Header */}
+      {/* Desktop resize handles (left, top, top-left corner, bottom-right corner) */}
+      {!isMobileViewport && (
+        <>
+          <div
+            className="ooc-resize-handle ooc-resize-left"
+            onPointerDown={beginResize('left')}
+            title="左右拖动调整宽度"
+          />
+          <div
+            className="ooc-resize-handle ooc-resize-top"
+            onPointerDown={beginResize('top')}
+            title="上下拖动调整高度"
+          />
+          <div
+            className="ooc-resize-handle ooc-resize-tl"
+            onPointerDown={beginResize('top-left')}
+            title="斜向拖动调整大小"
+          />
+          <div
+            className="ooc-resize-handle ooc-resize-br"
+            onPointerDown={beginResize('bottom-right')}
+            title="斜向拖动调整大小"
+          />
+        </>
+      )}
+
+      {/* Draggable Header */}
       <div
+        onPointerDown={beginDrag}
         style={{
-          padding: '12px 14px 10px',
+          padding: '10px 14px 9px',
           borderBottom: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
           background: 'var(--bg-elevated, rgba(255,255,255,0.03))',
+          cursor: isMobileViewport ? 'default' : isDragging ? 'grabbing' : 'grab',
+          userSelect: 'none',
         }}
+        title={isMobileViewport ? undefined : '按住标题栏可拖动窗口，拖动边框或四角可缩放大小'}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          {!isMobileViewport && (
+            <GripHorizontal size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+          )}
           <Users size={16} style={{ color: 'var(--accent, #d97706)', flexShrink: 0 }} />
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)' }}>
               队友 OOC 桌下频道
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              盲态记忆（卷宗+笔记+本地召回）· 商量不消耗 KP 上下文
+              盲态记忆（卷宗+笔记+本地召回）· 可拖动/缩放
             </div>
           </div>
         </div>
@@ -357,8 +512,8 @@ export function TeammateOocPanel({
             <div style={{ fontWeight: 700, marginBottom: 6, color: 'var(--text-primary)' }}>
               桌下商量 & 交涉指挥频道
             </div>
-            <div>• 问问队友看法、复盘卷宗和你的笔记，**绝不打扰主剧情也不透底**；</div>
-            <div>• 想让队友当面替你交涉时，先点「商量/问意见」听 TA 的切入话术，满意后点 **「就按这个上 →」** 直接交由 KP 演出并弹队友技能检定卡；</div>
+            <div>• 问问队友看法、复盘卷宗和你的笔记，<strong>绝不打扰主剧情也不透底</strong>；</div>
+            <div>• 想让队友当面替你交涉时，先点「商量/问意见」听 TA 的切入话术，满意后点 <strong>「就按这个上 →」</strong> 直接交由 KP 演出并弹队友技能检定卡；</div>
             <div>• 也可以直接「下达指挥」（0 Token 附带到你的下一回合主行动里）。</div>
           </div>
         ) : (
@@ -428,15 +583,8 @@ export function TeammateOocPanel({
                   </div>
                 )}
 
-                <div
-                  style={{
-                    fontSize: 12.8,
-                    lineHeight: 1.6,
-                    color: 'var(--text-primary)',
-                    whiteSpace: 'pre-wrap',
-                  }}
-                >
-                  {msg.content}
+                <div className="ooc-md-content">
+                  <MarkdownContent content={msg.content} />
                 </div>
 
                 {/* Action proposal card -> One-click "就按这个上 →" */}

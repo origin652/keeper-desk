@@ -2900,21 +2900,23 @@ export function App() {
             </button>
 
             <div className="scene-breadcrumb">
-              <h1>{activeCampaign.title}</h1>
+              <h1 title={activeCampaign.title}>{activeCampaign.title}</h1>
               <span className="scene-clock tabular">
                 <span className="scene-time">
                   <Clock size={12} />
                   <span>{activeCampaign.inGameTime}</span>
                 </span>
                 {activeCampaign.weather && activeCampaign.weather !== '—' && (
-                  <span className="scene-weather">
+                  <span className="scene-weather" title={activeCampaign.weather}>
                     <CloudRain size={12} />
                     <span>{activeCampaign.weather}</span>
                   </span>
                 )}
               </span>
             </div>
+          </div>
 
+          <div className="topbar-right" ref={menuRef}>
             {currentAct && (
               <div className="act-nav-wrap" ref={actMenuRef}>
                 <button
@@ -2961,9 +2963,6 @@ export function App() {
                 )}
               </div>
             )}
-          </div>
-
-          <div className="topbar-right" ref={menuRef}>
             {showDemoCampaigns && !isLiveCampaign && (
               <>
                 <button
@@ -3708,25 +3707,6 @@ export function App() {
                       <Minimize2 size={11} />
                       {compacting ? '整理中…' : '整理记忆'}
                     </button>
-                    {teammates.length > 0 && (
-                      <button
-                        type="button"
-                        className="context-compact-btn"
-                        onClick={() => setTeammateOocOpen((v) => !v)}
-                        title="打开队友 OOC 桌下讨论与指挥栏（盲态记忆，商量不消耗 KP 上下文）"
-                        style={
-                          teammateOocOpen
-                            ? {
-                                borderColor: 'var(--accent)',
-                                color: 'var(--accent)',
-                              }
-                            : undefined
-                        }
-                      >
-                        <Users size={11} />
-                        队友 OOC（{teammates.length}）
-                      </button>
-                    )}
                     {activeQuotaGroup && activeQuotaGroup.buckets.length > 0 && (
                       <button
                         type="button"
@@ -3845,6 +3825,33 @@ export function App() {
               showToast('已取消本次开团并删除未完成存档')
             }}
           />
+        )}
+
+        {teammates.length > 0 && (
+          <>
+            <TeammateOocPanel
+              open={teammateOocOpen}
+              teammates={teammates}
+              messages={teammateOocMessages}
+              handouts={handouts}
+              campaignBusy={Boolean(focusStatus) || Boolean(streamingKp) || Boolean(backendBusy?.busy)}
+              onClose={() => setTeammateOocOpen(false)}
+              onDiscuss={handleOocDiscuss}
+              onDirective={handleOocDirective}
+            />
+            <button
+              type="button"
+              className={`teammate-ooc-fab ${teammateOocOpen ? 'open' : ''} ${
+                teammates.some((t) => t.pendingDirective) ? 'has-directive' : ''
+              }`}
+              onClick={() => setTeammateOocOpen((v) => !v)}
+              title={`队友 OOC 桌下频道（${teammates.map((t) => t.name).join('、')}）`}
+              aria-label="打开或收起队友 OOC 频道"
+            >
+              {teammateOocOpen ? <X size={20} /> : <Users size={20} />}
+              <span className="teammate-ooc-fab-badge tabular">{teammates.length}</span>
+            </button>
+          </>
         )}
       </main>
 
@@ -3977,19 +3984,6 @@ export function App() {
         }}
         onOpenModularComposer={() => setComposerModalOpen(true)}
       />
-
-      {teammates.length > 0 && (
-        <TeammateOocPanel
-          open={teammateOocOpen}
-          teammates={teammates}
-          messages={teammateOocMessages}
-          handouts={handouts}
-          campaignBusy={Boolean(focusStatus) || Boolean(streamingKp) || Boolean(backendBusy?.busy)}
-          onClose={() => setTeammateOocOpen(false)}
-          onDiscuss={handleOocDiscuss}
-          onDirective={handleOocDirective}
-        />
-      )}
 
       <SelectionNotePopover onAddNote={handleAddHighlightNote} />
 

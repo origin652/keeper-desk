@@ -289,12 +289,12 @@
 
 .topbar-left {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px 9px;
-  flex: 1 1 260px;
-  min-width: 0;
-  overflow: visible;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 220px;
+  overflow: hidden;
 }
 
 .icon-btn {
@@ -323,12 +323,12 @@
 
 .scene-breadcrumb {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px 10px;
+  gap: 10px;
   flex: 1;
   min-width: 0;
-  overflow: visible;
+  overflow: hidden;
 }
 
 .scene-breadcrumb h1 {
@@ -336,21 +336,25 @@
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
-  white-space: normal;
-  word-break: break-word;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+  min-width: 72px;
 }
 
 .scene-clock {
   font-size: 12px;
   color: var(--text-muted);
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px 9px;
-  white-space: normal;
-  line-height: 1.45;
-  flex-shrink: 1;
+  gap: 9px;
+  white-space: nowrap;
+  line-height: 1.4;
+  flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .scene-clock svg {
@@ -362,20 +366,29 @@
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .scene-weather {
   display: inline-flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 4px;
-  white-space: normal;
-  word-break: break-word;
-  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.4;
+  max-width: 220px;
   min-width: 0;
 }
 
+.scene-weather span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .scene-weather svg {
-  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 .topbar-right {
@@ -1104,6 +1117,177 @@
   padding: 2px 8px;
   border-radius: 999px;
   font-weight: 500;
+}
+
+/* Prominent bottom-right floating circle for Virtual Teammate OOC channel */
+.teammate-ooc-fab {
+  position: absolute;
+  right: 18px;
+  bottom: 108px;
+  z-index: 58;
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  background: var(--accent);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 44%, rgba(0, 0, 0, 0.28));
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.teammate-ooc-fab:hover {
+  transform: translateY(-2px) scale(1.05);
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--accent) 55%, rgba(0, 0, 0, 0.34));
+}
+
+.teammate-ooc-fab.open {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+
+.teammate-ooc-fab.has-directive::after {
+  content: '';
+  position: absolute;
+  left: -2px;
+  top: -2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: #10b981;
+  border: 2px solid var(--bg-canvas);
+}
+
+.teammate-ooc-fab-badge {
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--accent);
+  border: 1.5px solid var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.teammate-ooc-panel {
+  position: absolute;
+  right: 16px;
+  bottom: 164px;
+  top: 62px;
+  width: min(410px, calc(100% - 32px));
+  max-height: calc(100% - 226px);
+  z-index: 57;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg, 14px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.26);
+  overflow: hidden;
+}
+
+.ooc-resize-handle {
+  position: absolute;
+  z-index: 5;
+  touch-action: none;
+}
+
+.ooc-resize-left {
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.ooc-resize-top {
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.ooc-resize-tl {
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.ooc-resize-br {
+  bottom: 0;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.ooc-md-content {
+  font-size: 12.8px;
+  line-height: 1.62;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.ooc-md-content p {
+  margin: 0 0 6px;
+}
+
+.ooc-md-content p:last-child {
+  margin-bottom: 0;
+}
+
+.ooc-md-content ul,
+.ooc-md-content ol {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+
+.ooc-md-content blockquote {
+  margin: 4px 0 6px;
+  padding-left: 8px;
+  border-left: 2px solid var(--accent);
+  color: var(--text-secondary);
+}
+
+.ooc-md-content code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+}
+
+@media (max-width: 900px) {
+  .teammate-ooc-fab {
+    right: 14px;
+    bottom: calc(92px + env(safe-area-inset-bottom));
+    width: 44px;
+    height: 44px;
+  }
+  .teammate-ooc-panel {
+    left: 10px;
+    right: 10px;
+    width: auto;
+    top: calc(56px + env(safe-area-inset-top));
+    bottom: calc(146px + env(safe-area-inset-bottom));
+    max-height: none;
+  }
 }
 
 /* =========================================================

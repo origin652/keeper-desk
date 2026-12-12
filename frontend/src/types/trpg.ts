@@ -305,6 +305,19 @@ export type StreamEntry =
     }
   | {
       id: string
+      type: 'teammate_speech'
+      timestamp: string
+      teammateId: string
+      teammateName: string
+      teammateOccupation: string
+      avatarTone: 'amber' | 'slate' | 'teal' | 'rose'
+      action?: string | null
+      dialogue: string
+      intendedSkill?: string | null
+      intendedGoal?: string | null
+    }
+  | {
+      id: string
       type: 'teammate_advice'
       timestamp: string
       teammateId: string

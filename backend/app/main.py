@@ -74,12 +74,14 @@ from app.teammate_helper import (
     append_teammate_memory,
     apply_teammate_patch,
     build_five_layer_teammate_prompt,
+    build_ic_wake_teammate_prompt,
     build_teammate_from_sheet,
     format_teammates_for_kp_prompt,
     generate_complementary_teammate,
     lookup_teammate_skill_value,
     normalize_relationship,
     normalize_teammate,
+    parse_ic_wake_teammate_reply,
     parse_ooc_teammate_replies,
 )
 from mcp_server.excel_sheet import read_standard_excel_to_state, sync_state_to_excel
@@ -6371,6 +6373,111 @@ class NpcConsultReq(BaseModel):
     npc_id: str
     scene_observation: str
     mode: str = "dialogue"  # 'dialogue' | 'offstage' | 'prequel'
+
+
+class TeammateConsultReq(BaseModel):
+    campaign_id: str
+    teammate_id: str
+    trigger_reason: str = ""
+    scene_cue: str = ""
+
+
+@app.post("/internal/teammate-consult")
+async def internal_teammate_consult(req: TeammateConsultReq):
+    """Wake a following virtual teammate in a strictly blind 5-layer disposable call to speak & act in-character.
+
+    Automatically emits a right-aligned `teammate_speech` bubble into the main chat stream (opposite Core NPCs)
+    and returns the teammate's words + intended action/skill to KP.
+    """
+    db = campaign_mgr.get_db(req.campaign_id)
+    cdir = campaign_mgr.campaign_dir(req.campaign_id)
+    meta = db.get_meta()
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+    tm = next((t for t in tm_list if t.get("id") == req.teammate_id.strip()), None)
+    if not tm:
+        raise HTTPException(status_code=404, detail=f"未找到虚拟队友：{req.teammate_id}")
+    if tm.get("status") != "following":
+        raise HTTPException(
+            status_code=400,
+            detail=f"队友「{tm['name']}」当前状态为 {tm.get('status')}，无法在现场被唤醒接戏（若为未会合陌生人请先调 set_teammate_status 设为 following）",
+        )
+
+    stream_with_seq = db.list_stream_with_seq()
+    handouts = db.list_handouts()
+    public_npcs = _collect_public_npcs_for_blind_teammates(db, stream_with_seq)
+    investigator_notes = _read_investigator_notes_for_teammates(cdir, db)
+    ooc_history = db.list_ooc_messages(80)
+
+    prompt = build_ic_wake_teammate_prompt(
+        teammate=tm,
+        all_teammates=tm_list,
+        meta=meta,
+        handouts=handouts,
+        public_npcs=public_npcs,
+        stream_with_seq=stream_with_seq,
+        ooc_messages=ooc_history,
+        investigator_notes=investigator_notes,
+        trigger_reason=req.trigger_reason,
+        scene_cue=req.scene_cue,
+    )
+
+    handle = None
+    try:
+        light_model = _pick_lightweight_model_id()
+        handle = await acp_mgr.create_disposable_session(
+            campaign_id=req.campaign_id,
+            campaign_dir=cdir,
+            model_id=light_model,
+            thought_level="low",
+            role_label="keeper-desk-teammate-ic",
+        )
+        raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=65)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"唤醒虚拟队友失败：{exc}")
+    finally:
+        if handle is not None:
+            try:
+                await acp_mgr.close_disposable_session(handle)
+            except Exception:
+                pass
+
+    cleaned = sanitize_leaked_thought_text(raw_reply).strip()
+    parsed = parse_ic_wake_teammate_reply(cleaned)
+
+    entry = {
+        "id": f"tmsp-{uuid.uuid4().hex[:8]}",
+        "type": "teammate_speech",
+        "timestamp": _current_time_str(req.campaign_id),
+        "teammateId": tm["id"],
+        "teammateName": tm["name"],
+        "teammateOccupation": tm.get("occupation", "同行搭档"),
+        "avatarTone": tm.get("avatarTone", "teal"),
+        "action": parsed["action"] or None,
+        "dialogue": parsed["dialogue"],
+        "intendedSkill": parsed["intendedSkill"] or None,
+        "intendedGoal": parsed["intendedGoal"] or None,
+    }
+    db.append_stream_entry(entry)
+    await hub.broadcast(req.campaign_id, "stream_entry", {"entry": entry})
+    sync_mgr.schedule_auto_push(req.campaign_id, debounce_seconds=3.0)
+
+    sk_hint = (
+        f"队友尝试了【{parsed['intendedSkill']}】相关行动（目的：{parsed['intendedGoal'] or '推进眼前局势'}）。"
+        f"若当前需要技能检定，请调用 `request_player_roll(skill_name='{parsed['intendedSkill']}', ..., default_teammate_id='{tm['id']}')` 让玩家以队友真实技能值掷骰确认。"
+        if parsed["intendedSkill"]
+        else "队友的发言气泡已直接显示在聊天流右侧，你无需重复复述其台词，直接顺势演出在场人物的反应与后续发展即可。"
+    )
+    return {
+        "ok": True,
+        "teammate_id": tm["id"],
+        "teammate_name": tm["name"],
+        "action": parsed["action"],
+        "dialogue": parsed["dialogue"],
+        "intended_skill": parsed["intendedSkill"],
+        "intended_goal": parsed["intendedGoal"],
+        "entry_id": entry["id"],
+        "kp_hint": sk_hint,
+    }
 
 
 @app.post("/internal/npc-consult")

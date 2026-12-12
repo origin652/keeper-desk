@@ -423,49 +423,71 @@ export function ChatStream({
             )
           }
 
-          if (entry.type === 'teammate_advice') {
+          if (entry.type === 'teammate_speech') {
             return (
               <div
                 key={entry.id}
-                className="npc-speech-row animate-entry"
+                className="teammate-entry animate-entry"
                 data-entry-id={entry.id}
               >
                 <div className={`npc-avatar ${entry.avatarTone || 'teal'}`}>
                   {(entry.teammateName || '搭')[0]}
                 </div>
-                <div className="npc-speech-content">
-                  <div className="npc-speech-meta">
+                <div className="teammate-body">
+                  <div className="teammate-header">
                     <strong>{entry.teammateName}</strong>
                     <span>{entry.teammateOccupation}</span>
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        padding: '1px 6px',
-                        borderRadius: 999,
-                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                        color: 'var(--accent)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      搭档盲推 · 仅供参考
+                    <span className="teammate-role-pill">同行搭档</span>
+                    <span className="tabular" style={{ marginRight: 'auto' }}>
+                      {entry.timestamp}
                     </span>
-                    <span className="tabular" style={{ marginLeft: 'auto' }}>
+                  </div>
+                  {entry.action && (
+                    <div className="teammate-action-line">{entry.action}</div>
+                  )}
+                  <div
+                    className="teammate-speech-card"
+                    data-note-source={`${entry.teammateName}（同行搭档）`}
+                  >
+                    <MarkdownContent content={entry.dialogue} />
+                    {entry.intendedSkill && (
+                      <div className="teammate-intent-row">
+                        <span className="teammate-intent-pill">
+                          意图动作 · {entry.intendedSkill}
+                          {entry.intendedGoal ? `（${entry.intendedGoal}）` : ''}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
+          }
+
+          if (entry.type === 'teammate_advice') {
+            return (
+              <div
+                key={entry.id}
+                className="teammate-entry animate-entry"
+                data-entry-id={entry.id}
+              >
+                <div className={`npc-avatar ${entry.avatarTone || 'teal'}`}>
+                  {(entry.teammateName || '搭')[0]}
+                </div>
+                <div className="teammate-body">
+                  <div className="teammate-header">
+                    <strong>{entry.teammateName}</strong>
+                    <span>{entry.teammateOccupation}</span>
+                    <span className="teammate-role-pill">搭档盲推</span>
+                    <span className="tabular" style={{ marginRight: 'auto' }}>
                       {entry.timestamp}
                     </span>
                   </div>
                   {entry.question && (
-                    <div
-                      style={{
-                        fontSize: 11.5,
-                        color: 'var(--text-muted)',
-                        marginBottom: 4,
-                      }}
-                    >
-                      问：{entry.question}
-                    </div>
+                    <div className="teammate-action-line">问：{entry.question}</div>
                   )}
-                  <div className="npc-bubble">
-                    <p>{entry.content}</p>
+                  <div className="teammate-speech-card">
+                    <MarkdownContent content={entry.content} />
                   </div>
                 </div>
               </div>

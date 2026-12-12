@@ -667,7 +667,7 @@ def format_teammates_for_kp_prompt(
                 "- 陌生人队友汇合守则：对标记为 `unmet`（尚未会合）的队友，请按其入局契机在开场或第一幕安排自然碰面；一旦双方正式搭上话并结伴同行，立刻调用 `set_teammate_status(teammate_id=..., status='following')` 解锁其协同行动权限。"
             )
         lines.append(
-            "- 协同守则：平时不必每轮替队友长篇抢戏；若玩家安排队友面对面出面交涉或代作技能行动，请直接演出队友符合其性格的台词/动作，并在调用 `request_dice_roll` 时传入 `default_teammate_id='<队友id>'` 使骰子卡默认切到该队友及其真实技能值；若安排其分头外派，调用 `dispatch_teammate_errand` 标记外派、结算时调用 `resolve_teammate_errand` 连续多步实骰推演；若主调查员疯狂或濒死，清醒的同行队友可尝试救场并用 `update_teammate_vitals` 同步状态。"
+            "- 协同与自主唤醒守则：平时常规回合不必每轮替队友长篇抢戏（0 额外开销）；仅在以下 3 种时机调用 `consult_virtual_teammate(teammate_id, trigger_reason, scene_cue)` 唤醒同行队友自主临场决策台词与动作（每回合最多 1 次）：① 玩家在主剧情里明确把球传给队友（如指了指队友让他开口交涉/由他处理/问他意见）；② 在场 NPC 明确直接点名向队友发问或施压；③ 主调查员重伤/失能/疯狂发作需队友救场。唤醒后系统会自动在右侧插入队友发言气泡，你只需顺势演出 NPC 反应，若队友尝试了需检定的交涉/技能动作，调用 `request_player_roll` 时务必传入 `default_teammate_id='<队友id>'` 由玩家掷骰确认。若玩家安排其分头外派，调 `dispatch_teammate_errand` 与 `resolve_teammate_errand` 多步实骰推演；状态变化用 `update_teammate_vitals` 同步。"
         )
     return "\n".join(lines)
 
@@ -763,6 +763,12 @@ def _format_public_ic_entry(entry: dict[str, Any], max_len: int = 240) -> str | 
         name = str(entry.get("npcName") or "人物").strip()
         dlg = str(entry.get("dialogue") or "").strip()
         return f"{name}：「{dlg[:max_len]}」" if dlg else None
+    if et == "teammate_speech":
+        tname = str(entry.get("teammateName") or "同行队友").strip()
+        act = str(entry.get("action") or "").strip()
+        dlg = str(entry.get("dialogue") or "").strip()
+        body = f"（{act}）「{dlg[:max_len]}」" if act and dlg else (f"「{dlg[:max_len]}」" if dlg else act[:max_len])
+        return f"队友 {tname}：{body}" if body else None
     if et == "teammate_errand_report":
         tname = str(entry.get("teammateName") or "队友").strip()
         summ = str(entry.get("summary") or "").strip()
@@ -1162,6 +1168,97 @@ def parse_ooc_teammate_replies(
             "actionProposal": "",
         }
     ]
+
+
+def build_ic_wake_teammate_prompt(
+    *,
+    teammate: dict[str, Any],
+    all_teammates: list[dict[str, Any]],
+    meta: dict[str, Any],
+    handouts: list[dict[str, Any]],
+    public_npcs: list[dict[str, Any]],
+    stream_with_seq: list[tuple[int, dict[str, Any]]],
+    ooc_messages: list[dict[str, Any]],
+    investigator_notes: str = "",
+    trigger_reason: str = "",
+    scene_cue: str = "",
+) -> str:
+    """Build a strictly dark-vault-free 5-layer prompt when KP wakes a virtual teammate to act & speak in-character."""
+    tm = normalize_teammate(teammate)
+    query_for_recall = f"{trigger_reason} {scene_cue}".strip()
+    base_ooc_prompt = build_five_layer_teammate_prompt(
+        target_teammates=[tm],
+        all_teammates=all_teammates,
+        meta=meta,
+        handouts=handouts,
+        public_npcs=public_npcs,
+        stream_with_seq=stream_with_seq,
+        ooc_messages=ooc_messages,
+        investigator_notes=investigator_notes,
+        user_question=query_for_recall,
+        attached_handout_ids=[],
+        mode="ic_wake",
+    )
+    # Replace the OOC footer with a crisp IC live-decision instruction while preserving ALL 5 memory layers + recall
+    marker = "主调查员此刻在 OOC 栏对你们说："
+    idx = base_ooc_prompt.rfind(marker)
+    memory_prefix = base_ooc_prompt[:idx].rstrip() if idx != -1 else base_ooc_prompt
+    style_hint = str(meta.get("dialogueStyle") or "自然流畅的日常口语")
+
+    return (
+        f"{memory_prefix}\n\n"
+        "=== 现场实时唤醒（主剧情 IC 接戏） ===\n"
+        f"- 唤醒缘由：{trigger_reason.strip() or '主调查员示意你上前接话或处理眼前状况'}\n"
+        f"- 眼前客观实况：{scene_cue.strip() or '你正站在主调查员身旁面对眼前局势'}\n"
+        f"- 语境与口吻要求：{style_hint}\n\n"
+        f"现在轮到你（【{tm['name']}】）当场自主开口并决定你的即时小动作！请严格输出一个合法 JSON 对象（不要额外 markdown 说明）：\n"
+        "{\n"
+        '  "action": "一句简短克制的神态或动作描写（10~28字，如：往前迈半步，笑着递上名片；不需要动作可留空）",\n'
+        '  "dialogue": "2~4句贴合你性格、职业、已知公开线索及 OOC 约定的第一人称临场台词（50~150字）；若你们在 OOC 栏约定过话术或禁忌（如别提某人名字），务必严格遵守！",\n'
+        '  "intendedSkill": "（可选）若你的行动明显涉及需要检定的交涉/技能尝试，填最贴切的一个技能名（如 话术 / 说服 / 魅惑 / 恐吓 / 医学 / 急救 / 侦查 / 锁匠 / 斗殴）；纯日常应答无需检定则留空字符串",\n'
+        '  "intendedGoal": "（可选）1句话说明你这步动作想达成的客观意图，方便 KP 裁定与发检定卡"\n'
+        "}\n"
+        "铁律：\n"
+        "1. 严格盲态扮演，只能基于上面 5 层公开信息、主调查员笔记、OOC 约定和召回的旧卷宗发挥，绝不编造未出现事实；\n"
+        "2. 只演你自己的动作和台词，绝不替 NPC 写反应，也绝不声称检定已经成功；\n"
+        "3. 克制稳重，严禁未经主调查员同意擅自做出不可逆的激进行为（如无故致命攻击、毁坏关键证据或背刺队友），遇高风险抉择先口头提醒或征询主调查员。"
+    )
+
+
+def parse_ic_wake_teammate_reply(raw_text: str) -> dict[str, str]:
+    """Parse structured IC wake JSON from blind teammate response, with clean plain-text fallback."""
+    cleaned = str(raw_text or "").strip()
+    m_fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", cleaned, re.IGNORECASE)
+    json_candidate = m_fence.group(1) if m_fence else cleaned
+    if not m_fence:
+        s_idx = cleaned.find("{")
+        e_idx = cleaned.rfind("}")
+        if s_idx != -1 and e_idx > s_idx:
+            json_candidate = cleaned[s_idx : e_idx + 1]
+    try:
+        data = json.loads(json_candidate)
+        if isinstance(data, dict):
+            dlg = str(data.get("dialogue") or data.get("reply") or data.get("content") or "").strip()
+            act = str(data.get("action") or "").strip()
+            sk = str(data.get("intendedSkill") or data.get("intended_skill") or "").strip()
+            goal = str(data.get("intendedGoal") or data.get("intended_goal") or "").strip()
+            if dlg or act:
+                return {
+                    "action": act[:120],
+                    "dialogue": dlg[:600],
+                    "intendedSkill": sk[:40],
+                    "intendedGoal": goal[:180],
+                }
+    except Exception:
+        pass
+
+    fallback = re.sub(r"^```[a-z]*\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    return {
+        "action": "",
+        "dialogue": (fallback or "我先替你把话接过来，看看对方怎么解释。")[:600],
+        "intendedSkill": "",
+        "intendedGoal": "",
+    }
 
 
 def build_blind_teammate_advice_prompt(

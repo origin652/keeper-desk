@@ -2094,6 +2094,87 @@ def customize_teammate(
     }
 
 
+@mcp.tool()
+def consult_virtual_teammate(
+    teammate_id: str,
+    trigger_reason: str,
+    scene_cue: str,
+) -> dict[str, Any]:
+    """【虚拟队友 · 现场盲态自主唤醒】在主剧情中唤醒一位处于 `following` 状态的同行虚拟队友，让 TA 基于自己的 5 层盲态记忆（含公开卷宗、主调查员笔记、OOC 桌下约定与个人经历，绝不接触暗库真相）自行决定当场的动作与台词。
+
+    严格触发红线（避免滥用与抢戏，每回合最多唤醒 1 次）：
+    1. 玩家在主剧情里明确把球传给队友（如指了指队友让他开口交涉/让他处理/问他看法）；
+    2. 在场 NPC 明确直接点名向该队友发问或施压，须由队友本人作答；
+    3. 主调查员重伤/失能/疯狂发作时，由清醒的同行队友自主决定如何急救或掩护救场。
+    其他常规回合严禁调用。
+
+    调用后后端会自动把队友的发言与神态作为**右侧独立气泡**（与左侧 NPC 相对）直接显示在聊天流中，并把队友说的话与意图技能返回给 KP。
+    KP 无需重复复述其台词，直接顺势演出在场 NPC 的反应；若队友的行动需要检定，务必在 `request_player_roll` 中传入 `default_teammate_id=teammate_id`。
+    """
+    from app.teammate_helper import normalize_teammate
+
+    tm_list = [normalize_teammate(t) for t in (_db().get_kv("teammates", []) or []) if isinstance(t, dict)]
+    target = next((t for t in tm_list if t.get("id") == teammate_id.strip()), None)
+    if not target:
+        return {"ok": False, "error": f"未找到虚拟队友 `{teammate_id}`"}
+    if target.get("status") != "following":
+        return {
+            "ok": False,
+            "error": f"队友「{target['name']}」当前状态为 {target.get('status')}，无法在现场被唤醒（若为陌生人请先调 set_teammate_status 设为 following）",
+        }
+
+    burl = _burl()
+    if burl:
+        consult_url = burl.replace("/internal/mcp-event", "/internal/teammate-consult")
+        body = json.dumps(
+            {
+                "campaign_id": _cdir().name,
+                "teammate_id": target["id"],
+                "trigger_reason": str(trigger_reason or "").strip(),
+                "scene_cue": str(scene_cue or "").strip(),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            consult_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=80) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {"ok": False, "error": f"唤醒虚拟队友通信异常：{exc}"}
+
+    # Offline / unit-test fallback without live FastAPI bridge
+    fallback_dlg = f"我上前一步接过话头：这事由我来跟对方沟通吧。"
+    entry = {
+        "id": f"tmsp-{uuid.uuid4().hex[:8]}",
+        "type": "teammate_speech",
+        "timestamp": _current_time_label(),
+        "teammateId": target["id"],
+        "teammateName": target["name"],
+        "teammateOccupation": target.get("occupation", "同行搭档"),
+        "avatarTone": target.get("avatarTone", "teal"),
+        "action": "微微前倾，顺势接过话茬",
+        "dialogue": fallback_dlg,
+        "intendedSkill": None,
+        "intendedGoal": str(trigger_reason or "").strip() or None,
+    }
+    _db().append_stream_entry(entry)
+    return {
+        "ok": True,
+        "teammate_id": target["id"],
+        "teammate_name": target["name"],
+        "action": entry["action"],
+        "dialogue": fallback_dlg,
+        "intended_skill": "",
+        "intended_goal": entry["intendedGoal"] or "",
+        "entry_id": entry["id"],
+    }
+
+
 _BRIEFED_NPCS_THIS_SESSION: set[tuple[str, str]] = set()
 
 

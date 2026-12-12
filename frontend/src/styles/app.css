@@ -1018,6 +1018,94 @@
   padding: 0 2px;
 }
 
+/* Right-aligned Virtual Teammate speech bubble (opposite left-side Core NPCs) */
+.teammate-entry {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: flex-start;
+  gap: 11px;
+  max-width: 92%;
+  margin-left: auto;
+}
+
+.teammate-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.teammate-header {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.teammate-header strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.teammate-header span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.teammate-role-pill {
+  font-size: 10.5px !important;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent) !important;
+  font-weight: 600;
+}
+
+.teammate-action-line {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  padding: 0 2px;
+  text-align: right;
+}
+
+.teammate-speech-card {
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  line-height: 1.82;
+  color: var(--text-primary);
+  text-align: left;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.teammate-intent-row {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed color-mix(in srgb, var(--accent) 24%, var(--border-subtle));
+  display: flex;
+  justify-content: flex-end;
+}
+
+.teammate-intent-pill {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 500;
+}
+
 /* =========================================================
    Antigravity-Style Inline Rectangular Dice Prompt Card
    (Non-blocking! Lives directly inside the chat thread)

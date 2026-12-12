@@ -4869,6 +4869,51 @@ def test_virtual_teammates_v2_five_layers_ooc_stranger_and_negotiation(tmp_path:
     tms_now = db.get_kv("teammates", [])
     assert any(t["id"] == tm["id"] and "右手袖口" in (t.get("pendingDirective") or "") for t in tms_now)
 
+    # 10. KP live IC wake (`POST /internal/teammate-consult` & MCP `consult_virtual_teammate`):
+    #     Reuses all 5 blind memory layers (including OOC directives & notes) and emits right-side `teammate_speech`!
+    captured_wake_prompts: list[str] = []
+
+    async def _fake_send_wake(handle, prompt_text: str, suppress_stream: bool = True, timeout: float = 65):
+        captured_wake_prompts.append(prompt_text)
+        return json.dumps(
+            {
+                "action": "往前迈半步，顺手亮出记者证并不动声色瞥向袖口",
+                "dialogue": "周护士长，别紧张，我只是核对昨晚 916 病房交班和药房出库单那四十分钟的差额。",
+                "intendedSkill": "话术",
+                "intendedGoal": "套出周护士长补签交班记录的真实原因",
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(app_main.acp_mgr, "send_prompt", _fake_send_wake)
+    r_wake = client.post(
+        "/internal/teammate-consult",
+        json={
+            "campaign_id": cid,
+            "teammate_id": tm["id"],
+            "trigger_reason": "主调查员朝林记者抬了抬下巴，示意由他上前和周护士长交涉",
+            "scene_cue": "周护士长正抱着记录本站在圣心医院前台，神色戒备",
+        },
+    )
+    assert r_wake.status_code == 200, r_wake.text
+    wdata = r_wake.json()
+    assert wdata["ok"] is True
+    assert wdata["intended_skill"] == "话术"
+    assert f"default_teammate_id='{tm['id']}'" in wdata["kp_hint"]
+    assert len(captured_wake_prompts) == 1
+    wp = captured_wake_prompts[0]
+    assert "右手袖口" in wp
+    assert "怀疑周护士长在替人打掩护" in wp
+    assert "药房出库单相差四十分钟" in wp
+    assert "不可名状之物" not in wp
+    assert "幕后黑手真名" not in wp
+    assert any(
+        e.get("type") == "teammate_speech"
+        and e.get("teammateId") == tm["id"]
+        and e.get("intendedSkill") == "话术"
+        for e in db.list_stream_entries()
+    )
+
 
 
 

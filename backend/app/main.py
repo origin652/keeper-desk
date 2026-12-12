@@ -5874,46 +5874,6 @@ async def import_excel_teammate(
     return {"teammate": tm, "teammates": tm_list}
 
 
-@app.patch("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
-async def update_teammate_profile_api(campaign_id: str, teammate_id: str, req: UpdateTeammateReq):
-    """Manual chargen-only customization for a virtual teammate (0 LLM tokens)."""
-    db = campaign_mgr.get_db(campaign_id)
-    meta = db.get_meta()
-    if meta.get("status") != "chargen":
-        raise HTTPException(status_code=400, detail="仅可在车卡阶段编辑虚拟队友设定，正式开演后已锁定")
-    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
-    idx = next((i for i, t in enumerate(tm_list) if t.get("id") == teammate_id), -1)
-    if idx < 0:
-        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
-    patch = req.model_dump(exclude_none=True)
-    try:
-        updated = apply_teammate_patch(tm_list[idx], patch, enforce_skill_budget=False)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    tm_list[idx] = updated
-    db.set_kv("teammates", tm_list)
-    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
-    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
-    return {"teammate": updated, "teammates": tm_list}
-
-
-@app.delete("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
-async def delete_teammate(campaign_id: str, teammate_id: str):
-    """Remove a configured virtual teammate during chargen only."""
-    db = campaign_mgr.get_db(campaign_id)
-    meta = db.get_meta()
-    if meta.get("status") != "chargen":
-        raise HTTPException(status_code=400, detail="正式开演后不可移除虚拟队友")
-    tm_list = list(db.get_kv("teammates", []) or [])
-    new_list = [t for t in tm_list if not (isinstance(t, dict) and t.get("id") == teammate_id)]
-    if len(new_list) == len(tm_list):
-        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
-    db.set_kv("teammates", new_list)
-    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": new_list})
-    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
-    return {"deleted": True, "teammates": new_list}
-
-
 class TeammateSettingsReq(BaseModel):
     modelTier: str = "flash_lite"  # 'flash_lite' | 'flash' | 'inherit'
 
@@ -5966,6 +5926,8 @@ def _resolve_teammate_model_and_thought(
     return (mid, "low")
 
 
+# IMPORTANT: Static `/teammates/settings` route MUST be declared BEFORE
+# `/teammates/{teammate_id}`, otherwise FastAPI captures "settings" as `teammate_id`.
 @app.patch("/api/campaigns/{campaign_id}/teammates/settings")
 async def update_teammate_settings(campaign_id: str, req: TeammateSettingsReq):
     """Persist the player's chosen model tier (`flash_lite` | `flash` | `inherit`) for virtual teammates."""
@@ -5977,6 +5939,46 @@ async def update_teammate_settings(campaign_id: str, req: TeammateSettingsReq):
     await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
     sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
     return {"meta": meta, "teammateModelTier": tier}
+
+
+@app.patch("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
+async def update_teammate_profile_api(campaign_id: str, teammate_id: str, req: UpdateTeammateReq):
+    """Manual chargen-only customization for a virtual teammate (0 LLM tokens)."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    if meta.get("status") != "chargen":
+        raise HTTPException(status_code=400, detail="仅可在车卡阶段编辑虚拟队友设定，正式开演后已锁定")
+    tm_list = [normalize_teammate(t) for t in (db.get_kv("teammates", []) or []) if isinstance(t, dict)]
+    idx = next((i for i, t in enumerate(tm_list) if t.get("id") == teammate_id), -1)
+    if idx < 0:
+        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+    patch = req.model_dump(exclude_none=True)
+    try:
+        updated = apply_teammate_patch(tm_list[idx], patch, enforce_skill_budget=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    tm_list[idx] = updated
+    db.set_kv("teammates", tm_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": tm_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"teammate": updated, "teammates": tm_list}
+
+
+@app.delete("/api/campaigns/{campaign_id}/teammates/{teammate_id}")
+async def delete_teammate(campaign_id: str, teammate_id: str):
+    """Remove a configured virtual teammate during chargen only."""
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.get_meta()
+    if meta.get("status") != "chargen":
+        raise HTTPException(status_code=400, detail="正式开演后不可移除虚拟队友")
+    tm_list = list(db.get_kv("teammates", []) or [])
+    new_list = [t for t in tm_list if not (isinstance(t, dict) and t.get("id") == teammate_id)]
+    if len(new_list) == len(tm_list):
+        raise HTTPException(status_code=404, detail="未找到该虚拟队友")
+    db.set_kv("teammates", new_list)
+    await hub.broadcast(campaign_id, "teammates_updated", {"teammates": new_list})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"deleted": True, "teammates": new_list}
 
 
 @app.post("/api/campaigns/{campaign_id}/teammates/ooc/discuss")

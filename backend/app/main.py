@@ -5914,10 +5914,31 @@ async def delete_teammate(campaign_id: str, teammate_id: str):
     return {"deleted": True, "teammates": new_list}
 
 
-def _pick_lightweight_model_id() -> str:
-    """Choose the cheapest fast model (`flash_lite` -> `flash`) for stateless blind teammate advice."""
+class TeammateSettingsReq(BaseModel):
+    modelTier: str = "flash_lite"  # 'flash_lite' | 'flash' | 'inherit'
+
+
+def _resolve_teammate_model_and_thought(
+    tier: str = "flash_lite",
+    meta: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve `(model_id, thought_level)` for stateless blind virtual teammate calls."""
+    t = str(tier or "flash_lite").strip().lower()
+    if t not in ("flash_lite", "flash", "inherit"):
+        t = "flash_lite"
     if getattr(acp_mgr, "engine_mode", "acp") == "openai_api":
-        return ""
+        return ("", "low" if t == "flash_lite" else "medium")
+
+    if t == "inherit":
+        kp_mid = str((meta or {}).get("kpModel") or "").strip()
+        if not kp_mid:
+            for h in list(acp_mgr.sessions.values()):
+                cur = str(getattr(h, "current_model_id", "") or "").strip()
+                if cur:
+                    kp_mid = cur
+                    break
+        return (kp_mid, "medium")
+
     cached = getattr(acp_mgr, "_cached_models", None) or []
     if not cached:
         for h in list(acp_mgr.sessions.values()):
@@ -5925,12 +5946,37 @@ def _pick_lightweight_model_id() -> str:
             if avail:
                 cached = avail
                 break
-    for kw in ("flash-lite", "flash_lite", "flash"):
+
+    def _find_model(predicate) -> str:
         for m in cached:
             mid = str(m.get("modelId") or m.get("value") or "").strip()
-            if kw in mid.lower():
+            if mid and predicate(mid.lower()):
                 return mid
-    return ""
+        return ""
+
+    if t == "flash":
+        mid = _find_model(lambda s: "flash" in s and "lite" not in s) or _find_model(lambda s: "flash" in s)
+        return (mid, "medium")
+
+    # Default: flash_lite (cheapest)
+    mid = (
+        _find_model(lambda s: "flash-lite" in s or "flash_lite" in s)
+        or _find_model(lambda s: "flash" in s)
+    )
+    return (mid, "low")
+
+
+@app.patch("/api/campaigns/{campaign_id}/teammates/settings")
+async def update_teammate_settings(campaign_id: str, req: TeammateSettingsReq):
+    """Persist the player's chosen model tier (`flash_lite` | `flash` | `inherit`) for virtual teammates."""
+    tier = str(req.modelTier or "flash_lite").strip().lower()
+    if tier not in ("flash_lite", "flash", "inherit"):
+        raise HTTPException(status_code=400, detail="无效的搭档模型档位（仅支持 flash_lite / flash / inherit）")
+    db = campaign_mgr.get_db(campaign_id)
+    meta = db.update_meta({"teammateModelTier": tier})
+    await hub.broadcast(campaign_id, "campaign_meta_updated", {"meta": meta})
+    sync_mgr.schedule_auto_push(campaign_id, debounce_seconds=2.5)
+    return {"meta": meta, "teammateModelTier": tier}
 
 
 @app.post("/api/campaigns/{campaign_id}/teammates/ooc/discuss")
@@ -5994,12 +6040,15 @@ async def teammate_ooc_discuss(campaign_id: str, req: OocDiscussReq):
 
     handle = None
     try:
-        light_model = _pick_lightweight_model_id()
+        tm_model_id, tm_thought = _resolve_teammate_model_and_thought(
+            str(meta.get("teammateModelTier") or "flash_lite"),
+            meta=meta,
+        )
         handle = await acp_mgr.create_disposable_session(
             campaign_id=campaign_id,
             campaign_dir=cdir,
-            model_id=light_model,
-            thought_level="low",
+            model_id=tm_model_id,
+            thought_level=tm_thought,
             role_label="keeper-desk-teammate-ooc",
         )
         raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=75)
@@ -6423,12 +6472,15 @@ async def internal_teammate_consult(req: TeammateConsultReq):
 
     handle = None
     try:
-        light_model = _pick_lightweight_model_id()
+        tm_model_id, tm_thought = _resolve_teammate_model_and_thought(
+            str(meta.get("teammateModelTier") or "flash_lite"),
+            meta=meta,
+        )
         handle = await acp_mgr.create_disposable_session(
             campaign_id=req.campaign_id,
             campaign_dir=cdir,
-            model_id=light_model,
-            thought_level="low",
+            model_id=tm_model_id,
+            thought_level=tm_thought,
             role_label="keeper-desk-teammate-ic",
         )
         raw_reply = await acp_mgr.send_prompt(handle, prompt, suppress_stream=True, timeout=65)

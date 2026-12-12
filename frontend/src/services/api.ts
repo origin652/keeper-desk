@@ -1128,6 +1128,18 @@ export const api = {
       }
     ),
 
+  updateTeammateSettings: (
+    campaignId: string,
+    modelTier: 'flash_lite' | 'flash' | 'inherit'
+  ) =>
+    apiJson<{ meta: CampaignSummary; teammateModelTier: 'flash_lite' | 'flash' | 'inherit' }>(
+      `/api/campaigns/${campaignId}/teammates/settings`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ modelTier }),
+      }
+    ),
+
   // --- Tier-B E2EE Cloud Sync API ---
   getSyncStatus: () => apiJson<SyncStatusResponse>('/api/sync/status'),
   generateSyncKey: () => apiJson<{ syncKey: string }>('/api/sync/generate-key', { method: 'POST' }),

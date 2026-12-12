@@ -23,6 +23,8 @@ interface TeammateOocPanelProps {
   messages: TeammateOocMessage[]
   handouts: HandoutItem[]
   campaignBusy: boolean
+  modelTier?: 'flash_lite' | 'flash' | 'inherit'
+  onChangeModelTier?: (tier: 'flash_lite' | 'flash' | 'inherit') => Promise<void> | void
   onClose: () => void
   onDiscuss: (payload: {
     message: string
@@ -58,6 +60,8 @@ export function TeammateOocPanel({
   messages,
   handouts,
   campaignBusy,
+  modelTier = 'flash_lite',
+  onChangeModelTier,
   onClose,
   onDiscuss,
   onDirective,
@@ -461,6 +465,40 @@ export function TeammateOocPanel({
             </button>
           )
         })}
+        {onChangeModelTier && (
+          <label
+            style={{
+              marginLeft: 'auto',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 11,
+              color: 'var(--text-muted)',
+            }}
+            title="选择虚拟搭档在 OOC 商量与 KP 现场唤醒时使用的模型档位"
+          >
+            <span>模型</span>
+            <select
+              value={modelTier}
+              onChange={(e) =>
+                void onChangeModelTier(e.target.value as 'flash_lite' | 'flash' | 'inherit')
+              }
+              style={{
+                fontSize: 11,
+                padding: '2px 6px',
+                borderRadius: 6,
+                border: '1px solid var(--border-subtle, rgba(255,255,255,0.14))',
+                background: 'var(--bg-canvas)',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+              }}
+            >
+              <option value="flash_lite">Flash Lite（最省）</option>
+              <option value="flash">Flash（均衡）</option>
+              <option value="inherit">跟随 KP（最强）</option>
+            </select>
+          </label>
+        )}
       </div>
 
       {/* Pending directives banner if any */}

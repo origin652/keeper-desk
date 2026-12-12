@@ -7910,6 +7910,138 @@
   display: none;
 }
 
+.mobile-top-more-btn {
+  display: none;
+}
+
+.mobile-top-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 68;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.mobile-top-popover {
+  position: fixed;
+  top: calc(52px + env(safe-area-inset-top));
+  right: 10px;
+  left: 10px;
+  max-width: 380px;
+  margin-left: auto;
+  z-index: 69;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 80px - env(safe-area-inset-top));
+  overflow-y: auto;
+}
+
+.mobile-top-info-card {
+  padding: 12px 14px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-top-info-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.mobile-top-info-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.mobile-top-info-row svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--text-muted);
+}
+
+.mobile-top-acts {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-top-acts-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.mobile-top-acts-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mobile-top-act-chip {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.mobile-top-act-chip.current {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mobile-top-actions {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mobile-top-action-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mobile-top-action-item:active,
+.mobile-top-action-item:hover {
+  background: var(--bg-surface-hover);
+}
+
+.mobile-top-action-item:disabled {
+  opacity: 0.6;
+}
+
 /* =========================================================
    Responsive Mobile & Tablet Adaptation (Android WebView / PWA)
    ========================================================= */
@@ -7985,36 +8117,41 @@
   }
 
   .topbar-left {
-    min-width: 0;
-    flex: 1;
+    min-width: 0 !important;
+    flex: 1 1 auto !important;
     gap: 6px;
   }
 
   .topbar-right {
     flex-wrap: nowrap !important;
-    justify-content: flex-start !important;
-    gap: 5px;
-    overflow-x: auto;
-    max-width: 58vw;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
+    justify-content: flex-end !important;
+    gap: 4px;
+    overflow: visible;
+    max-width: none;
+    flex-shrink: 0;
   }
 
-  .topbar-right::-webkit-scrollbar {
-    display: none;
+  .desktop-top-only,
+  .scene-clock,
+  .scene-weather,
+  .act-nav-wrap {
+    display: none !important;
+  }
+
+  .mobile-top-more-btn {
+    display: inline-flex !important;
+  }
+
+  .scene-breadcrumb {
+    min-width: 0;
   }
 
   .scene-breadcrumb h1 {
-    font-size: 13.5px;
-    max-width: 34vw;
+    font-size: 14px;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .scene-weather,
-  .act-nav-wrap {
-    display: none;
   }
 
   .icon-btn {

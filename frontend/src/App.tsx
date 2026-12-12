@@ -14,6 +14,7 @@ import {
   Newspaper,
   Compass,
   MoreHorizontal,
+  MoreVertical,
   Minimize2,
   BookMarked,
   BookOpen,
@@ -239,6 +240,7 @@ export function App() {
   const lastAutoOpenedDownloadRef = useRef('')
   const [toast, setToast] = useState<string | null>(null)
   const [actMenuOpen, setActMenuOpen] = useState(false)
+  const [mobileTopMenuOpen, setMobileTopMenuOpen] = useState(false)
   const [jumpToEntry, setJumpToEntry] = useState<{ id: string; nonce: number } | null>(null)
   const [novelModalOpen, setNovelModalOpen] = useState(false)
   const [novelGenerating, setNovelGenerating] = useState(false)
@@ -694,6 +696,7 @@ export function App() {
         )
       }
       setActMenuOpen(false)
+      setMobileTopMenuOpen(false)
       setNovelModalOpen(false)
       setNovelGenerating(false)
       setNovelProgress(null)
@@ -2250,6 +2253,21 @@ export function App() {
     })
   }
 
+  const handleChangeTeammateModelTier = async (tier: 'flash_lite' | 'flash' | 'inherit') => {
+    if (!isLiveCampaign || !activeCampaignId) return
+    try {
+      const res = await api.updateTeammateSettings(activeCampaignId, tier)
+      setCampaigns((prev) =>
+        prev.map((c) => (c.id === activeCampaignId ? { ...c, ...res.meta, teammateModelTier: tier } : c))
+      )
+      const label =
+        tier === 'inherit' ? '跟随 KP（最强）' : tier === 'flash' ? 'Flash（均衡）' : 'Flash Lite（最省）'
+      showToast(`虚拟搭档模型已切换为：${label}`)
+    } catch (err) {
+      showToast(`切换搭档模型失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const handlePrefillDispatchTeammate = (teammateName: string) => {
     setInputText((prev) =>
       prev.trim()
@@ -2685,6 +2703,7 @@ export function App() {
     const onDocClick = (e: MouseEvent) => {
       if (actMenuRef.current && !actMenuRef.current.contains(e.target as Node)) {
         setActMenuOpen(false)
+      setMobileTopMenuOpen(false)
       }
     }
     document.addEventListener('mousedown', onDocClick)
@@ -3018,7 +3037,7 @@ export function App() {
 
             {isLiveCampaign && (
               <button
-                className={`ghost-top-btn ${
+                className={`ghost-top-btn desktop-top-only ${
                   activeCampaign.tutorialMode || activeCampaign.difficultyMode === 'beginner'
                     ? 'active'
                     : ''
@@ -3068,7 +3087,7 @@ export function App() {
 
             {isLiveCampaign && !activeCampaign.tutorialMode && (
               <button
-                className={`ghost-top-btn ${directiveModalOpen ? 'active' : ''}`}
+                className={`ghost-top-btn desktop-top-only ${directiveModalOpen ? 'active' : ''}`}
                 onClick={() => {
                   setDirectiveDraft(activeCampaign.kpDirective ?? '')
                   setDirectiveModalOpen(true)
@@ -3086,7 +3105,7 @@ export function App() {
             {isLiveCampaign && activeCampaign.status === 'archived' && (
               <>
                 <button
-                  className={`ghost-top-btn novel-top-btn ${novelModalOpen ? 'active' : ''}`}
+                  className={`ghost-top-btn desktop-top-only novel-top-btn ${novelModalOpen ? 'active' : ''}`}
                   onClick={() => setNovelModalOpen(true)}
                   title="结团后可选：按任意视角一键将本局跑团改编为小说"
                 >
@@ -3094,7 +3113,7 @@ export function App() {
                   <span>{novelGenerating ? '小说生成中…' : '结团小说'}</span>
                 </button>
                 <button
-                  className={`ghost-top-btn ${isArchiveLocked ? 'active' : ''}`}
+                  className={`ghost-top-btn desktop-top-only ${isArchiveLocked ? 'active' : ''}`}
                   onClick={async () => {
                     if (!activeCampaignId) return
                     try {
@@ -3131,7 +3150,7 @@ export function App() {
               )
               return (
                 <button
-                  className={`ghost-top-btn sync-top-btn ${
+                  className={`ghost-top-btn desktop-top-only sync-top-btn ${
                     hasSyncConflict
                       ? 'sync-conflict'
                       : hasRemoteUpdate
@@ -3175,7 +3194,7 @@ export function App() {
               <>
                 <button
                   type="button"
-                  className={`ghost-top-btn remote-host-pill ${
+                  className={`ghost-top-btn desktop-top-only remote-host-pill ${
                     remoteStatus.hostOnline ? 'online' : 'offline'
                   }`}
                   onClick={() => {
@@ -3230,14 +3249,226 @@ export function App() {
             </button>
 
             <button
-              className="icon-btn"
+              className="icon-btn desktop-top-only"
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               title="切换暗色 / 浅色"
             >
               {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
             </button>
+
+            <button
+              type="button"
+              className={`icon-btn mobile-top-more-btn ${mobileTopMenuOpen ? 'active' : ''}`}
+              onClick={() => setMobileTopMenuOpen((v) => !v)}
+              title="查看时间/天气与更多工具"
+              aria-label="展开顶栏详情与菜单"
+            >
+              <MoreVertical size={18} />
+            </button>
           </div>
         </header>
+
+        {mobileTopMenuOpen && (
+          <>
+            <div
+              className="mobile-top-popover-backdrop"
+              onClick={() => setMobileTopMenuOpen(false)}
+            />
+            <div className="mobile-top-popover animate-entry" role="dialog" aria-label="场景信息与工具菜单">
+              <div className="mobile-top-info-card">
+                <div className="mobile-top-info-title">{activeCampaign.title}</div>
+                <div className="mobile-top-info-row tabular">
+                  <Clock size={13} />
+                  <span>{activeCampaign.inGameTime}</span>
+                </div>
+                {activeCampaign.location && activeCampaign.location !== '待定' && (
+                  <div className="mobile-top-info-row">
+                    <Compass size={13} />
+                    <span>{activeCampaign.location}</span>
+                  </div>
+                )}
+                {activeCampaign.weather && activeCampaign.weather !== '—' && (
+                  <div className="mobile-top-info-row">
+                    <CloudRain size={13} />
+                    <span>{activeCampaign.weather}</span>
+                  </div>
+                )}
+                {currentAct && (
+                  <div className="mobile-top-acts">
+                    <div className="mobile-top-acts-head">
+                      <BookOpen size={12} />
+                      <span>
+                        当前：{currentAct.label} · {currentAct.title}
+                      </span>
+                    </div>
+                    {campaignActs.length > 1 && (
+                      <div className="mobile-top-acts-list">
+                        {campaignActs.map((act) => (
+                          <button
+                            key={act.id}
+                            type="button"
+                            className={`mobile-top-act-chip ${act.id === currentAct.id ? 'current' : ''}`}
+                            onClick={() => {
+                              setMobileTopMenuOpen(false)
+                              handleJumpToAct(act.id)
+                            }}
+                          >
+                            {act.label} · {act.title}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="mobile-top-actions">
+                {isLiveCampaign && (
+                  <button
+                    type="button"
+                    className="mobile-top-action-item"
+                    disabled={Boolean(activeCampaign.tutorialMode)}
+                    onClick={async () => {
+                      if (!activeCampaignId || activeCampaign.tutorialMode) return
+                      const next = activeCampaign.difficultyMode === 'beginner' ? 'classic' : 'beginner'
+                      setMobileTopMenuOpen(false)
+                      try {
+                        await api.updateDifficulty(activeCampaignId, next)
+                        setCampaigns((prev) =>
+                          prev.map((c) =>
+                            c.id === activeCampaignId ? { ...c, difficultyMode: next } : c
+                          )
+                        )
+                        showToast(
+                          next === 'beginner'
+                            ? '已切换为「新手友好」模式'
+                            : '已切换为「经典冷峻」CoC 7e 标准模式'
+                        )
+                      } catch (err) {
+                        showToast(`切换失败：${String(err)}`)
+                      }
+                    }}
+                  >
+                    {activeCampaign.tutorialMode ? <GraduationCap size={15} /> : <ShieldCheck size={15} />}
+                    <span>
+                      规则模式：
+                      {activeCampaign.tutorialMode
+                        ? '教学新手'
+                        : activeCampaign.difficultyMode === 'beginner'
+                          ? '新手友好（点此切经典）'
+                          : '经典冷峻（点此切新手）'}
+                    </span>
+                  </button>
+                )}
+
+                {isLiveCampaign && !activeCampaign.tutorialMode && (
+                  <button
+                    type="button"
+                    className="mobile-top-action-item"
+                    onClick={() => {
+                      setMobileTopMenuOpen(false)
+                      setDirectiveDraft(activeCampaign.kpDirective ?? '')
+                      setDirectiveModalOpen(true)
+                    }}
+                  >
+                    <ScrollText size={15} />
+                    <span>
+                      KP 全局指令{activeCampaign.kpDirective?.trim() ? '（已设置）' : ''}
+                    </span>
+                  </button>
+                )}
+
+                {isLiveCampaign && activeCampaign.status === 'archived' && (
+                  <>
+                    <button
+                      type="button"
+                      className="mobile-top-action-item"
+                      onClick={() => {
+                        setMobileTopMenuOpen(false)
+                        setNovelModalOpen(true)
+                      }}
+                    >
+                      <Feather size={15} />
+                      <span>{novelGenerating ? '结团小说生成中…' : '结团改编小说'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mobile-top-action-item"
+                      onClick={async () => {
+                        if (!activeCampaignId) return
+                        setMobileTopMenuOpen(false)
+                        try {
+                          const nextLocked = !isArchiveLocked
+                          const res = await api.setCampaignArchiveLocked(activeCampaignId, nextLocked)
+                          setCampaigns((prev) =>
+                            prev.map((c) => (c.id === activeCampaignId ? { ...c, ...res.meta } : c))
+                          )
+                          showToast(nextLocked ? '已封档锁定本局' : '已解除封档锁定')
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : '操作失败')
+                        }
+                      }}
+                    >
+                      {isArchiveLocked ? <Unlock size={15} /> : <Lock size={15} />}
+                      <span>{isArchiveLocked ? '解除封档锁定' : '确认封档锁定'}</span>
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  className="mobile-top-action-item"
+                  onClick={() => {
+                    setMobileTopMenuOpen(false)
+                    setSyncModalOpen(true)
+                  }}
+                >
+                  <Cloud size={15} />
+                  <span>
+                    云同步状态：
+                    {(syncStatus?.conflicts?.length ?? 0) > 0
+                      ? '存在冲突'
+                      : syncStatus?.state === 'syncing'
+                        ? '同步中…'
+                        : syncStatus?.config.configured
+                          ? '已配置'
+                          : '未配置'}
+                  </span>
+                </button>
+
+                {remoteStatus.remoteMode && (
+                  <button
+                    type="button"
+                    className="mobile-top-action-item"
+                    onClick={() => {
+                      setMobileTopMenuOpen(false)
+                      if (window.confirm('要断开当前远程主机并重新输入配对码吗？')) {
+                        relayTransport.disconnectAndClear()
+                      }
+                    }}
+                  >
+                    {remoteStatus.hostOnline ? <Wifi size={15} /> : <WifiOff size={15} />}
+                    <span>
+                      远程主机：{remoteStatus.hostOnline ? (remoteStatus.hostDeviceName || '在线') : '离线'}（点此切换）
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="mobile-top-action-item"
+                  onClick={() => {
+                    setTheme((t) => (t === 'dark' ? 'light' : 'dark'))
+                    setMobileTopMenuOpen(false)
+                  }}
+                >
+                  {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+                  <span>切换为{theme === 'dark' ? '浅色' : '暗色'}主题</span>
+                </button>
+              </div>
+            </div>
+          </>
+        )}
 
         {remoteStatus.remoteMode && !remoteStatus.hostOnline && (
           <div className="remote-offline-banner animate-entry">
@@ -3835,6 +4066,8 @@ export function App() {
               messages={teammateOocMessages}
               handouts={handouts}
               campaignBusy={Boolean(focusStatus) || Boolean(streamingKp) || Boolean(backendBusy?.busy)}
+              modelTier={activeCampaign.teammateModelTier ?? 'flash_lite'}
+              onChangeModelTier={handleChangeTeammateModelTier}
               onClose={() => setTeammateOocOpen(false)}
               onDiscuss={handleOocDiscuss}
               onDirective={handleOocDirective}
